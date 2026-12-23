@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.patch -text
+*.jpg binary
+*.png binary
+*.glb binary
+*.webp binary
+*.hdr binary
+examples/rallybench/game/** linguist-vendored

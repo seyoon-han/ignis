@@ -1,0 +1,5 @@
+*.secret
+.ignis/
+dist/
+ignis.app-id
+ignis.builds

@@ -1,0 +1,38 @@
+diff --git a/src/tint/lang/hlsl/writer/raise/array_offset_from_immediate.cc b/src/tint/lang/hlsl/writer/raise/array_offset_from_immediate.cc
+--- a/src/tint/lang/hlsl/writer/raise/array_offset_from_immediate.cc
++++ b/src/tint/lang/hlsl/writer/raise/array_offset_from_immediate.cc
+@@ -219,6 +219,34 @@
+                         case hlsl::BuiltinFn::kSampleLevel:
+                         case hlsl::BuiltinFn::kSplat:
+                         case hlsl::BuiltinFn::kCast:
++                        case hlsl::BuiltinFn::kTraceRayInline:
++                        case hlsl::BuiltinFn::kProceed:
++                        case hlsl::BuiltinFn::kAbort:
++                        case hlsl::BuiltinFn::kCommitNonOpaqueTriangleHit:
++                        case hlsl::BuiltinFn::kCommitProceduralPrimitiveHit:
++                        case hlsl::BuiltinFn::kRayTMin:
++                        case hlsl::BuiltinFn::kCandidateType:
++                        case hlsl::BuiltinFn::kCommittedStatus:
++                        case hlsl::BuiltinFn::kCandidateTriangleRayT:
++                        case hlsl::BuiltinFn::kCommittedRayT:
++                        case hlsl::BuiltinFn::kCandidateInstanceID:
++                        case hlsl::BuiltinFn::kCandidateInstanceIndex:
++                        case hlsl::BuiltinFn::kCandidateInstanceContributionToHitGroupIndex:
++                        case hlsl::BuiltinFn::kCandidateGeometryIndex:
++                        case hlsl::BuiltinFn::kCandidatePrimitiveIndex:
++                        case hlsl::BuiltinFn::kCandidateTriangleBarycentrics:
++                        case hlsl::BuiltinFn::kCandidateTriangleFrontFace:
++                        case hlsl::BuiltinFn::kCandidateObjectToWorld4X3:
++                        case hlsl::BuiltinFn::kCandidateWorldToObject4X3:
++                        case hlsl::BuiltinFn::kCommittedInstanceID:
++                        case hlsl::BuiltinFn::kCommittedInstanceIndex:
++                        case hlsl::BuiltinFn::kCommittedInstanceContributionToHitGroupIndex:
++                        case hlsl::BuiltinFn::kCommittedGeometryIndex:
++                        case hlsl::BuiltinFn::kCommittedPrimitiveIndex:
++                        case hlsl::BuiltinFn::kCommittedTriangleBarycentrics:
++                        case hlsl::BuiltinFn::kCommittedTriangleFrontFace:
++                        case hlsl::BuiltinFn::kCommittedObjectToWorld4X3:
++                        case hlsl::BuiltinFn::kCommittedWorldToObject4X3:
+                         case hlsl::BuiltinFn::kNone:
+                             break;
+                     }

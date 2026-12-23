@@ -1,0 +1,150 @@
+Fast start. Patch 0024 of the Chromium series needs it.
+- The first D3D12 device takes the command queue that the adapter's question about timestamps made and threw away: drivers take 26 to 38 ms for a queue.
+- AskUpscaleSupport(adapter): asks NVIDIA's library on the caller's thread what the card can do; the first enumeration of the adapters finds the answer.
+- SetUpscaleSupport(adapter, answer): the same with an answer from an earlier start. When an upscaler is made, the library checks everything again.
+
+diff --git a/include/dawn/native/D3D12Backend.h b/include/dawn/native/D3D12Backend.h
+index f07d984c5b2e3960e321251feea21e7da5e0892a..0d1e84ab9f703bb42e9a3a9f4cb6623f0d3b5a27 100644
+--- a/include/dawn/native/D3D12Backend.h
++++ b/include/dawn/native/D3D12Backend.h
+@@ -114,6 +114,18 @@ struct DAWN_NATIVE_EXPORT SharedTextureMemoryD3D12ResourceDescriptor : wgpu::Cha
+     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+ };
+ 
++// Which of NVIDIA's upscalers work on a card.
++struct UpscaleSupport {
++    bool upscale = false;
++    bool denoise = false;
++};
++// Asks NVIDIA's library, which computes for more than half a second. The answer is kept: the first
++// enumeration of the adapters waits for it otherwise. Can be called on any thread, after
++// PreloadUpscaleLibraries.
++DAWN_NATIVE_EXPORT UpscaleSupport AskUpscaleSupport(IDXGIAdapter* adapter);
++// Sets the answer that an earlier process got for the same card, driver and libraries.
++DAWN_NATIVE_EXPORT void SetUpscaleSupport(IDXGIAdapter* adapter, UpscaleSupport support);
++
+ }  // namespace dawn::native::d3d12
+ 
+ #endif  // INCLUDE_DAWN_NATIVE_D3D12BACKEND_H_
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+index db81ec9c50820f6d951567e3c974beb7a25f6f83..4d9de1237b10fc767905d27eb02805e167f55982 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+@@ -143,9 +143,15 @@ bool PhysicalDevice::AreTimestampQueriesSupported() const {
+         return false;
+     }
+ 
++    // Drivers take 30 ms for a queue, every time. The first device gets this one.
++    mUnusedQueue.Use([&](auto unused) { unused->queue = std::move(d3d12CommandQueue); });
+     return true;
+ }
+ 
++ComPtr<ID3D12CommandQueue> PhysicalDevice::AcquireUnusedCommandQueue() const {
++    return mUnusedQueue.Use([](auto unused) { return std::move(unused->queue); });
++}
++
+ NGXSupport PhysicalDevice::GetNGXSupport() const {
+     return d3d12::GetNGXSupport(GetHardwareAdapter());
+ }
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.h b/src/dawn/native/d3d12/PhysicalDeviceD3D12.h
+index 13bdd22876d3131656cf5760759c3e18b8a35551..8dd221b003205b65a23b53e7ab595ac1e4e0c969 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.h
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.h
+@@ -60,6 +60,9 @@ class PhysicalDevice : public d3d::PhysicalDevice {
+     const D3D12DeviceInfo& GetDeviceInfo() const;
+     Backend* GetBackend() const;
+     ComPtr<ID3D12Device> GetDevice() const;
++    // The direct queue that InitializeSupportedFeaturesImpl made for its question about timestamps.
++    // Nobody has used it. Null after the first call.
++    ComPtr<ID3D12CommandQueue> AcquireUnusedCommandQueue() const;
+ 
+     bool SupportsBufferMapExtendedUsages() const;
+ 
+@@ -114,6 +117,11 @@ class PhysicalDevice : public d3d::PhysicalDevice {
+                                    const TogglesState& adapterToggles) const override;
+ 
+     ComPtr<ID3D12Device> mD3d12Device;
++    // In a struct, because MutexProtected takes the address of its object and & empties a ComPtr.
++    struct UnusedQueue {
++        ComPtr<ID3D12CommandQueue> queue;
++    };
++    mutable MutexProtected<UnusedQueue> mUnusedQueue;
+ 
+     D3D12DeviceInfo mDeviceInfo = {};
+ 
+diff --git a/src/dawn/native/d3d12/QueueD3D12.cpp b/src/dawn/native/d3d12/QueueD3D12.cpp
+index 3bb0c3c467932d1b533838f2a0620f90a2954dea..3575b43a85df642ffa3f4c4927bcf2830d6ab1bf 100644
+--- a/src/dawn/native/d3d12/QueueD3D12.cpp
++++ b/src/dawn/native/d3d12/QueueD3D12.cpp
+@@ -38,6 +38,7 @@
+ #include "src/dawn/native/d3d/D3DError.h"
+ #include "src/dawn/native/d3d12/CommandBufferD3D12.h"
+ #include "src/dawn/native/d3d12/DeviceD3D12.h"
++#include "src/dawn/native/d3d12/PhysicalDeviceD3D12.h"
+ #include "src/dawn/native/d3d12/SharedFenceD3D12.h"
+ #include "src/dawn/native/d3d12/UtilsD3D12.h"
+ #include "src/dawn/platform/tracing/TraceEvent.h"
+@@ -64,8 +65,12 @@ MaybeError Queue::Initialize() {
+     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
+     queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+     queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+-    DAWN_TRY(CheckHRESULT(d3d12Device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&mCommandQueue)),
+-                          "D3D12 create command queue"));
++    mCommandQueue = ToBackend(GetDevice()->GetPhysicalDevice())->AcquireUnusedCommandQueue();
++    if (!mCommandQueue) {
++        DAWN_TRY(
++            CheckHRESULT(d3d12Device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&mCommandQueue)),
++                         "D3D12 create command queue"));
++    }
+ 
+     // If PIX is not attached, the QueryInterface fails. Hence, no need to check the return
+     // value.
+diff --git a/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp b/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
+index dee7f56346ee4ec0810ce1c1c80ebe09997ccf71..54adbe7be3aa37cdd1d6adba345cb27c422c2330 100644
+--- a/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
++++ b/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
+@@ -569,6 +569,25 @@ NGXSupport GetNGXSupport(IDXGIAdapter* adapter) {
+     return support;
+ }
+ 
++void SetUpscaleSupport(IDXGIAdapter* adapter, UpscaleSupport support) {
++    GlobalState& state = GetGlobalState();
++    std::lock_guard<std::mutex> lock(state.supportMutex);
++    UpscalePreload libraries = GetUpscaleLibraries();
++    DXGI_ADAPTER_DESC adapterDesc = {};
++    if (libraries == nullptr || FAILED(adapter->GetDesc(&adapterDesc)) ||
++        !gpu_info::IsNvidia(adapterDesc.VendorId)) {
++        return;
++    }
++    if (state.supportLibraries.lock() != libraries) {
++        state.supportLibraries = libraries;
++        state.support.clear();
++    }
++    const uint64_t luid = (static_cast<uint64_t>(adapterDesc.AdapterLuid.HighPart) << 32) |
++                          adapterDesc.AdapterLuid.LowPart;
++    state.support[luid] = {.upscale = support.upscale && libraries->dlss != nullptr,
++                           .denoise = support.denoise && libraries->dlssd != nullptr};
++}
++
+ std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime(ComPtr<ID3D12Device> d3d12Device) {
+     GlobalState& state = GetGlobalState();
+     std::lock_guard<std::mutex> lock(state.mutex);
+@@ -617,6 +636,8 @@ NGXSupport GetNGXSupport(IDXGIAdapter* adapter) {
+     return {};
+ }
+ 
++void SetUpscaleSupport(IDXGIAdapter* adapter, UpscaleSupport support) {}
++
+ std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime(ComPtr<ID3D12Device> d3d12Device) {
+     return nullptr;
+ }
+@@ -628,4 +649,9 @@ std::unique_ptr<UpscaleEngine> CreateNGXUpscaleEngine(Device* device,
+ 
+ #endif  // defined(DAWN_UPSCALE_NGX)
+ 
++UpscaleSupport AskUpscaleSupport(IDXGIAdapter* adapter) {
++    const NGXSupport support = GetNGXSupport(adapter);
++    return {.upscale = support.upscale, .denoise = support.denoise};
++}
++
+ }  // namespace dawn::native::d3d12

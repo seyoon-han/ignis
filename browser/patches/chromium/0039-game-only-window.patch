@@ -1,0 +1,635 @@
+A finished stand-alone game shows nothing of a browser.
+
+Only for a stand-alone program (--ignis-app): no menu button and no address in the title bar; of the keys only F11 and
+Alt+F4 are the window's, all others are the game's; of the commands only closing, full screen, minimise, maximise and
+cut, copy, paste; the window menu holds the system's entries; no context menu, no swipe back, no pinch zoom, no
+downloads button, no offer to translate or to keep passwords, addresses or cards. A game installed in the browser
+keeps all of it. On macOS what a hidden menu held answers no key either (Command+W), and Command+Q ends the game at once,
+without "Warn Before Quitting". Tests: standalone_window_browsertest.cc, app_lockdown_unittest.cc; on macOS
+tests/app-lockdown/menu/finished.sh.
+
+diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
+index 8928435..f902df7 100644
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -524,6 +524,64 @@ void OpenStartupTabsInBrowser(StartupTabs tabs) {
+   }
+ }
+ 
++// What in the menu bar is the browser's and nothing of a game.
++bool IsBrowsersMenuItem(NSMenuItem* item) {
++  const NSInteger tag = item.tag;
++  if (tag == IDC_FILE_MENU || tag == IDC_HISTORY_MENU ||
++      tag == IDC_BOOKMARKS_MENU || tag == IDC_TAB_MENU || tag == IDC_FIND_MENU) {
++    return true;
++  }
++  if (item.action == @selector(showPreferences:) ||
++      item.action == @selector(orderFrontStandardAboutPanel:) ||
++      item.action == @selector(toggleConfirmToQuit:)) {
++    return true;
++  }
++  return item.action == @selector(commandDispatch:) &&
++         ignis::IsCommandBlockedForSealedApp(tag);
++}
++
++// A hidden item still answers its key: Command+W would close the game from
++// inside the hidden File menu.
++void TakeActionsAway(NSMenuItem* item) {
++  if (!item.hasSubmenu) {
++    item.tag = 0;
++    item.action = nil;
++    return;
++  }
++  for (NSMenuItem* inner in item.submenu.itemArray) {
++    TakeActionsAway(inner);
++  }
++}
++
++// Puts out of sight what of `menu` is the browser's, in a stand-alone game, and
++// returns whether anything is left. Hidden and not removed: the menu bridges
++// look for their items. Every command in what is hidden loses its action, or its
++// key would still work and the next validation of the menu could show it again.
++bool HideBrowsersMenuItems(NSMenu* menu) {
++  NSMenuItem* separator = nil;  // shown again once something follows it
++  bool any = false;
++  for (NSMenuItem* item in menu.itemArray) {
++    if (item.separatorItem) {
++      item.hidden = YES;
++      separator = any ? item : nil;
++      continue;
++    }
++    // An empty submenu is one that macOS fills later, such as Services.
++    if (IsBrowsersMenuItem(item) ||
++        (item.submenu.numberOfItems && !HideBrowsersMenuItems(item.submenu))) {
++      item.hidden = YES;
++      TakeActionsAway(item);
++      continue;
++    }
++    if (!item.hidden) {
++      separator.hidden = NO;
++      separator = nil;
++      any = true;
++    }
++  }
++  return any;
++}
++
+ }  // namespace
+ 
+ // This is extracted as a standalone function in order
+@@ -923,6 +981,11 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
+ 
+   // Initialize the Profile menu.
+   [self initProfileMenu];
++
++  // A stand-alone game has the menus of a program, not of a browser.
++  if (ignis::IsStandaloneApp()) {
++    HideBrowsersMenuItems(NSApp.mainMenu);
++  }
+ }
+ 
+ - (void)unregisterEventHandlers {
+@@ -1017,6 +1080,11 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
+     return ConfirmQuitResultNotPrompted;
+   }
+ 
++  // A game ends at once: no "hold Command+Q".
++  if (ignis::IsStandaloneApp()) {
++    return ConfirmQuitResultNotPrompted;
++  }
++
+   // Check if the preference is turned on.
+   const PrefService* prefs = g_browser_process->local_state();
+   if (!prefs->GetBoolean(prefs::kConfirmToQuitEnabled)) {
+@@ -1977,7 +2045,8 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
+   NSMenu* mainMenu = [NSApp mainMenu];
+   NSMenuItem* profileMenu = [mainMenu itemWithTag:IDC_PROFILE_MAIN_MENU];
+ 
+-  if (!profiles::IsMultipleProfilesEnabled()) {
++  // In a stand-alone game too: the menu's controller would show it again.
++  if (!profiles::IsMultipleProfilesEnabled() || ignis::IsStandaloneApp()) {
+     [mainMenu removeItem:profileMenu];
+     return;
+   }
+diff --git a/chrome/browser/download/download_core_service_impl.cc b/chrome/browser/download/download_core_service_impl.cc
+index a3c5651..3b48be3 100644
+--- a/chrome/browser/download/download_core_service_impl.cc
++++ b/chrome/browser/download/download_core_service_impl.cc
+@@ -25,6 +25,7 @@
+ #include "components/download/public/common/download_features.h"
+ #include "components/download/public/common/simple_download_manager_coordinator.h"
+ #include "components/history/core/browser/history_service.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "content/public/browser/download_manager.h"
+ #include "extensions/buildflags/buildflags.h"
+ 
+@@ -188,6 +189,10 @@ void DownloadCoreServiceImpl::SetDownloadUiEnabledForTest(bool enabled) {
+ #endif
+ 
+ bool DownloadCoreServiceImpl::IsDownloadUiEnabled() {
++  // A stand-alone game shows no downloads button and no bubble.
++  if (ignis::IsStandaloneApp()) {
++    return false;
++  }
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   if (is_download_ui_enabled_for_test_.has_value()) {
+     return *is_download_ui_enabled_for_test_;
+diff --git a/chrome/browser/ignis/app_lockdown_unittest.cc b/chrome/browser/ignis/app_lockdown_unittest.cc
+index 36ec04e..3f46010 100644
+--- a/chrome/browser/ignis/app_lockdown_unittest.cc
++++ b/chrome/browser/ignis/app_lockdown_unittest.cc
+@@ -171,6 +171,15 @@ TEST(IgnisSealedPolicyTest, FixedPolicies) {
+   ASSERT_TRUE(value);
+   EXPECT_THAT(value->GetList(), ElementsAre("*"));
+ 
++  for (const char* name :
++       {policy::key::kTranslateEnabled, policy::key::kPasswordManagerEnabled,
++        policy::key::kAutofillAddressEnabled,
++        policy::key::kAutofillCreditCardEnabled}) {
++    value = policies.GetValue(name, base::Value::Type::BOOLEAN);
++    ASSERT_TRUE(value) << name;
++    EXPECT_FALSE(value->GetBool()) << name;
++  }
++
+   // Not even an empty list: these must come from nowhere.
+   EXPECT_FALSE(policies.Get(policy::key::kExtensionInstallForcelist));
+   EXPECT_FALSE(policies.Get(policy::key::kCACertificates));
+@@ -220,6 +229,25 @@ TEST_F(IgnisStandaloneTest, EverythingIsSealed) {
+   EXPECT_TRUE(IsCommandBlockedForSealedApp(IDC_NEW_TAB));
+ }
+ 
++TEST_F(IgnisStandaloneTest, OnlyTheWindowIsLeftOfTheBrowser) {
++  for (int id : {IDC_BACK, IDC_RELOAD, IDC_HOME, IDC_FIND, IDC_ZOOM_PLUS,
++                 IDC_CLOSE_TAB, IDC_NEW_TAB, IDC_HELP_PAGE_VIA_KEYBOARD,
++                 IDC_SHOW_APP_MENU, IDC_FOCUS_MENU_BAR, IDC_FOCUS_NEXT_PANE,
++                 IDC_CARET_BROWSING_TOGGLE, IDC_TASK_MANAGER, IDC_PRINT,
++                 IDC_DEV_TOOLS}) {
++    EXPECT_TRUE(IsCommandBlockedForSealedApp(id)) << id;
++  }
++  for (int id : {IDC_FULLSCREEN, IDC_CLOSE_WINDOW, IDC_EXIT,
++                 IDC_MINIMIZE_WINDOW, IDC_COPY, IDC_PASTE}) {
++    EXPECT_FALSE(IsCommandBlockedForSealedApp(id)) << id;
++  }
++}
++
++TEST(IgnisSealedAppTest, NoPinchZoomInAGame) {
++  EXPECT_THAT(kForcedSwitches,
++              testing::Contains(testing::StrEq("disable-pinch")));
++}
++
+ TEST(IgnisSealedAppTest, Commands) {
+   EXPECT_FALSE(IsStandaloneApp());
+   EXPECT_FALSE(IsSealedContents(nullptr));
+diff --git a/chrome/browser/ignis/sealed_app.cc b/chrome/browser/ignis/sealed_app.cc
+index 29496e4..ce15eb0 100644
+--- a/chrome/browser/ignis/sealed_app.cc
++++ b/chrome/browser/ignis/sealed_app.cc
+@@ -77,6 +77,23 @@ bool IsSealedContents(content::WebContents* web_contents) {
+ }
+ 
+ bool IsCommandBlockedForSealedApp(int id) {
++  // A stand-alone game is not a browser: only what its window does is left. Its
++  // keys are cut down to F11 and Alt+F4 (BrowserView::LoadAccelerators).
++  if (IsStandaloneApp()) {
++    switch (id) {
++      case IDC_CLOSE_WINDOW:
++      case IDC_COPY:
++      case IDC_CUT:
++      case IDC_EXIT:
++      case IDC_FULLSCREEN:
++      case IDC_MAXIMIZE_WINDOW:
++      case IDC_MINIMIZE_WINDOW:
++      case IDC_PASTE:
++        return false;
++      default:
++        return true;
++    }
++  }
+   switch (id) {
+     case IDC_BASIC_PRINT:
+     case IDC_CONTENT_CONTEXT_INSPECTBACKGROUNDPAGE:
+@@ -98,17 +115,6 @@ bool IsCommandBlockedForSealedApp(int id) {
+     case IDC_SAVE_PAGE:
+     case IDC_VIEW_SOURCE:
+       return true;
+-    // Windows that are not the game.
+-    case IDC_MANAGE_EXTENSIONS:
+-    case IDC_NEW_INCOGNITO_WINDOW:
+-    case IDC_NEW_TAB:
+-    case IDC_NEW_WINDOW:
+-    case IDC_OPEN_FILE:
+-    case IDC_OPTIONS:
+-    case IDC_RESTORE_TAB:
+-    case IDC_SHOW_DOWNLOADS:
+-    case IDC_SHOW_HISTORY:
+-      return IsStandaloneApp();
+     default:
+       return false;
+   }
+diff --git a/chrome/browser/ignis/sealed_policy_provider.cc b/chrome/browser/ignis/sealed_policy_provider.cc
+index 783fac3..a559429 100644
+--- a/chrome/browser/ignis/sealed_policy_provider.cc
++++ b/chrome/browser/ignis/sealed_policy_provider.cc
+@@ -51,6 +51,11 @@ base::DictValue GetSealedPolicies() {
+       .Set(policy::key::kBrowserAddPersonEnabled, false)
+       .Set(policy::key::kBrowserSignin, 0)
+       .Set(policy::key::kSyncDisabled, true)
++      // Nothing of a browser over the game.
++      .Set(policy::key::kTranslateEnabled, false)
++      .Set(policy::key::kPasswordManagerEnabled, false)
++      .Set(policy::key::kAutofillAddressEnabled, false)
++      .Set(policy::key::kAutofillCreditCardEnabled, false)
+       // No browser business in a game.
+       .Set(policy::key::kComponentUpdatesEnabled, false)
+       .Set(policy::key::kDefaultBrowserSettingEnabled, false)
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
+index 7dbf9fb..15028a3 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
++++ b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
+@@ -28,6 +28,7 @@ if (!is_android) {
+       "//chrome/browser/ui:browser_command_controller",
+       "//chrome/browser/ui:browser_commands",
+       "//chrome/browser/ui:browser_tabstrip",
++      "//components/ignis/lockdown:browser_start",
+       "//chrome/browser/ui:browser_window_header",
+       "//chrome/browser/ui:tab_dialogs",
+       "//chrome/browser/ui:tab_modal_confirm_dialog",
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+index f36f7bd..8aec869 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -68,6 +68,7 @@
+ #include "components/custom_handlers/register_protocol_handler_permission_request.h"
+ #include "components/find_in_page/find_tab_helper.h"
+ #include "components/headless/console_message_logger/headless_console_message_logger.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/javascript_dialogs/tab_modal_dialog_manager.h"
+ #include "components/page_load_metrics/browser/metrics_web_contents_observer.h"
+ #include "components/paint_preview/browser/paint_preview_client.h"
+@@ -465,7 +466,19 @@ void BrowserWebContentsDelegate::SetTopControlsGestureScrollInProgress(
+   window_->SetTopControlsGestureScrollInProgress(in_progress);
+ }
+ 
++bool BrowserWebContentsDelegate::HandleContextMenu(
++    content::RenderFrameHost& render_frame_host,
++    const content::ContextMenuParams& params) {
++  // A stand-alone game has no menu of a browser on a right click. The page has
++  // the click and can show its own.
++  return ignis::IsStandaloneApp();
++}
++
+ bool BrowserWebContentsDelegate::CanOverscrollContent() {
++  // A swipe must not leave a stand-alone game.
++  if (ignis::IsStandaloneApp()) {
++    return false;
++  }
+ #if defined(USE_AURA)
+   return OverscrollPrefManager::From(&browser_.get())->CanOverscrollContent();
+ #else
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
+index e472bcf..ec3f444 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
+@@ -77,6 +77,8 @@ class BrowserWebContentsDelegate : public content::WebContentsDelegate {
+   int GetVirtualKeyboardHeight(content::WebContents* contents) override;
+   void SetTopControlsGestureScrollInProgress(bool in_progress) override;
+   bool CanOverscrollContent() override;
++  bool HandleContextMenu(content::RenderFrameHost& render_frame_host,
++                         const content::ContextMenuParams& params) override;
+   bool ShouldPreserveAbortedURLs(content::WebContents* source) override;
+   void SetFocusToLocationBar() override;
+   void PreHandleDragUpdate(const content::DropData& drop_data,
+diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
+index 477d09e..3b9cbf9 100644
+--- a/chrome/browser/ui/ignis/BUILD.gn
++++ b/chrome/browser/ui/ignis/BUILD.gn
+@@ -207,6 +207,7 @@ source_set("browser_tests") {
+     "ask_browsertest.cc",
+     "big_games_browsertest.cc",
+     "game_updates_browsertest.cc",
++    "standalone_window_browsertest.cc",
+     "start_page_browsertest.cc",
+     "test_message_reader.cc",
+     "test_message_reader.h",
+diff --git a/chrome/browser/ui/ignis/standalone_window_browsertest.cc b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
+new file mode 100644
+index 0000000..c89f3c1
+--- /dev/null
++++ b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
+@@ -0,0 +1,189 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// A finished stand-alone game shows nothing of a browser. The same game
++// installed in the browser keeps what it had.
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/command_line.h"
++#include "base/test/scoped_command_line.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/download/download_core_service.h"
++#include "chrome/browser/download/download_core_service_factory.h"
++#include "chrome/browser/ui/accelerator_table.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/browser_widget.h"
++#include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_frame_toolbar_view.h"
++#include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_toolbar_button_container.h"
++#include "chrome/browser/ui/web_applications/app_browser_controller.h"
++#include "chrome/browser/ui/web_applications/test/isolated_web_app_test_utils.h"
++#include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
++#include "chrome/browser/web_applications/isolated_web_apps/test/isolated_web_app_builder.h"
++#include "components/ignis/lockdown/app_switches.h"
++#include "components/ignis/lockdown/browser_start.h"
++#include "components/webapps/isolated_web_apps/key_distribution/ignis/trust_list.h"
++#include "content/public/browser/context_menu_params.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_delegate.h"
++#include "content/public/test/browser_test.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/accelerators/accelerator.h"
++#include "ui/base/models/menu_model.h"
++#include "ui/events/event_constants.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++
++namespace ignis {
++
++namespace {
++
++using web_app::BundledIsolatedWebApp;
++using web_app::IsolatedWebAppUrlInfo;
++
++class IgnisStandaloneWindowBrowserTest
++    : public web_app::IsolatedWebAppBrowserTestHarness {
++ public:
++  IgnisStandaloneWindowBrowserTest() {
++    SetBrowserStartForTesting(&clean_);
++    // This build has no key.
++    SetTrustListReadyForTesting(true);
++  }
++
++  ~IgnisStandaloneWindowBrowserTest() override {
++    SetTrustListReadyForTesting(std::nullopt);
++    SetBrowserStartForTesting(nullptr);
++  }
++
++ protected:
++  // Installs a game and opens its window, as a stand-alone program or as a game
++  // of the browser. The page counts the keys that reach it and takes none.
++  content::RenderFrameHost* OpenGame(bool standalone) {
++    game_ = web_app::IsolatedWebAppBuilder(
++                web_app::ManifestBuilder().SetName("Star Miner"))
++                .BuildBundle();
++    const auto info =
++        game_->Install(profile(), BundledIsolatedWebApp::DoNotTrustKey());
++    CHECK(info.has_value()) << info.error();
++    if (standalone) {
++      command_line_.emplace();
++      base::CommandLine* const line = command_line_->GetProcessCommandLine();
++      line->AppendSwitchPath(kIgnisAppSwitch, game_->path());
++      line->AppendSwitchASCII(kIgnisAppIdSwitch, info->web_bundle_id().id());
++    }
++    return OpenApp(info->app_id());
++  }
++
++  static BrowserView* ViewOf(BrowserWindowInterface* window) {
++    return BrowserView::GetBrowserViewForBrowser(window);
++  }
++
++  static bool Registered(BrowserView* view,
++                         ui::KeyboardCode key,
++                         int modifiers) {
++    return view->IsAcceleratorRegistered(ui::Accelerator(key, modifiers));
++  }
++
++  const BrowserStart clean_;
++  std::unique_ptr<web_app::ScopedBundledIsolatedWebApp> game_;
++  std::optional<base::test::ScopedCommandLine> command_line_;
++};
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, NoMenuButtonNoAddress) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  BrowserWindowInterface* const window = GetBrowserFromFrame(frame);
++  web_app::AppBrowserController* const app =
++      web_app::AppBrowserController::From(window);
++  ASSERT_TRUE(app);
++  EXPECT_FALSE(app->HasTitlebarMenuButton());
++  EXPECT_FALSE(app->HasTitlebarAppOriginText());
++  WebAppFrameToolbarView* const toolbar =
++      ViewOf(window)->web_app_frame_toolbar_for_testing();
++  ASSERT_TRUE(toolbar);
++  EXPECT_FALSE(toolbar->get_right_container_for_testing()->web_app_menu_button());
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       OnlyF11AndAltF4AreTheWindows) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  BrowserWindowInterface* const window = GetBrowserFromFrame(frame);
++  BrowserView* const view = ViewOf(window);
++  const ui::Accelerator fullscreen(ui::VKEY_F11, ui::EF_NONE);
++  const ui::Accelerator close(ui::VKEY_F4, ui::EF_ALT_DOWN);
++  for (const AcceleratorMapping& entry : GetAcceleratorList()) {
++    const ui::Accelerator key(entry.keycode, entry.modifiers);
++    EXPECT_EQ(view->IsAcceleratorRegistered(key),
++              key == fullscreen || key == close)
++        << "command " << entry.command_id << " key " << entry.keycode
++        << " modifiers " << entry.modifiers;
++  }
++  // The same commands on other roads (mouse buttons, the wheel, a menu).
++  for (int id : {IDC_BACK, IDC_FORWARD, IDC_RELOAD, IDC_HOME, IDC_FIND,
++                 IDC_ZOOM_PLUS, IDC_ZOOM_MINUS, IDC_CLOSE_TAB, IDC_NEW_TAB,
++                 IDC_NEW_WINDOW, IDC_HELP_PAGE_VIA_KEYBOARD, IDC_SHOW_APP_MENU,
++                 IDC_FOCUS_MENU_BAR, IDC_FOCUS_TOOLBAR,
++                 IDC_CARET_BROWSING_TOGGLE, IDC_TASK_MANAGER, IDC_PRINT,
++                 IDC_SAVE_PAGE, IDC_VIEW_SOURCE, IDC_DEV_TOOLS}) {
++    EXPECT_FALSE(chrome::IsCommandEnabled(window, id)) << id;
++  }
++  EXPECT_TRUE(chrome::IsCommandEnabled(window, IDC_FULLSCREEN));
++  EXPECT_TRUE(chrome::IsCommandEnabled(window, IDC_CLOSE_WINDOW));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       TheWindowMenuHasNothingOfABrowser) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  BrowserView* const view = ViewOf(GetBrowserFromFrame(frame));
++  EXPECT_EQ(view->browser_widget()->GetSystemMenuModel()->GetItemCount(), 0u);
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       NoContextMenuAndNoSwipeBack) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  content::WebContents* const contents =
++      content::WebContents::FromRenderFrameHost(frame);
++  content::WebContentsDelegate* const delegate = contents->GetDelegate();
++  EXPECT_TRUE(delegate->HandleContextMenu(*frame, content::ContextMenuParams()));
++  EXPECT_FALSE(delegate->CanOverscrollContent());
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, NoDownloadsButton) {
++  OpenGame(/*standalone=*/true);
++  EXPECT_FALSE(DownloadCoreServiceFactory::GetForBrowserContext(profile())
++                   ->IsDownloadUiEnabled());
++}
++
++// The way of a game that is installed in the browser does not change.
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       AnInstalledGameKeepsItsWindow) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/false);
++  BrowserWindowInterface* const window = GetBrowserFromFrame(frame);
++  web_app::AppBrowserController* const app =
++      web_app::AppBrowserController::From(window);
++  ASSERT_TRUE(app);
++  EXPECT_TRUE(app->HasTitlebarMenuButton());
++  EXPECT_TRUE(app->HasTitlebarAppOriginText());
++  BrowserView* const view = ViewOf(window);
++  EXPECT_TRUE(view->web_app_frame_toolbar_for_testing()
++                  ->get_right_container_for_testing()
++                  ->web_app_menu_button());
++  EXPECT_TRUE(Registered(view, ui::VKEY_R, ui::EF_CONTROL_DOWN));
++  EXPECT_TRUE(Registered(view, ui::VKEY_F5, ui::EF_NONE));
++  EXPECT_TRUE(chrome::IsCommandEnabled(window, IDC_RELOAD));
++  EXPECT_TRUE(chrome::IsCommandEnabled(window, IDC_ZOOM_PLUS));
++  EXPECT_GT(view->browser_widget()->GetSystemMenuModel()->GetItemCount(), 0u);
++  EXPECT_FALSE(content::WebContents::FromRenderFrameHost(frame)
++                   ->GetDelegate()
++                   ->HandleContextMenu(*frame, content::ContextMenuParams()));
++  EXPECT_TRUE(DownloadCoreServiceFactory::GetForBrowserContext(profile())
++                  ->IsDownloadUiEnabled());
++}
++
++}  // namespace
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+index bac0151..c228bc3 100644
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -264,6 +264,7 @@
+ #include "components/feature_engagement/public/event_constants.h"
+ #include "components/feature_engagement/public/feature_constants.h"
+ #include "components/feature_engagement/public/tracker.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/infobars/content/content_infobar_manager.h"
+ #include "components/javascript_dialogs/app_modal_dialog_controller.h"
+ #include "components/javascript_dialogs/app_modal_dialog_queue.h"
+@@ -5801,6 +5802,14 @@ void BrowserView::LoadAccelerators() {
+       continue;
+     }
+ 
++    // A stand-alone game: F11 and Alt+F4 are the window's. Every other key is
++    // the game's, also when its page does not take it (Ctrl+W, F5, Ctrl+P).
++    if (ignis::IsStandaloneApp() &&
++        !(entry.keycode == ui::VKEY_F11 && entry.modifiers == ui::EF_NONE) &&
++        !(entry.keycode == ui::VKEY_F4 && entry.modifiers == ui::EF_ALT_DOWN)) {
++      continue;
++    }
++
+ #if BUILDFLAG(IS_CHROMEOS)
+     if (is_captive_portal_signin_window) {
+       int command = entry.command_id;
+diff --git a/chrome/browser/ui/views/frame/system_menu_model_builder.cc b/chrome/browser/ui/views/frame/system_menu_model_builder.cc
+index 1c56476..032e63d 100644
+--- a/chrome/browser/ui/views/frame/system_menu_model_builder.cc
++++ b/chrome/browser/ui/views/frame/system_menu_model_builder.cc
+@@ -26,6 +26,7 @@
+ #include "chrome/common/chrome_features.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/grit/generated_resources.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "components/user_education/common/new_badge/new_badge_controller.h"
+ #include "components/vector_icons/vector_icons.h"
+@@ -118,6 +119,10 @@ void SystemMenuModelBuilder::Init() {
+ }
+ 
+ void SystemMenuModelBuilder::BuildMenu(ui::SimpleMenuModel* model) {
++  // A stand-alone game's window menu holds what the system itself puts there.
++  if (ignis::IsStandaloneApp()) {
++    return;
++  }
+   // We add the menu items in reverse order so that insertion_index never needs
+   // to change.
+   if (browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
+diff --git a/chrome/browser/ui/views/web_apps/frame_toolbar/web_app_toolbar_button_container.cc b/chrome/browser/ui/views/web_apps/frame_toolbar/web_app_toolbar_button_container.cc
+index 7dc2362..64839df 100644
+--- a/chrome/browser/ui/views/web_apps/frame_toolbar/web_app_toolbar_button_container.cc
++++ b/chrome/browser/ui/views/web_apps/frame_toolbar/web_app_toolbar_button_container.cc
+@@ -32,6 +32,7 @@
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/common/chrome_features.h"
+ #include "chrome/grit/generated_resources.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "components/webapps/browser/installable/installable_metrics.h"
+@@ -180,6 +181,7 @@ WebAppToolbarButtonContainer::WebAppToolbarButtonContainer(
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
+   if (app_controller->AppUsesWindowControlsOverlay() &&
++      !ignis::IsStandaloneApp() &&
+       !base::FeatureList::IsEnabled(
+           features::kDesktopPWAsWindowControlsOverlayWithNoToggle)) {
+     window_controls_overlay_toggle_button_ = AddChildView(
+diff --git a/chrome/browser/ui/web_applications/BUILD.gn b/chrome/browser/ui/web_applications/BUILD.gn
+index 1a7a463..2db742c 100644
+--- a/chrome/browser/ui/web_applications/BUILD.gn
++++ b/chrome/browser/ui/web_applications/BUILD.gn
+@@ -212,6 +212,7 @@ source_set("impl") {
+ 
+     deps += [
+       ":launch_utils",
++      "//components/ignis/lockdown:browser_start",
+       "//chrome/browser:browser_process",
+       "//chrome/browser/app_mode",
+       "//chrome/browser/apps/app_service",
+diff --git a/chrome/browser/ui/web_applications/app_browser_controller.cc b/chrome/browser/ui/web_applications/app_browser_controller.cc
+index e833eb9..a6aba49 100644
+--- a/chrome/browser/ui/web_applications/app_browser_controller.cc
++++ b/chrome/browser/ui/web_applications/app_browser_controller.cc
+@@ -45,6 +45,7 @@
+ #include "chrome/common/chrome_render_frame.mojom.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/themes/autogenerated_theme_util.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/security_state/core/security_state.h"
+ #include "components/url_formatter/url_formatter.h"
+ #include "components/webapps/browser/installable/installable_evaluator.h"
+@@ -430,7 +431,9 @@ bool AppBrowserController::HasTitlebarMenuButton() const {
+   // Hide for system apps.
+   return !system_app();
+ #else
+-  return true;
++  // A finished stand-alone game is not a browser: its window has no menu of one.
++  // A game installed in the browser keeps it (permissions, uninstall).
++  return !ignis::IsStandaloneApp();
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ }
+ 
+@@ -441,7 +444,8 @@ bool AppBrowserController::HasTitlebarAppOriginText() const {
+     return false;
+   }
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+-  return true;
++  // No address flashes in the title bar of a stand-alone game.
++  return !ignis::IsStandaloneApp();
+ }
+ 
+ bool AppBrowserController::HasTitlebarContentSettings() const {
+diff --git a/components/ignis/lockdown/app_switches.h b/components/ignis/lockdown/app_switches.h
+index 4c589e2..149a421 100644
+--- a/components/ignis/lockdown/app_switches.h
++++ b/components/ignis/lockdown/app_switches.h
+@@ -55,6 +55,7 @@ inline constexpr const char* kForcedSwitches[] = {
+     "no-first-run",
+     "no-default-browser-check",
+     "enable-aggressive-domstorage-flushing",
++    "disable-pinch",
+ };
+ 
+ // What the browser process of 159 puts on a child command line when its own

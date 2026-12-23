@@ -1,0 +1,3 @@
+# Our Windows programs carry Microsoft's C library in themselves: a player's computer may lack vcruntime140.dll.
+[target.'cfg(windows)']
+rustflags = ["-Ctarget-feature=+crt-static"]

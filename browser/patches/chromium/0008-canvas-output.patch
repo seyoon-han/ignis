@@ -1,0 +1,4534 @@
+diff --git a/chrome/app/generated_resources.grd b/chrome/app/generated_resources.grd
+index 49ae288c4512369fbb5d006924ca7dc326f95801..c5e1f843e60ce59c26c6f11a60bdc4fc79987450 100644
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -3665,6 +3665,23 @@ are declared in tools/grit/grit_args.gni.
+         </message>
+       </if>
+ 
++      <!-- Ignis: an app's picture for other programs -->
++      <message name="IDS_IGNIS_OUTPUT_PROMPT_TITLE" desc="Title of the question whether an installed app may show its picture to other programs on this computer.">
++        Let <ph name="APP">$1<ex>Studio</ex></ph> show its picture to other programs?
++      </message>
++      <message name="IDS_IGNIS_OUTPUT_PROMPT_TEXT" desc="Text of the question whether an installed app may show its picture to other programs on this computer.">
++        Every program on this computer can then see and record what the app sends, also while its window is minimized. A colored border around the page shows when it does. You can take this back in the app's menu.
++      </message>
++      <message name="IDS_IGNIS_OUTPUT_ALLOW" desc="Button that lets an installed app show its picture to other programs.">
++        Allow
++      </message>
++      <message name="IDS_IGNIS_OUTPUT_BLOCK" desc="Button that does not let an installed app show its picture to other programs.">
++        Don't allow
++      </message>
++      <message name="IDS_IGNIS_OUTPUT_FORGET" desc="Menu text for ending what an installed app shows to other programs and asking again next time.">
++        Stop and ask again about showing the picture to other programs
++      </message>
++
+       <message name="IDS_REVIEW_APP_UPDATE" desc="Menu text for reviewing a pending update for the current web app.">
+         Review app update
+       </message>
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index f0295d4a065e2307b2eca2918c7bb2ecbc2e9ad0..41badb70101c97a7f46eb7294af2c50482d86a20 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -720,6 +720,7 @@
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
++#include "chrome/browser/ui/web_applications/ignis_output_prompt.h"
+ #include "chrome/browser/web_applications/web_app_utils.h"
+ #include "extensions/browser/mime_handler/mime_handler_fallback_url_loader_request_interceptor.h"
+ #endif  // !BUILDFLAG(IS_ANDROID)
+@@ -1792,6 +1793,9 @@ void ChromeContentBrowserClient::MaybeSetTargetNetwork(
+ 
+ std::unique_ptr<content::BrowserMainParts>
+ ChromeContentBrowserClient::CreateBrowserMainParts(bool is_integration_test) {
++#if !BUILDFLAG(IS_ANDROID)
++  web_app::InstallIgnisOutputPrompt();
++#endif
+   return ChromeBrowserMainParts::Create(
+       is_integration_test, &startup_data_,
+       base::BindOnce(&ChromeContentBrowserClient::InitOnUIThread,
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..d5faf4d16f086adb9a15730eb7feab879fc3d433 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -340,6 +340,7 @@
+ #include "chrome/browser/ui/webui/tab_search/tab_search_prefs.h"
+ #include "chrome/browser/upgrade_detector/upgrade_detector.h"
+ #include "chrome/browser/user_education/browser_user_education_storage_service.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h"
+ #include "chrome/browser/webauthn/chrome_authenticator_request_delegate.h"
+ #include "components/headless/policy/headless_mode_prefs.h"  // nogncheck crbug.com/40147906
+ #include "components/live_caption/live_caption_controller.h"
+@@ -2384,6 +2385,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   tab_groups::saved_tab_groups::prefs::RegisterProfilePrefs(registry);
+   tab_search_prefs::RegisterProfilePrefs(registry);
+   toolbar::RegisterProfilePrefs(registry);
++  web_app::RegisterIgnisOutputProfilePrefs(registry);
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+ #if BUILDFLAG(ENABLE_LENS_OVERLAY_BACKEND)
+diff --git a/chrome/browser/ui/web_applications/BUILD.gn b/chrome/browser/ui/web_applications/BUILD.gn
+index 9795f3c0f47971566c6f0d85fbb82204061c18a7..1a7a463034c71572238cc6e6829a69c79a977256 100644
+--- a/chrome/browser/ui/web_applications/BUILD.gn
++++ b/chrome/browser/ui/web_applications/BUILD.gn
+@@ -48,6 +48,7 @@ source_set("web_applications") {
+       "app_browser_controller.h",
+       "diagnostics/app_type_initialized_event.h",
+       "diagnostics/web_app_icon_health_checks.h",
++      "ignis_output_sign.h",
+       "navigation_capturing_process.h",
+       "navigation_capturing_redirection_throttle.h",
+       "navigation_handle_user_data_forwarder.h",
+@@ -201,6 +202,9 @@ source_set("impl") {
+       "web_app_tabbed_utils.cc",
+       "ignis_game_install.cc",
+       "ignis_game_install.h",
++      "ignis_output_prompt.cc",
++      "ignis_output_prompt.h",
++      "ignis_output_sign.cc",
+       "web_app_ui_manager_impl.cc",
+       "web_app_ui_utils.cc",
+       "webui_web_app_navigation_throttle.cc",
+@@ -215,6 +219,7 @@ source_set("impl") {
+       "//chrome/browser/engagement",
+       "//chrome/browser/infobars",
+       "//chrome/browser/media/router:media_router_feature",
++      "//chrome/browser/media/webrtc",
+       "//chrome/browser/notifications",
+       "//chrome/browser/permissions",
+       "//chrome/browser/policy:policy_util",
+@@ -223,9 +228,11 @@ source_set("impl") {
+       "//chrome/browser/ui:intent_picker_tab_helper",
+       "//chrome/browser/ui:ui_features",
+       "//chrome/browser/ui/browser_window_theme_observer",
++      "//chrome/browser/ui/dialogs:browser_dialogs",
+       "//chrome/browser/ui/extensions",
+       "//chrome/browser/ui/profiles",
+       "//chrome/browser/ui/tabs:tab_menu",
++      "//chrome/browser/ui/views/tab_sharing",
+       "//chrome/browser/ui/views/web_apps:web_app_blocked_migration_infobar_delegate",
+       "//chrome/browser/ui/views/web_apps:web_app_update_review_dialog",
+       "//chrome/browser/ui/waap:window_creation",
+diff --git a/chrome/browser/ui/web_applications/ignis_output_prompt.cc b/chrome/browser/ui/web_applications/ignis_output_prompt.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc3f881f84b6ad87c0287d0a116710836cc827c1
+--- /dev/null
++++ b/chrome/browser/ui/web_applications/ignis_output_prompt.cc
+@@ -0,0 +1,203 @@
++// Copyright 2026 The Ignis Authors
++
++#include "chrome/browser/ui/web_applications/ignis_output_prompt.h"
++
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/dialogs/browser_dialogs.h"
++#include "chrome/browser/ui/web_applications/ignis_output_sign.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h"
++#include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
++#include "chrome/browser/web_applications/web_app_provider.h"
++#include "chrome/browser/web_applications/web_app_registrar.h"
++#include "chrome/grit/generated_resources.h"
++#include "content/public/browser/document_user_data.h"
++#include "content/public/browser/ignis_canvas_output.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/models/dialog_model.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "url/origin.h"
++
++namespace web_app {
++
++namespace {
++
++// On the main document in which the user closed the question without an answer.
++// It is not asked there again, neither from another frame.
++class IgnisOutputQuestionClosed
++    : public content::DocumentUserData<IgnisOutputQuestionClosed> {
++ public:
++  ~IgnisOutputQuestionClosed() override = default;
++
++ private:
++  friend class content::DocumentUserData<IgnisOutputQuestionClosed>;
++
++  explicit IgnisOutputQuestionClosed(content::RenderFrameHost* main_frame)
++      : content::DocumentUserData<IgnisOutputQuestionClosed>(main_frame) {}
++
++  DOCUMENT_USER_DATA_KEY_DECL();
++};
++
++DOCUMENT_USER_DATA_KEY_IMPL(IgnisOutputQuestionClosed);
++
++// The open question of one window. Two outputs that start together ask once.
++class IgnisOutputPrompt
++    : public content::WebContentsUserData<IgnisOutputPrompt> {
++ public:
++  ~IgnisOutputPrompt() override = default;
++
++  bool is_open() const { return !waiting_.empty(); }
++
++  void Ask(const url::Origin& app_origin,
++           const std::u16string& app_name,
++           base::OnceCallback<void(bool)> callback) {
++    const bool open = is_open();
++    waiting_.push_back(std::move(callback));
++    if (open) {
++      return;
++    }
++    // Every way out ends in the last of these.
++    ui::DialogModel::Builder builder;
++    builder.SetInternalName("IgnisOutputPrompt")
++        .SetTitle(
++            l10n_util::GetStringFUTF16(IDS_IGNIS_OUTPUT_PROMPT_TITLE, app_name))
++        .AddParagraph(ui::DialogModelLabel(
++            l10n_util::GetStringUTF16(IDS_IGNIS_OUTPUT_PROMPT_TEXT)))
++        .AddOkButton(
++            base::BindOnce(&IgnisOutputPrompt::OnAnswer,
++                           weak_factory_.GetWeakPtr(), app_origin, true),
++            ui::DialogModel::Button::Params().SetLabel(
++                l10n_util::GetStringUTF16(IDS_IGNIS_OUTPUT_ALLOW)))
++        .AddCancelButton(
++            base::BindOnce(&IgnisOutputPrompt::OnAnswer,
++                           weak_factory_.GetWeakPtr(), app_origin, false),
++            ui::DialogModel::Button::Params().SetLabel(
++                l10n_util::GetStringUTF16(IDS_IGNIS_OUTPUT_BLOCK)))
++        // The page chooses the moment, maybe while the user is typing.
++        .OverrideDefaultButton(ui::mojom::DialogButton::kNone)
++        .SetDialogDestroyingCallback(base::BindOnce(
++            &IgnisOutputPrompt::OnClosed, weak_factory_.GetWeakPtr()));
++    chrome::ShowTabModal(builder.Build(), &GetWebContents());
++  }
++
++ private:
++  friend class content::WebContentsUserData<IgnisOutputPrompt>;
++
++  explicit IgnisOutputPrompt(content::WebContents* web_contents)
++      : content::WebContentsUserData<IgnisOutputPrompt>(*web_contents) {}
++
++  void OnAnswer(const url::Origin& app_origin, bool allowed) {
++    SetIgnisOutputAllowed(
++        Profile::FromBrowserContext(GetWebContents().GetBrowserContext()),
++        app_origin, allowed);
++    Reply(allowed);
++  }
++
++  // After an answer, too.
++  void OnClosed() {
++    if (waiting_.empty()) {
++      return;
++    }
++    if (!GetWebContents().IsBeingDestroyed()) {
++      IgnisOutputQuestionClosed::GetOrCreateForCurrentDocument(
++          GetWebContents().GetPrimaryMainFrame());
++    }
++    Reply(false);
++  }
++
++  void Reply(bool allowed) {
++    std::vector<base::OnceCallback<void(bool)>> waiting =
++        std::exchange(waiting_, {});
++    for (base::OnceCallback<void(bool)>& callback : waiting) {
++      std::move(callback).Run(allowed);
++    }
++  }
++
++  std::vector<base::OnceCallback<void(bool)>> waiting_;
++  base::WeakPtrFactory<IgnisOutputPrompt> weak_factory_{this};
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(IgnisOutputPrompt);
++
++// Answers from what the user said before about the app in the frame, or asks.
++void RequestPermission(content::RenderFrameHost& render_frame_host,
++                       Profile* profile,
++                       const std::string& app_name,
++                       base::OnceCallback<void(bool)> callback) {
++  const url::Origin app_origin = render_frame_host.GetLastCommittedOrigin();
++  if (std::optional<bool> allowed = IsIgnisOutputAllowed(profile, app_origin)) {
++    std::move(callback).Run(*allowed);
++    return;
++  }
++  auto* web_contents =
++      content::WebContents::FromRenderFrameHost(&render_frame_host);
++  IgnisOutputPrompt::CreateForWebContents(web_contents);
++  auto* prompt = IgnisOutputPrompt::FromWebContents(web_contents);
++  // The page must not choose the moment all by itself.
++  if (!prompt->is_open() && (!render_frame_host.HasTransientUserActivation() ||
++                             IgnisOutputQuestionClosed::GetForCurrentDocument(
++                                 render_frame_host.GetOutermostMainFrame()))) {
++    std::move(callback).Run(false);
++    return;
++  }
++  prompt->Ask(app_origin, base::UTF8ToUTF16(app_name), std::move(callback));
++}
++
++void RequestOutput(
++    content::RenderFrameHost& render_frame_host,
++    base::OnceCallback<void(std::optional<content::IgnisCanvasOutputGrant>)>
++        callback) {
++  Profile* profile =
++      Profile::FromBrowserContext(render_frame_host.GetBrowserContext());
++  const base::expected<IsolatedWebAppUrlInfo, std::string> url_info =
++      IsolatedWebAppUrlInfo::Create(
++          render_frame_host.GetLastCommittedOrigin().GetURL());
++  WebAppProvider* provider = WebAppProvider::GetForWebApps(profile);
++  content::WebContents* web_contents =
++      content::WebContents::FromRenderFrameHost(&render_frame_host);
++  if (!url_info.has_value() || !provider || !web_contents) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  const std::string app_name =
++      provider->registrar_unsafe().GetAppShortName(url_info->app_id());
++  RequestPermission(
++      render_frame_host, profile, app_name,
++      base::BindOnce(
++          [](base::WeakPtr<content::WebContents> web_contents,
++             const std::string& app_name,
++             base::OnceCallback<void(
++                 std::optional<content::IgnisCanvasOutputGrant>)> callback,
++             bool allowed) {
++            if (!allowed || !web_contents) {
++              std::move(callback).Run(std::nullopt);
++              return;
++            }
++            content::IgnisCanvasOutputGrant grant;
++            grant.app_name = app_name;
++            grant.sign = ShowIgnisOutputSign(*web_contents);
++            std::move(callback).Run(std::move(grant));
++          },
++          web_contents->GetWeakPtr(), app_name, std::move(callback)));
++}
++
++}  // namespace
++
++void InstallIgnisOutputPrompt() {
++  content::SetIgnisCanvasOutputRequestCallback(
++      base::BindRepeating(&RequestOutput));
++}
++
++}  // namespace web_app
+diff --git a/chrome/browser/ui/web_applications/ignis_output_prompt.h b/chrome/browser/ui/web_applications/ignis_output_prompt.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d7557d13443868b19b503886dbd315cf8019ee4
+--- /dev/null
++++ b/chrome/browser/ui/web_applications/ignis_output_prompt.h
+@@ -0,0 +1,14 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CHROME_BROWSER_UI_WEB_APPLICATIONS_IGNIS_OUTPUT_PROMPT_H_
++#define CHROME_BROWSER_UI_WEB_APPLICATIONS_IGNIS_OUTPUT_PROMPT_H_
++
++namespace web_app {
++
++// From now on the user decides which installed apps show canvases to other
++// programs. Each app is asked about once, after a click or a key press in it.
++void InstallIgnisOutputPrompt();
++
++}  // namespace web_app
++
++#endif  // CHROME_BROWSER_UI_WEB_APPLICATIONS_IGNIS_OUTPUT_PROMPT_H_
+diff --git a/chrome/browser/ui/web_applications/ignis_output_sign.cc b/chrome/browser/ui/web_applications/ignis_output_sign.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..457f8932d1d995d6d71c1fd5943c061a8dcc8108
+--- /dev/null
++++ b/chrome/browser/ui/web_applications/ignis_output_sign.cc
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Ignis Authors
++
++#include "chrome/browser/ui/web_applications/ignis_output_sign.h"
++
++#include <limits>
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
++#include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
++#include "chrome/browser/ui/views/tab_sharing/tab_capture_contents_border_helper.h"
++#include "content/public/browser/media_stream_request.h"
++#include "content/public/browser/web_contents.h"
++#include "third_party/blink/public/common/mediastream/media_stream_request.h"
++#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
++
++namespace web_app {
++
++namespace {
++
++using CaptureSessionId = TabCaptureContentsBorderHelper::CaptureSessionId;
++
++// Real captures count up from zero.
++CaptureSessionId GetNextSessionId() {
++  static CaptureSessionId next_id =
++      std::numeric_limits<CaptureSessionId>::max();
++  return next_id--;
++}
++
++void RemoveSign(base::WeakPtr<content::WebContents> web_contents,
++                CaptureSessionId session_id,
++                std::unique_ptr<content::MediaStreamUI> indicator) {
++  // Takes the mark on the tab back, and lets the page be frozen again.
++  indicator.reset();
++  if (!web_contents || web_contents->IsBeingDestroyed()) {
++    return;
++  }
++  if (auto* border =
++          TabCaptureContentsBorderHelper::FromWebContents(web_contents.get())) {
++    border->OnCapturerRemoved(session_id);
++  }
++}
++
++}  // namespace
++
++base::ScopedClosureRunner ShowIgnisOutputSign(
++    content::WebContents& web_contents) {
++  blink::mojom::StreamDevices devices;
++  devices.video_device = blink::MediaStreamDevice(
++      blink::mojom::MediaStreamType::GUM_TAB_VIDEO_CAPTURE,
++      /*id=*/std::string(), /*name=*/std::string());
++  std::unique_ptr<content::MediaStreamUI> indicator =
++      MediaCaptureDevicesDispatcher::GetInstance()
++          ->GetMediaStreamCaptureIndicator()
++          ->RegisterMediaStream(&web_contents, devices);
++  indicator->OnStarted(/*stop=*/base::DoNothing(),
++                       content::MediaStreamUI::SourceCallback(),
++                       /*label=*/std::string(), /*screen_capture_ids=*/{},
++                       content::MediaStreamUI::StateChangeCallback());
++
++  const CaptureSessionId session_id = GetNextSessionId();
++  if (auto* border =
++          TabCaptureContentsBorderHelper::FromWebContents(&web_contents)) {
++    border->OnCapturerAdded(session_id);
++  }
++  return base::ScopedClosureRunner(
++      base::BindOnce(&RemoveSign, web_contents.GetWeakPtr(), session_id,
++                     std::move(indicator)));
++}
++
++}  // namespace web_app
+diff --git a/chrome/browser/ui/web_applications/ignis_output_sign.h b/chrome/browser/ui/web_applications/ignis_output_sign.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d5f3725ac99c1143d96fcd75b367aefa4f51b5d
+--- /dev/null
++++ b/chrome/browser/ui/web_applications/ignis_output_sign.h
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CHROME_BROWSER_UI_WEB_APPLICATIONS_IGNIS_OUTPUT_SIGN_H_
++#define CHROME_BROWSER_UI_WEB_APPLICATIONS_IGNIS_OUTPUT_SIGN_H_
++
++#include "base/functional/callback_helpers.h"
++
++namespace content {
++class WebContents;
++}
++
++namespace web_app {
++
++// Shows that other programs see `web_contents`, by the signs of a tab that is
++// being captured: the border around the page, and the mark on its tab if there
++// are tabs. As for such a tab, the page is neither frozen nor discarded. Until
++// the result runs.
++base::ScopedClosureRunner ShowIgnisOutputSign(
++    content::WebContents& web_contents);
++
++}  // namespace web_app
++
++#endif  // CHROME_BROWSER_UI_WEB_APPLICATIONS_IGNIS_OUTPUT_SIGN_H_
+diff --git a/chrome/browser/ui/web_applications/web_app_menu_model.cc b/chrome/browser/ui/web_applications/web_app_menu_model.cc
+index 00b1b4245af67f0c79fa4c5c4681236a4e37fc9e..5dc57ad0668f340d2d7664ca16ddaa2b3059cff7 100644
+--- a/chrome/browser/ui/web_applications/web_app_menu_model.cc
++++ b/chrome/browser/ui/web_applications/web_app_menu_model.cc
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/browser/ui/web_applications/web_app_browser_controller.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h"
+ #include "chrome/common/chrome_features.h"
+ #include "chrome/grit/branded_strings.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -35,6 +36,7 @@
+ #include "ui/base/models/image_model.h"
+ #include "ui/base/ui_base_features.h"
+ #include "url/gurl.h"
++#include "url/origin.h"
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+ #include "chromeos/strings/grit/chromeos_strings.h"
+@@ -84,6 +86,7 @@ bool WebAppMenuModel::IsCommandIdEnabled(int command_id) const {
+     case kUninstallAppCommandId:
+       return web_app::AppBrowserController::From(browser())->CanUserUninstall();
+     case kExtensionsMenuCommandId:
++    case web_app::kIgnisForgetOutputCommandId:
+     case IDC_OPEN_IN_CHROME:
+     case IDC_WEB_APP_UPGRADE_DIALOG:
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -107,6 +110,12 @@ void WebAppMenuModel::ExecuteCommand(int command_id, int event_flags) {
+     case kExtensionsMenuCommandId:
+       ExtensionsContainer::From(*browser())->ToggleExtensionsMenu();
+       break;
++    case web_app::kIgnisForgetOutputCommandId:
++      web_app::ForgetIgnisOutputPermission(
++          browser()->GetProfile(),
++          url::Origin::Create(web_app::AppBrowserController::From(browser())
++                                  ->GetAppStartUrl()));
++      break;
+     case IDC_OPEN_IN_CHROME:
+       if (ShouldAllowOpenInChrome(browser())) {
+         AppMenuModel::ExecuteCommand(command_id, event_flags);
+@@ -227,6 +236,15 @@ void WebAppMenuModel::Build() {
+   }
+ #endif
+ 
++  // Ignis: only there once the user has answered the question for this app.
++  if (web_app::IsIgnisOutputAllowed(
++          browser()->GetProfile(),
++          url::Origin::Create(app_browser_controller->GetAppStartUrl()))) {
++    AddSeparator(ui::NORMAL_SEPARATOR);
++    AddItemWithStringId(web_app::kIgnisForgetOutputCommandId,
++                        IDS_IGNIS_OUTPUT_FORGET);
++  }
++
+ // Chrome OS's app list is prominent enough to not need a separate uninstall
+ // option in the app menu.
+ #if !BUILDFLAG(IS_CHROMEOS)
+diff --git a/chrome/browser/web_applications/BUILD.gn b/chrome/browser/web_applications/BUILD.gn
+index c721bbbb8d2bb375a233126f0bf77c93935d30ad..d6b12749b4da9a187366f3542832fac6cb869f44 100644
+--- a/chrome/browser/web_applications/BUILD.gn
++++ b/chrome/browser/web_applications/BUILD.gn
+@@ -1004,6 +1004,7 @@ source_set("web_applications_unit_tests") {
+     "isolated_web_apps/commands/install_isolated_web_app_command_unittest.cc",
+     "isolated_web_apps/commands/isolated_web_app_apply_update_command_unittest.cc",
+     "isolated_web_apps/commands/isolated_web_app_prepare_and_store_update_command_unittest.cc",
++    "isolated_web_apps/ignis_output_permission_unittest.cc",
+     "isolated_web_apps/install/isolated_web_app_dev_install_manager_unittest.cc",
+     "isolated_web_apps/install/isolated_web_app_install_source_unittest.cc",
+     "isolated_web_apps/install/non_installed_bundle_inspection_context_unittest.cc",
+@@ -1276,6 +1277,7 @@ source_set("web_applications_browser_tests") {
+     "isolated_web_apps/browser_navigator_iwa_browsertest.cc",
+     "isolated_web_apps/commands/get_isolated_web_app_browsing_data_command_browsertest.cc",
+     "isolated_web_apps/commands/install_isolated_web_app_from_command_line_browsertest.cc",
++    "isolated_web_apps/ignis_output_browsertest.cc",
+     "isolated_web_apps/isolated_web_app_browsertest.cc",
+     "isolated_web_apps/isolated_web_app_browsing_data_browsertest.cc",
+     "isolated_web_apps/isolated_web_app_csp_browsertest.cc",
+@@ -1380,6 +1382,7 @@ source_set("web_applications_browser_tests") {
+     "//chrome/browser/devtools",
+     "//chrome/browser/devtools:test_support",
+     "//chrome/browser/gcm",
++    "//chrome/browser/media/webrtc",
+     "//chrome/browser/permissions",
+     "//chrome/browser/policy:policy_util",
+     "//chrome/browser/prefs:util",
+@@ -1396,6 +1399,7 @@ source_set("web_applications_browser_tests") {
+     "//chrome/browser/ui/profiles",
+     "//chrome/browser/ui/views:intent_picker_bubble_view",
+     "//chrome/browser/ui/views/location_bar",
++    "//chrome/browser/ui/views/tab_sharing",
+     "//chrome/browser/ui/views/toolbar",
+     "//chrome/browser/ui/views/web_apps:web_app_install_flow_dialog_delegate",
+     "//chrome/browser/ui/views/web_apps:web_app_install_progress_view",
+diff --git a/chrome/browser/web_applications/isolated_web_apps/BUILD.gn b/chrome/browser/web_applications/isolated_web_apps/BUILD.gn
+index 1d34eab8501b79d0d0ed6365e97e2095861b828b..f664586e7ec9a2764ac5b12f7c297491cff1d14d 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/BUILD.gn
++++ b/chrome/browser/web_applications/isolated_web_apps/BUILD.gn
+@@ -4,6 +4,8 @@
+ 
+ source_set("isolated_web_apps_no_pwa_core_deps") {
+   sources = [
++    "ignis_output_permission.cc",
++    "ignis_output_permission.h",
+     "install/isolated_web_app_install_source.cc",
+     "install/isolated_web_app_install_source.h",
+     "install/non_installed_bundle_inspection_context.cc",
+@@ -52,6 +54,7 @@ source_set("isolated_web_apps_no_pwa_core_deps") {
+     "//chrome/common",
+     "//chrome/common:buildflags",
+     "//components/base32",
++    "//components/prefs",
+     "//components/webapps/isolated_web_apps",
+     "//crypto",
+   ]
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_output_browsertest.cc b/chrome/browser/web_applications/isolated_web_apps/ignis_output_browsertest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7f39d3cbd8f22c5403418750919cd1f045caf2e
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_output_browsertest.cc
+@@ -0,0 +1,211 @@
++// Copyright 2026 The Ignis Authors
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/functional/callback_helpers.h"
++#include "base/test/bind.h"
++#include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
++#include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
++#include "chrome/browser/ui/views/tab_sharing/tab_capture_contents_border_helper.h"
++#include "chrome/browser/ui/web_applications/ignis_output_sign.h"
++#include "chrome/browser/ui/web_applications/test/isolated_web_app_test_utils.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h"
++#include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
++#include "chrome/browser/web_applications/isolated_web_apps/test/isolated_web_app_builder.h"
++#include "components/webapps/isolated_web_apps/key_distribution/ignis/trust_list.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/views/widget/any_widget_observer.h"
++#include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_delegate.h"
++#include "ui/views/window/dialog_delegate.h"
++
++namespace web_app {
++namespace {
++
++// Says whether it sees the API; then, for each message, what trying it with
++// that name comes to.
++constexpr char kWorker[] = R"(
++  postMessage(typeof OffscreenCanvas.prototype.startOutput + ' ' +
++              typeof self.CanvasOutput);
++  onmessage = async ({data}) => {
++    data.canvas.getContext('2d').fillRect(0, 0, 8, 8);
++    try {
++      const output = await data.canvas.startOutput({name: data.name});
++      postMessage('on ' + output.name + ' ' + output.state);
++    } catch (e) {
++      postMessage(e.name);
++    }
++  };
++)";
++
++constexpr char kStartWorker[] = R"(
++  new Promise(resolve => {
++    self.policy = self.policy ||
++        trustedTypes.createPolicy('any', {createScriptURL: url => url});
++    self.worker = new Worker(policy.createScriptURL('/worker.js'));
++    worker.onerror = () => resolve('worker error');
++    worker.onmessage = ({data}) => resolve(data);
++  });
++)";
++
++constexpr char kTry[] = R"(
++  new Promise(resolve => {
++    const canvas = document.createElement('canvas').transferControlToOffscreen();
++    worker.onmessage = ({data}) => resolve(data);
++    worker.postMessage({name: $1, canvas}, [canvas]);
++  });
++)";
++
++class IgnisOutputBrowserTest : public IsolatedWebAppBrowserTestHarness {
++ public:
++  // An app that a person installs needs the runtime trust list, and there is
++  // none beside a test program.
++  IgnisOutputBrowserTest() { ignis::SetTrustListReadyForTesting(true); }
++  ~IgnisOutputBrowserTest() override {
++    ignis::SetTrustListReadyForTesting(std::nullopt);
++  }
++
++ protected:
++  // Installs the way a user does, so that no developer or company rule helps.
++  content::RenderFrameHost* OpenTestApp(ManifestBuilder manifest) {
++    app_ = IsolatedWebAppBuilder(std::move(manifest))
++               .AddHtml("/", "<!doctype html><title>Ignis</title>")
++               .AddJs("/worker.js", kWorker)
++               .BuildBundle();
++    url_info_ = std::make_unique<IsolatedWebAppUrlInfo>(app_->InstallChecked(
++        profile(), BundledIsolatedWebApp::DoNotTrustKey{}));
++    return OpenApp(url_info_->app_id());
++  }
++
++  content::RenderFrameHost* OpenTestAppWithOutput() {
++    return OpenTestApp(
++        ManifestBuilder()
++            .SetName("Studio 2")
++            .AddPermissionsPolicy(
++                network::mojom::PermissionsPolicyFeature::kIgnisOutput,
++                /*self=*/true, /*origins=*/{}));
++  }
++
++  // Tries to start an output in the page's worker.
++  std::string Try(content::RenderFrameHost* frame,
++                  const std::string& name,
++                  int options = content::EXECUTE_SCRIPT_DEFAULT_OPTIONS) {
++    return EvalJs(frame, content::JsReplace(kTry, name), options)
++        .ExtractString();
++  }
++
++  // Whether the page has the signs of a tab that is being captured.
++  static bool IsMarked(content::WebContents* web_contents) {
++    return MediaCaptureDevicesDispatcher::GetInstance()
++               ->GetMediaStreamCaptureIndicator()
++               ->IsBeingMirrored(web_contents) &&
++           TabCaptureContentsBorderHelper::FromWebContents(web_contents)
++               ->IsTabCapturing();
++  }
++
++  std::unique_ptr<ScopedBundledIsolatedWebApp> app_;
++  std::unique_ptr<IsolatedWebAppUrlInfo> url_info_;
++};
++
++IN_PROC_BROWSER_TEST_F(IgnisOutputBrowserTest, InvisibleUnlessTheManifestAsks) {
++  content::RenderFrameHost* frame = OpenTestApp(ManifestBuilder());
++  EXPECT_EQ("undefined undefined", EvalJs(frame, kStartWorker));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisOutputBrowserTest, InvisibleOutsideOfWorkers) {
++  content::RenderFrameHost* frame = OpenTestAppWithOutput();
++  EXPECT_EQ("undefined",
++            EvalJs(frame, "typeof OffscreenCanvas.prototype.startOutput"));
++  EXPECT_EQ("function function", EvalJs(frame, kStartWorker));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisOutputBrowserTest, Refuses) {
++  content::RenderFrameHost* frame = OpenTestAppWithOutput();
++  SetIgnisOutputAllowed(profile(), url_info_->origin(), false);
++  ASSERT_EQ("function function", EvalJs(frame, kStartWorker));
++  const std::string result = Try(frame, "Ignis test");
++  if (result == "NotSupportedError") {
++    GTEST_SKIP() << "No graphics acceleration.";
++  }
++  EXPECT_EQ("NotAllowedError", result);
++  // Looked at before the user is asked.
++  EXPECT_EQ("TypeError", Try(frame, "a\\b"));
++  EXPECT_EQ("TypeError", Try(frame, "a_map"));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisOutputBrowserTest, AsksAfterAClickAndNotTwice) {
++  content::RenderFrameHost* frame = OpenTestAppWithOutput();
++  ASSERT_EQ(
++      "function function",
++      EvalJs(frame, kStartWorker, content::EXECUTE_SCRIPT_NO_USER_GESTURE));
++
++  int questions = 0;
++  views::AnyWidgetObserver observer(views::test::AnyWidgetTestPasskey{});
++  observer.set_shown_callback(
++      base::BindLambdaForTesting([&](views::Widget* widget) {
++        if (widget->widget_delegate() &&
++            widget->widget_delegate()->AsDialogDelegate()) {
++          ++questions;
++          widget->CloseWithReason(views::Widget::ClosedReason::kEscKeyPressed);
++        }
++      }));
++
++  const std::string result =
++      Try(frame, "Ignis test", content::EXECUTE_SCRIPT_NO_USER_GESTURE);
++  if (result == "NotSupportedError") {
++    GTEST_SKIP() << "No graphics acceleration.";
++  }
++  EXPECT_EQ("NotAllowedError", result);
++  EXPECT_EQ(0, questions);
++  EXPECT_EQ("NotAllowedError", Try(frame, "Ignis test"));
++  EXPECT_EQ(1, questions);
++  EXPECT_EQ("NotAllowedError", Try(frame, "Ignis test"));
++  EXPECT_EQ(1, questions);
++  // Not an answer to remember.
++  EXPECT_FALSE(IsIgnisOutputAllowed(profile(), url_info_->origin()));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisOutputBrowserTest, NamesTheAppAndShowsASign) {
++  content::RenderFrameHost* frame = OpenTestAppWithOutput();
++  auto* web_contents = content::WebContents::FromRenderFrameHost(frame);
++  SetIgnisOutputAllowed(profile(), url_info_->origin(), true);
++  ASSERT_EQ(
++      "function function",
++      EvalJs(frame, kStartWorker, content::EXECUTE_SCRIPT_NO_USER_GESTURE));
++  EXPECT_FALSE(IsMarked(web_contents));
++  // No click needed after the yes.
++  const std::string result =
++      Try(frame, "Ignis test", content::EXECUTE_SCRIPT_NO_USER_GESTURE);
++  if (result == "NotSupportedError" || result == "OperationError") {
++    GTEST_SKIP() << "No outputs on this system.";
++  }
++  EXPECT_EQ("on Studio 2 - Ignis test active", result);
++  EXPECT_TRUE(IsMarked(web_contents));
++  ForgetIgnisOutputPermission(profile(), url_info_->origin());
++  EXPECT_FALSE(IsMarked(web_contents));
++}
++
++// Without an output, for systems that cannot have one.
++IN_PROC_BROWSER_TEST_F(IgnisOutputBrowserTest, SignStaysUntilTheLastOneGoes) {
++  auto* web_contents =
++      content::WebContents::FromRenderFrameHost(OpenTestAppWithOutput());
++  EXPECT_FALSE(IsMarked(web_contents));
++  base::ScopedClosureRunner one = ShowIgnisOutputSign(*web_contents);
++  base::ScopedClosureRunner two = ShowIgnisOutputSign(*web_contents);
++  EXPECT_TRUE(IsMarked(web_contents));
++  one.RunAndReset();
++  EXPECT_TRUE(IsMarked(web_contents));
++  two.RunAndReset();
++  EXPECT_FALSE(IsMarked(web_contents));
++}
++
++}  // namespace
++}  // namespace web_app
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.cc b/chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e88bfdaebd0cda8c8115f5dfb216799dd2707cb
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.cc
+@@ -0,0 +1,49 @@
++// Copyright 2026 The Ignis Authors
++
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h"
++
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "content/public/browser/ignis_canvas_output.h"
++#include "url/origin.h"
++
++namespace web_app {
++
++namespace {
++
++// Dictionary from the origin of an app to whether it may.
++constexpr char kIgnisOutputAllowedPref[] = "ignis.output_allowed";
++
++}  // namespace
++
++void RegisterIgnisOutputProfilePrefs(PrefRegistrySimple* registry) {
++  registry->RegisterDictionaryPref(kIgnisOutputAllowedPref);
++}
++
++std::optional<bool> IsIgnisOutputAllowed(Profile* profile,
++                                         const url::Origin& app_origin) {
++  return profile->GetPrefs()
++      ->GetDict(kIgnisOutputAllowedPref)
++      .FindBool(app_origin.Serialize());
++}
++
++void SetIgnisOutputAllowed(Profile* profile,
++                           const url::Origin& app_origin,
++                           bool allowed) {
++  ScopedDictPrefUpdate(profile->GetPrefs(), kIgnisOutputAllowedPref)
++      ->Set(app_origin.Serialize(), allowed);
++}
++
++void ForgetIgnisOutputPermission(Profile* profile,
++                                 const url::Origin& app_origin) {
++  if (IsIgnisOutputAllowed(profile, app_origin)) {
++    ScopedDictPrefUpdate(profile->GetPrefs(), kIgnisOutputAllowedPref)
++        ->Remove(app_origin.Serialize());
++  }
++  content::EndIgnisCanvasOutputs(profile, app_origin);
++}
++
++}  // namespace web_app
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h b/chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..70a1a811e54153a187f1f6fd5ef036ecc8575899
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h
+@@ -0,0 +1,40 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CHROME_BROWSER_WEB_APPLICATIONS_ISOLATED_WEB_APPS_IGNIS_OUTPUT_PERMISSION_H_
++#define CHROME_BROWSER_WEB_APPLICATIONS_ISOLATED_WEB_APPS_IGNIS_OUTPUT_PERMISSION_H_
++
++#include <optional>
++
++class PrefRegistrySimple;
++class Profile;
++
++namespace url {
++class Origin;
++}
++
++namespace web_app {
++
++// What the user said about an app that wants to show its picture to other
++// programs. Kept per app and profile until it is taken back or the app goes.
++
++void RegisterIgnisOutputProfilePrefs(PrefRegistrySimple* registry);
++
++// Nothing if the user has not said anything yet.
++std::optional<bool> IsIgnisOutputAllowed(Profile* profile,
++                                         const url::Origin& app_origin);
++
++void SetIgnisOutputAllowed(Profile* profile,
++                           const url::Origin& app_origin,
++                           bool allowed);
++
++// In the app's menu, for the function below. Between the few numbers of
++// WebAppMenuModel itself and those of chrome_command_ids.h.
++inline constexpr int kIgnisForgetOutputCommandId = 3000;
++
++// Ends the app's outputs. The next one asks again.
++void ForgetIgnisOutputPermission(Profile* profile,
++                                 const url::Origin& app_origin);
++
++}  // namespace web_app
++
++#endif  // CHROME_BROWSER_WEB_APPLICATIONS_ISOLATED_WEB_APPS_IGNIS_OUTPUT_PERMISSION_H_
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_output_permission_unittest.cc b/chrome/browser/web_applications/isolated_web_apps/ignis_output_permission_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..59650775f93471b63d3a4f7a41f21151fa1d7741
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_output_permission_unittest.cc
+@@ -0,0 +1,38 @@
++// Copyright 2026 The Ignis Authors
++
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h"
++
++#include <optional>
++
++#include "chrome/test/base/testing_profile.h"
++#include "content/public/test/browser_task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace web_app {
++namespace {
++
++TEST(IgnisOutputPermissionTest, KeptPerAppUntilForgotten) {
++  content::BrowserTaskEnvironment task_environment;
++  TestingProfile profile;
++  const url::Origin one = url::Origin::Create(
++      GURL("isolated-app://"
++           "aerugqztij5biqquuk3mfwpsaibuegaqcitgfchwuosuofdjabzqaaic/"));
++  const url::Origin two = url::Origin::Create(
++      GURL("isolated-app://"
++           "berugqztij5biqquuk3mfwpsaibuegaqcitgfchwuosuofdjabzqaaic/"));
++
++  EXPECT_EQ(std::nullopt, IsIgnisOutputAllowed(&profile, one));
++  SetIgnisOutputAllowed(&profile, one, true);
++  SetIgnisOutputAllowed(&profile, two, false);
++  EXPECT_EQ(true, IsIgnisOutputAllowed(&profile, one));
++  EXPECT_EQ(false, IsIgnisOutputAllowed(&profile, two));
++
++  ForgetIgnisOutputPermission(&profile, one);
++  EXPECT_EQ(std::nullopt, IsIgnisOutputAllowed(&profile, one));
++  EXPECT_EQ(false, IsIgnisOutputAllowed(&profile, two));
++}
++
++}  // namespace
++}  // namespace web_app
+diff --git a/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.cc b/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.cc
+index 2cafa7c058e2b3f4c31280dda9ae13fea329f5cf..db2d4e51eb84623b62db7c964017aaab7c5c3a44 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.cc
+@@ -253,6 +253,10 @@ std::vector<IwaPermissionsPolicyCache::Entry> ApplyEntitlements(
+   const auto is_feature_allowed = [&allowlist_data,
+                                    &app_version](const std::string& feature) {
+     auto entitlement = GetEntitlementForFeature(feature);
++    // Ignis: no list from outside for this one. The user is asked on first use.
++    if (feature == "output") {
++      return true;
++    }
+     if (!entitlement) {
+       return !network::IsPermissionsPolicyFeatureGuardedByIsolatedContext(
+           feature);
+diff --git a/chrome/browser/web_applications/isolated_web_apps/remove_isolated_web_app_data.cc b/chrome/browser/web_applications/isolated_web_apps/remove_isolated_web_app_data.cc
+index 8ef018c4e3504b7f606f6f871af1dafd3befcb6f..08f351945dbfe48706759113560cc4e2a6686e2a 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/remove_isolated_web_app_data.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/remove_isolated_web_app_data.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/browsing_data/chrome_browsing_data_remover_constants.h"
+ #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_output_permission.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/storage_util.h"
+ #include "components/content_settings/core/browser/host_content_settings_map.h"
+ #include "components/content_settings/core/browser/permission_settings_registry.h"
+@@ -119,6 +120,8 @@ void RemoveIsolatedWebAppBrowsingData(Profile* profile,
+   internal::ResetAllContentSettingsForIsolatedWebApp(profile,
+                                                      iwa_origin.GetURL());
+ 
++  ForgetIgnisOutputPermission(profile, iwa_origin);
++
+   auto filter = content::BrowsingDataFilterBuilder::Create(
+       content::BrowsingDataFilterBuilder::Mode::kDelete);
+   filter->AddOrigin(iwa_origin);
+diff --git a/components/viz/service/BUILD.gn b/components/viz/service/BUILD.gn
+index 9f7515d0ea18739b2a6ceff2c0bca88fe543593f..9bf52aa1a1bcc9beca492dcf35a847566bc3194d 100644
+--- a/components/viz/service/BUILD.gn
++++ b/components/viz/service/BUILD.gn
+@@ -494,6 +494,8 @@ viz_component("service") {
+       "display_embedder/software_output_device_win_swapchain.h",
+       "frame_sinks/external_begin_frame_source_win.cc",
+       "frame_sinks/external_begin_frame_source_win.h",
++      "gl/ignis/canvas_output_win.cc",
++      "gl/ignis/canvas_output_win.h",
+       "gl/info_collection_gpu_service_impl.cc",
+       "gl/info_collection_gpu_service_impl.h",
+     ]
+@@ -765,6 +767,7 @@ viz_source_set("unit_tests") {
+       "display_embedder/software_output_device_win_unittest.cc",
+       "display_embedder/test_support/dcomp_mocks.cc",
+       "display_embedder/test_support/dcomp_mocks.h",
++      "gl/ignis/canvas_output_win_unittest.cc",
+     ]
+ 
+     deps += [
+diff --git a/components/viz/service/gl/gpu_service_impl.cc b/components/viz/service/gl/gpu_service_impl.cc
+index 8a3067658b0a05e31ff185611ed2dab0dd1e3427..ae149ceec1aa703c046dec62ad5d4195e3b792aa 100644
+--- a/components/viz/service/gl/gpu_service_impl.cc
++++ b/components/viz/service/gl/gpu_service_impl.cc
+@@ -99,7 +99,11 @@
+ #include "components/chromeos_camera/mojo_mjpeg_decode_accelerator_service.h"
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++#include "services/viz/privileged/mojom/gl/ignis_canvas_output_host.mojom.h"
++#include "services/viz/public/mojom/ignis/canvas_output.mojom.h"
++
+ #if BUILDFLAG(IS_WIN)
++#include "components/viz/service/gl/ignis/canvas_output_win.h"
+ #include "gpu/command_buffer/service/shared_image/d3d_image_backing_factory.h"
+ #include "mojo/public/cpp/system/platform_handle.h"
+ #include "ui/gl/dcomp_surface_registry.h"
+@@ -360,6 +364,9 @@ GpuServiceImpl::~GpuServiceImpl() {
+ 
+   compositor_gpu_thread_.reset();
+   media_gpu_channel_manager_.reset();
++#if BUILDFLAG(IS_WIN)
++  ignis_canvas_outputs_.reset();
++#endif
+   gpu_channel_manager_.reset();
+ 
+   // WebNN must be destroyed before the scheduler is destroyed.
+@@ -736,6 +743,31 @@ void GpuServiceImpl::BindWebNNServiceIntrospection(
+       std::move(pending_receiver));
+ }
+ 
++void GpuServiceImpl::CreateIgnisCanvasOutput(
++    mojom::CanvasOutputParamsPtr params,
++    mojo::PendingReceiver<mojom::CanvasOutputSink> sink,
++    mojo::PendingRemote<mojom::CanvasOutputHost> host,
++    CreateIgnisCanvasOutputCallback callback) {
++  if (io_runner_->BelongsToCurrentThread()) {
++    main_runner_->PostTask(
++        FROM_HERE,
++        base::BindOnce(&GpuServiceImpl::CreateIgnisCanvasOutput, weak_ptr_,
++                       std::move(params), std::move(sink), std::move(host),
++                       base::BindPostTask(io_runner_, std::move(callback))));
++    return;
++  }
++#if BUILDFLAG(IS_WIN)
++  if (!ignis_canvas_outputs_) {
++    ignis_canvas_outputs_ =
++        std::make_unique<ignis::CanvasOutputsWin>(gpu_channel_manager_.get());
++  }
++  std::move(callback).Run(ignis_canvas_outputs_->Create(
++      std::move(params), std::move(sink), std::move(host)));
++#else
++  std::move(callback).Run(nullptr);
++#endif
++}
++
+ void GpuServiceImpl::GetVideoMemoryUsageStats(
+     GetVideoMemoryUsageStatsCallback callback) {
+   if (io_runner_->BelongsToCurrentThread()) {
+diff --git a/components/viz/service/gl/gpu_service_impl.h b/components/viz/service/gl/gpu_service_impl.h
+index 4746b6e70616d16f742b7e0a92e0e6ff359bfb99..dd0f6a80231016e8bd65d2df21e1cc895ad2503b 100644
+--- a/components/viz/service/gl/gpu_service_impl.h
++++ b/components/viz/service/gl/gpu_service_impl.h
+@@ -93,6 +93,12 @@ class WebNNContextProviderImpl;
+ 
+ namespace viz {
+ 
++#if BUILDFLAG(IS_WIN)
++namespace ignis {
++class CanvasOutputsWin;
++}  // namespace ignis
++#endif  // BUILDFLAG(IS_WIN)
++
+ // This runs in the GPU process, and communicates with the gpu host (which is
+ // the window server) over the mojom APIs. This is responsible for setting up
+ // the connection to clients, allocating/free'ing gpu memory etc.
+@@ -227,6 +233,11 @@ class VIZ_SERVICE_EXPORT GpuServiceImpl
+ 
+   void GetVideoMemoryUsageStats(
+       GetVideoMemoryUsageStatsCallback callback) override;
++  void CreateIgnisCanvasOutput(
++      mojom::CanvasOutputParamsPtr params,
++      mojo::PendingReceiver<mojom::CanvasOutputSink> sink,
++      mojo::PendingRemote<mojom::CanvasOutputHost> host,
++      CreateIgnisCanvasOutputCallback callback) override;
+ 
+   // These methods can be called from the CrBrowserMain thread and the
+   // VizCompositorThread (with InputVizard) for PeakGpuMemory tracking.
+@@ -551,6 +562,11 @@ class VIZ_SERVICE_EXPORT GpuServiceImpl
+   std::unique_ptr<gpu::DawnContextProvider> dawn_context_provider_;
+ #endif
+ 
++#if BUILDFLAG(IS_WIN)
++  // Main thread only. Uses `gpu_channel_manager_`.
++  std::unique_ptr<ignis::CanvasOutputsWin> ignis_canvas_outputs_;
++#endif
++
+   std::unique_ptr<webnn::WebNNContextProviderImpl> webnn_context_provider_;
+ 
+   gpu::GpuPersistentCacheCollection persistent_caches_;
+diff --git a/components/viz/service/gl/ignis/canvas_output_win.cc b/components/viz/service/gl/ignis/canvas_output_win.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb9cb44ba64c6228a4b32cae94d6f46c5b68543b
+--- /dev/null
++++ b/components/viz/service/gl/ignis/canvas_output_win.cc
+@@ -0,0 +1,415 @@
++// Copyright 2026 The Ignis Authors
++
++#include "components/viz/service/gl/ignis/canvas_output_win.h"
++
++#include <dxgi.h>
++
++#include <array>
++#include <utility>
++#include <vector>
++
++#include "base/containers/unique_ptr_adapters.h"
++#include "base/functional/bind.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/time/time.h"
++#include "base/trace_event/trace_event.h"
++#include "base/win/windows_handle_util.h"
++#include "components/viz/common/resources/shared_image_format.h"
++#include "gpu/command_buffer/common/shared_image_info.h"
++#include "gpu/command_buffer/common/shared_image_usage.h"
++#include "gpu/command_buffer/service/gr_shader_cache.h"
++#include "gpu/command_buffer/service/scheduler.h"
++#include "gpu/command_buffer/service/shared_context_state.h"
++#include "gpu/command_buffer/service/shared_image/d3d_image_backing.h"
++#include "gpu/command_buffer/service/shared_image/shared_image_factory.h"
++#include "gpu/command_buffer/service/shared_image/shared_image_manager.h"
++#include "gpu/command_buffer/service/shared_image/shared_image_representation.h"
++#include "gpu/ipc/common/gpu_client_ids.h"
++#include "gpu/ipc/service/gpu_channel_manager.h"
++#include "mojo/public/cpp/bindings/message.h"
++#include "third_party/skia/include/core/SkCanvas.h"
++#include "third_party/skia/include/core/SkImage.h"
++#include "third_party/skia/include/core/SkPaint.h"
++#include "third_party/skia/include/core/SkSurface.h"
++#include "third_party/skia/include/gpu/ganesh/GrBackendSemaphore.h"
++#include "third_party/skia/include/gpu/ganesh/GrDirectContext.h"
++#include "ui/gfx/color_space.h"
++#include "ui/gl/gl_bindings.h"
++
++namespace viz::ignis {
++
++namespace {
++
++// Another program holds the texture for the time of one copy. Rather than
++// stop the GPU main thread for it, look again shortly, and give this picture
++// up when the next one is about due.
++constexpr int kAccessTries = 8;
++constexpr base::TimeDelta kAccessRetryDelay = base::Milliseconds(1);
++
++// Holds the access mutex of a sender, if it has one.
++class ScopedAccess {
++ public:
++  explicit ScopedAccess(HANDLE mutex) : mutex_(mutex) {
++    if (!mutex_) {
++      return;
++    }
++    const DWORD result = ::WaitForSingleObject(mutex_, 0);
++    // Abandoned: a receiver died while it was reading. The mutex is ours.
++    held_ = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
++  }
++  ScopedAccess(const ScopedAccess&) = delete;
++  ScopedAccess& operator=(const ScopedAccess&) = delete;
++  ~ScopedAccess() {
++    if (mutex_ && held_) {
++      ::ReleaseMutex(mutex_);
++    }
++  }
++
++  bool granted() const { return !mutex_ || held_; }
++
++ private:
++  const HANDLE mutex_;
++  bool held_ = false;
++};
++
++}  // namespace
++
++CanvasOutputWin::Target::Target() = default;
++
++CanvasOutputWin::Target::~Target() {
++  if (image && !context->MakeCurrent(nullptr, /*needs_gl=*/true)) {
++    image->OnContextLost();
++  }
++}
++
++CanvasOutputWin::CanvasOutputWin(gpu::GpuChannelManager* channel_manager,
++                                 base::win::ScopedHandle access_mutex,
++                                 base::win::ScopedHandle frame_counter)
++    : channel_manager_(channel_manager),
++      access_mutex_(std::move(access_mutex)),
++      frame_counter_(std::move(frame_counter)),
++      sequence_id_(channel_manager->scheduler()->CreateSequence(
++          gpu::SchedulingPriority::kHigh,
++          base::SingleThreadTaskRunner::GetCurrentDefault())),
++      representation_factory_(
++          std::make_unique<gpu::SharedImageRepresentationFactory>(
++              channel_manager->shared_image_manager(),
++              /*memory_tracker=*/nullptr)) {}
++
++CanvasOutputWin::~CanvasOutputWin() {
++  // Runs what is still scheduled, which must find nothing to do.
++  weak_factory_.InvalidateWeakPtrs();
++  channel_manager_->scheduler()->DestroySequence(sequence_id_);
++}
++
++std::optional<uint32_t> CanvasOutputWin::Initialize(const gfx::Size& size) {
++  target_ = CreateTarget(size);
++  if (!target_) {
++    return std::nullopt;
++  }
++  return target_->shared_handle;
++}
++
++void CanvasOutputWin::Bind(mojo::PendingReceiver<mojom::CanvasOutputSink> sink,
++                           mojo::PendingRemote<mojom::CanvasOutputHost> host,
++                           base::OnceClosure on_ended) {
++  on_ended_ = std::move(on_ended);
++  sink_.Bind(std::move(sink));
++  host_.Bind(std::move(host));
++  // Unretained: both pipes are members.
++  sink_.set_disconnect_handler(
++      base::BindOnce(&CanvasOutputWin::End, base::Unretained(this)));
++  host_.set_disconnect_handler(
++      base::BindOnce(&CanvasOutputWin::End, base::Unretained(this)));
++}
++
++// static
++bool CanvasOutputWin::IsValidSize(const gfx::Size& size) {
++  return !size.IsEmpty() && size.width() <= mojom::kMaxCanvasOutputDimension &&
++         size.height() <= mojom::kMaxCanvasOutputDimension;
++}
++
++// static
++bool CanvasOutputWin::CountFrame(HANDLE semaphore) {
++  // Readers look at the count by taking one and giving it back. If one is in
++  // between, the count is still at least the one that nobody ever takes.
++  return ::WaitForSingleObject(semaphore, 0) == WAIT_OBJECT_0 &&
++         ::ReleaseSemaphore(semaphore, 2, nullptr);
++}
++
++void CanvasOutputWin::SubmitFrame(const gpu::Mailbox& mailbox,
++                                  const gpu::SyncToken& sync_token,
++                                  const gfx::Size& size,
++                                  SubmitFrameCallback callback) {
++  // The page's process keeps the newest picture back until this one is
++  // answered, and checks its size.
++  if (frame_ || !IsValidSize(size)) {
++    mojo::ReportBadMessage("Ignis: bad canvas output frame");
++    std::move(callback).Run(false);
++    End();
++    return;
++  }
++  frame_.emplace(mailbox, size, std::move(callback), kAccessTries);
++  channel_manager_->scheduler()->ScheduleTask(
++      gpu::Scheduler::Task(sequence_id_,
++                           base::BindOnce(&CanvasOutputWin::PublishFrame,
++                                          weak_factory_.GetWeakPtr()),
++                           {sync_token}));
++}
++
++scoped_refptr<gpu::SharedContextState> CanvasOutputWin::GetCurrentContext() {
++  gpu::ContextResult result = gpu::ContextResult::kFatalFailure;
++  scoped_refptr<gpu::SharedContextState> context =
++      channel_manager_->GetSharedContextState(&result);
++  if (!context || !context->MakeCurrent(nullptr, /*needs_gl=*/true)) {
++    return nullptr;
++  }
++  return context;
++}
++
++std::unique_ptr<CanvasOutputWin::Target> CanvasOutputWin::CreateTarget(
++    const gfx::Size& size) {
++  CHECK(IsValidSize(size));
++  scoped_refptr<gpu::SharedContextState> context = GetCurrentContext();
++  // A texture that lives on D3D12 cannot be opened by name of the old handle
++  // kind, which is what receivers do.
++  if (!context || context->IsGraphiteDawnD3D12()) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<ID3D11Device> device = context->GetD3D11Device();
++  if (!device) {
++    return nullptr;
++  }
++
++  D3D11_TEXTURE2D_DESC desc = {};
++  desc.Width = size.width();
++  desc.Height = size.height();
++  desc.MipLevels = 1;
++  desc.ArraySize = 1;
++  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++  desc.SampleDesc.Count = 1;
++  desc.Usage = D3D11_USAGE_DEFAULT;
++  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++  desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
++  Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
++  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> view;
++  Microsoft::WRL::ComPtr<IDXGIResource> resource;
++  HANDLE handle = nullptr;
++  if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)) ||
++      FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, &view)) ||
++      FAILED(texture.As(&resource)) ||
++      FAILED(resource->GetSharedHandle(&handle)) || !handle) {
++    return nullptr;
++  }
++
++  // New video memory may hold anything, and other programs can look at it
++  // before the first picture is there.
++  Microsoft::WRL::ComPtr<ID3D11DeviceContext> device_context;
++  device->GetImmediateContext(&device_context);
++  constexpr std::array<float, 4> kTransparent = {0, 0, 0, 0};
++  device_context->ClearRenderTargetView(view.Get(), kTransparent.data());
++  device_context->Flush();
++
++  std::unique_ptr<gpu::SharedImageBacking> backing =
++      gpu::D3DImageBacking::Create(
++          gpu::Mailbox::Generate(),
++          gpu::SharedImageInfo(SinglePlaneFormat::kBGRA_8888, size,
++                               gfx::ColorSpace::CreateSRGB(),
++                               kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
++                               gpu::SHARED_IMAGE_USAGE_RASTER_WRITE,
++                               "IgnisCanvasOutput"),
++          std::move(texture), /*dxgi_shared_handle_state=*/nullptr,
++          context->GetGLFormatCaps(), GL_TEXTURE_2D, /*array_slice=*/0);
++  if (!backing) {
++    return nullptr;
++  }
++  backing->SetCleared();
++
++  auto target = std::make_unique<Target>();
++  target->size = size;
++  // Handles of this kind are numbers of the graphics kernel, the same in every
++  // process and 32 bit wide.
++  target->shared_handle = base::win::HandleToUint32(handle);
++  target->context = std::move(context);
++  target->image = channel_manager_->shared_image_manager()->Register(
++      std::move(backing), &memory_tracker_);
++  return target->image ? std::move(target) : nullptr;
++}
++
++void CanvasOutputWin::PublishFrame() {
++  TRACE_EVENT0("viz", "ignis::CanvasOutputWin::PublishFrame");
++  CHECK(frame_);
++  scoped_refptr<gpu::SharedContextState> context = GetCurrentContext();
++  if (!context || context != target_->context) {
++    // The device was lost, and the texture with it.
++    End();
++    return;
++  }
++
++  std::unique_ptr<Target> replacement;
++  bool copied = false;
++  bool failed = false;
++  {
++    ScopedAccess access(access_mutex_.get());
++    if (!access.granted()) {
++      if (--frame_->tries_left <= 0) {
++        FinishFrame(false);
++        return;
++      }
++      // Precise, or the system would make it a whole frame.
++      retry_timer_.Start(FROM_HERE, base::TimeTicks::Now() + kAccessRetryDelay,
++                         base::BindOnce(&CanvasOutputWin::PublishFrame,
++                                        weak_factory_.GetWeakPtr()),
++                         base::subtle::DelayPolicy::kPrecise);
++      return;
++    }
++    if (frame_->size != target_->size) {
++      replacement = CreateTarget(frame_->size);
++      failed = !replacement;
++    }
++    if (!failed) {
++      copied = CopyFrame(replacement ? *replacement : *target_);
++    }
++    if (copied && frame_counter_.is_valid()) {
++      CountFrame(frame_counter_.get());
++    }
++  }
++
++  if (failed) {
++    End();
++    return;
++  }
++  if (!copied) {
++    FinishFrame(false);
++    return;
++  }
++  if (!replacement) {
++    FinishFrame(true);
++    return;
++  }
++  // The old texture stays until the entry that other programs read names the
++  // new one. That also bounds how many textures a page can make at a time.
++  std::swap(target_, replacement);
++  mojom::CanvasOutputTexturePtr texture =
++      mojom::CanvasOutputTexture::NewDxgiSharedHandle(target_->shared_handle);
++  host_->OnTextureChanged(
++      std::move(texture), target_->size,
++      base::BindOnce(&CanvasOutputWin::OnHostHasTexture,
++                     weak_factory_.GetWeakPtr(), std::move(replacement)));
++}
++
++bool CanvasOutputWin::CopyFrame(Target& target) {
++  gpu::SharedContextState& context = *target.context;
++  // Skia looks for its shaders on behalf of someone.
++  std::optional<gpu::raster::GrShaderCache::ScopedCacheUse> cache_use;
++  context.UseShaderCache(cache_use, gpu::kDisplayCompositorClientId);
++
++  std::unique_ptr<gpu::SkiaImageRepresentation> source =
++      representation_factory_->ProduceSkia(frame_->mailbox, &context);
++  std::unique_ptr<gpu::SkiaImageRepresentation> destination =
++      representation_factory_->ProduceSkia(target.image->mailbox(), &context);
++  if (!source || !destination || source->size() != target.size) {
++    return false;
++  }
++
++  std::vector<GrBackendSemaphore> begin_semaphores;
++  std::vector<GrBackendSemaphore> end_semaphores;
++  std::unique_ptr<gpu::SkiaImageRepresentation::ScopedReadAccess> read =
++      source->BeginScopedReadAccess(&begin_semaphores, &end_semaphores);
++  if (!read) {
++    return false;
++  }
++  std::unique_ptr<gpu::SkiaImageRepresentation::ScopedWriteAccess> write =
++      destination->BeginScopedWriteAccess(
++          &begin_semaphores, &end_semaphores,
++          gpu::SharedImageRepresentation::AllowUnclearedAccess::kNo);
++  if (!begin_semaphores.empty()) {
++    context.gr_context()->wait(begin_semaphores.size(), begin_semaphores.data(),
++                               /*deleteSemaphoresAfterWait=*/false);
++  }
++
++  bool copied = false;
++  if (write) {
++    // Turns the picture the right way up, multiplies by alpha and converts to
++    // sRGB, each if it has to. CopySharedImageHelper would do all but the last.
++    if (sk_sp<SkImage> image = read->CreateSkImage(&context)) {
++      SkPaint paint;
++      paint.setBlendMode(SkBlendMode::kSrc);
++      write->surface()->getCanvas()->drawImage(image, 0, 0, SkSamplingOptions(),
++                                               &paint);
++      copied = true;
++    }
++    copied &= context.FlushWriteAccess(write.get());
++  }
++  const bool need_graphite_submit =
++      read->NeedGraphiteContextSubmit() ||
++      (write && write->NeedGraphiteContextSubmit());
++  read->ApplyBackendSurfaceEndState();
++  copied &= context.SubmitIfNecessary(std::move(end_semaphores),
++                                      need_graphite_submit);
++  write.reset();
++  read.reset();
++  if (!copied || !context.FlushAndSubmit(/*sync_to_cpu=*/false)) {
++    return false;
++  }
++
++  // Other devices see the copy once it has been handed to the system.
++  Microsoft::WRL::ComPtr<ID3D11DeviceContext> device_context;
++  context.GetD3D11Device()->GetImmediateContext(&device_context);
++  device_context->Flush();
++  return true;
++}
++
++void CanvasOutputWin::OnHostHasTexture(std::unique_ptr<Target> replaced) {
++  replaced.reset();
++  FinishFrame(true);
++}
++
++void CanvasOutputWin::FinishFrame(bool published) {
++  SubmitFrameCallback callback = std::move(frame_->callback);
++  frame_.reset();
++  std::move(callback).Run(published);
++}
++
++void CanvasOutputWin::End() {
++  weak_factory_.InvalidateWeakPtrs();
++  sink_.reset();
++  host_.reset();
++  frame_.reset();
++  if (on_ended_) {
++    // Deletes this.
++    std::move(on_ended_).Run();
++  }
++}
++
++CanvasOutputsWin::CanvasOutputsWin(gpu::GpuChannelManager* channel_manager)
++    : channel_manager_(channel_manager) {}
++
++CanvasOutputsWin::~CanvasOutputsWin() = default;
++
++mojom::CanvasOutputTexturePtr CanvasOutputsWin::Create(
++    mojom::CanvasOutputParamsPtr params,
++    mojo::PendingReceiver<mojom::CanvasOutputSink> sink,
++    mojo::PendingRemote<mojom::CanvasOutputHost> host) {
++  if (!CanvasOutputWin::IsValidSize(params->size)) {
++    return nullptr;
++  }
++  auto output = std::make_unique<CanvasOutputWin>(
++      channel_manager_, params->access_mutex.TakeHandle(),
++      params->frame_counter.TakeHandle());
++  std::optional<uint32_t> handle = output->Initialize(params->size);
++  if (!handle) {
++    return nullptr;
++  }
++  output->Bind(std::move(sink), std::move(host),
++               base::BindOnce(&CanvasOutputsWin::Remove, base::Unretained(this),
++                              base::Unretained(output.get())));
++  outputs_.push_back(std::move(output));
++  return mojom::CanvasOutputTexture::NewDxgiSharedHandle(*handle);
++}
++
++void CanvasOutputsWin::Remove(CanvasOutputWin* output) {
++  std::erase_if(outputs_, base::MatchesUniquePtr(output));
++}
++
++}  // namespace viz::ignis
+diff --git a/components/viz/service/gl/ignis/canvas_output_win.h b/components/viz/service/gl/ignis/canvas_output_win.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c7e833811349fb5fc0e4d5503dc834b6a238019
+--- /dev/null
++++ b/components/viz/service/gl/ignis/canvas_output_win.h
+@@ -0,0 +1,142 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef COMPONENTS_VIZ_SERVICE_GL_IGNIS_CANVAS_OUTPUT_WIN_H_
++#define COMPONENTS_VIZ_SERVICE_GL_IGNIS_CANVAS_OUTPUT_WIN_H_
++
++#include <d3d11.h>
++#include <stdint.h>
++#include <wrl/client.h>
++
++#include <memory>
++#include <optional>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++#include "base/win/scoped_handle.h"
++#include "components/viz/service/viz_service_export.h"
++#include "gpu/command_buffer/common/mailbox.h"
++#include "gpu/command_buffer/common/sync_token.h"
++#include "gpu/command_buffer/service/memory_tracking.h"
++#include "gpu/command_buffer/service/sequence_id.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "services/viz/privileged/mojom/gl/ignis_canvas_output_host.mojom.h"
++#include "services/viz/public/mojom/ignis/canvas_output.mojom.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace gpu {
++class GpuChannelManager;
++class SharedContextState;
++class SharedImageRepresentationFactory;
++class SharedImageRepresentationFactoryRef;
++}  // namespace gpu
++
++namespace viz::ignis {
++
++// One canvas on its way to other programs: a BGRA texture that they can open,
++// overwritten with every finished picture. Lives on the GPU main thread.
++class VIZ_SERVICE_EXPORT CanvasOutputWin : public mojom::CanvasOutputSink {
++ public:
++  CanvasOutputWin(gpu::GpuChannelManager* channel_manager,
++                  base::win::ScopedHandle access_mutex,
++                  base::win::ScopedHandle frame_counter);
++  CanvasOutputWin(const CanvasOutputWin&) = delete;
++  CanvasOutputWin& operator=(const CanvasOutputWin&) = delete;
++  ~CanvasOutputWin() override;
++
++  // Makes the first texture, transparent black. Nothing if this system cannot.
++  std::optional<uint32_t> Initialize(const gfx::Size& size);
++
++  // `on_ended` runs once when either side has gone or the graphics device is
++  // lost; it should delete this object.
++  void Bind(mojo::PendingReceiver<mojom::CanvasOutputSink> sink,
++            mojo::PendingRemote<mojom::CanvasOutputHost> host,
++            base::OnceClosure on_ended);
++
++  // mojom::CanvasOutputSink:
++  void SubmitFrame(const gpu::Mailbox& mailbox,
++                   const gpu::SyncToken& sync_token,
++                   const gfx::Size& size,
++                   SubmitFrameCallback callback) override;
++
++  // Exposed for tests.
++  static bool IsValidSize(const gfx::Size& size);
++  // Counts one more picture. The count of a Spout frame counter only moves
++  // through a wait followed by a release of two.
++  static bool CountFrame(HANDLE semaphore);
++
++ private:
++  // The shared texture, known to the shared image system so that Chromium's
++  // own copy can write it.
++  struct Target {
++    Target();
++    ~Target();
++
++    gfx::Size size;
++    uint32_t shared_handle = 0;
++    scoped_refptr<gpu::SharedContextState> context;
++    std::unique_ptr<gpu::SharedImageRepresentationFactoryRef> image;
++  };
++
++  struct Frame {
++    gpu::Mailbox mailbox;
++    gfx::Size size;
++    SubmitFrameCallback callback;
++    int tries_left = 0;
++  };
++
++  // The process's graphics context, current, or null if it cannot be used.
++  scoped_refptr<gpu::SharedContextState> GetCurrentContext();
++  std::unique_ptr<Target> CreateTarget(const gfx::Size& size);
++  void PublishFrame();
++  bool CopyFrame(Target& target);
++  void OnHostHasTexture(std::unique_ptr<Target> replaced);
++  void FinishFrame(bool published);
++  void End();
++
++  const raw_ptr<gpu::GpuChannelManager> channel_manager_;
++  const base::win::ScopedHandle access_mutex_;
++  const base::win::ScopedHandle frame_counter_;
++  const gpu::SequenceId sequence_id_;
++  gpu::MemoryTypeTracker memory_tracker_{nullptr};
++  std::unique_ptr<gpu::SharedImageRepresentationFactory>
++      representation_factory_;
++
++  std::unique_ptr<Target> target_;
++  std::optional<Frame> frame_;
++  base::DeadlineTimer retry_timer_;
++
++  mojo::Receiver<mojom::CanvasOutputSink> sink_{this};
++  mojo::Remote<mojom::CanvasOutputHost> host_;
++  base::OnceClosure on_ended_;
++
++  base::WeakPtrFactory<CanvasOutputWin> weak_factory_{this};
++};
++
++// The outputs of this GPU process.
++class VIZ_SERVICE_EXPORT CanvasOutputsWin {
++ public:
++  explicit CanvasOutputsWin(gpu::GpuChannelManager* channel_manager);
++  CanvasOutputsWin(const CanvasOutputsWin&) = delete;
++  CanvasOutputsWin& operator=(const CanvasOutputsWin&) = delete;
++  ~CanvasOutputsWin();
++
++  mojom::CanvasOutputTexturePtr Create(
++      mojom::CanvasOutputParamsPtr params,
++      mojo::PendingReceiver<mojom::CanvasOutputSink> sink,
++      mojo::PendingRemote<mojom::CanvasOutputHost> host);
++
++ private:
++  void Remove(CanvasOutputWin* output);
++
++  const raw_ptr<gpu::GpuChannelManager> channel_manager_;
++  std::vector<std::unique_ptr<CanvasOutputWin>> outputs_;
++};
++
++}  // namespace viz::ignis
++
++#endif  // COMPONENTS_VIZ_SERVICE_GL_IGNIS_CANVAS_OUTPUT_WIN_H_
+diff --git a/components/viz/service/gl/ignis/canvas_output_win_unittest.cc b/components/viz/service/gl/ignis/canvas_output_win_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1daca9e2a162c31151f073b141cc4633f7d1657f
+--- /dev/null
++++ b/components/viz/service/gl/ignis/canvas_output_win_unittest.cc
+@@ -0,0 +1,35 @@
++// Copyright 2026 The Ignis Authors
++
++#include "components/viz/service/gl/ignis/canvas_output_win.h"
++
++#include <windows.h>
++
++#include "base/win/scoped_handle.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace viz::ignis {
++namespace {
++
++TEST(IgnisCanvasOutputWinTest, Sizes) {
++  EXPECT_TRUE(CanvasOutputWin::IsValidSize(gfx::Size(1, 1)));
++  EXPECT_TRUE(CanvasOutputWin::IsValidSize(gfx::Size(4096, 4096)));
++  EXPECT_FALSE(CanvasOutputWin::IsValidSize(gfx::Size(4097, 1)));
++  EXPECT_FALSE(CanvasOutputWin::IsValidSize(gfx::Size(1, 4097)));
++  EXPECT_FALSE(CanvasOutputWin::IsValidSize(gfx::Size(0, 10)));
++}
++
++TEST(IgnisCanvasOutputWinTest, CountsPictures) {
++  base::win::ScopedHandle counter(::CreateSemaphoreW(nullptr, 1, 100, nullptr));
++  ASSERT_TRUE(counter.is_valid());
++  EXPECT_TRUE(CanvasOutputWin::CountFrame(counter.get()));
++  EXPECT_TRUE(CanvasOutputWin::CountFrame(counter.get()));
++  // A reader takes one and gives it back; what was there is the count.
++  ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(counter.get(), 0));
++  LONG before = 0;
++  ASSERT_TRUE(::ReleaseSemaphore(counter.get(), 1, &before));
++  EXPECT_EQ(3, before + 1);
++}
++
++}  // namespace
++}  // namespace viz::ignis
+diff --git a/components/viz/test/stub_gpu_service.cc b/components/viz/test/stub_gpu_service.cc
+index 97034fd903b76008d3835fa0d1a306c7bcbda4c2..e6d7e8cc8a14ce6670153381d149ed87f80c4d95 100644
+--- a/components/viz/test/stub_gpu_service.cc
++++ b/components/viz/test/stub_gpu_service.cc
+@@ -7,6 +7,7 @@
+ #include <utility>
+ 
+ #include "components/persistent_cache/pending_backend.h"
++#include "services/viz/privileged/mojom/gl/ignis_canvas_output_host.mojom.h"
+ 
+ namespace viz {
+ 
+@@ -75,6 +76,12 @@ void StubGpuService::BindWebNNServiceIntrospection(
+ void StubGpuService::GetVideoMemoryUsageStats(
+     GetVideoMemoryUsageStatsCallback callback) {}
+ 
++void StubGpuService::CreateIgnisCanvasOutput(
++    mojom::CanvasOutputParamsPtr params,
++    mojo::PendingReceiver<mojom::CanvasOutputSink> sink,
++    mojo::PendingRemote<mojom::CanvasOutputHost> host,
++    CreateIgnisCanvasOutputCallback callback) {}
++
+ #if BUILDFLAG(IS_WIN)
+ void StubGpuService::RequestDXGIInfo(RequestDXGIInfoCallback callback) {}
+ #endif
+diff --git a/components/viz/test/stub_gpu_service.h b/components/viz/test/stub_gpu_service.h
+index 04df44960cc4b207c53a2d3aabc4507691c06612..6b8b7c9c3933be22d182d3e59f2e7facde8d6b18 100644
+--- a/components/viz/test/stub_gpu_service.h
++++ b/components/viz/test/stub_gpu_service.h
+@@ -72,6 +72,11 @@ class StubGpuService : public mojom::GpuService {
+       override;
+   void GetVideoMemoryUsageStats(
+       GetVideoMemoryUsageStatsCallback callback) override;
++  void CreateIgnisCanvasOutput(
++      mojom::CanvasOutputParamsPtr params,
++      mojo::PendingReceiver<mojom::CanvasOutputSink> sink,
++      mojo::PendingRemote<mojom::CanvasOutputHost> host,
++      CreateIgnisCanvasOutputCallback callback) override;
+ #if BUILDFLAG(IS_WIN)
+   void RequestDXGIInfo(RequestDXGIInfoCallback callback) override;
+ #endif
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index e055e6965e6c7e605ae496d4a0970239ac3c5efe..3de050d08319f1dab6e6035725c02592275d51e6 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -3008,6 +3008,10 @@ source_set("browser") {
+       "haptics/haptics_manager_impl_win.cc",
+       "haptics/haptics_manager_impl_win.h",
+       "haptics/haptics_waveforms_statics3_win.h",
++      "ignis/canvas_output_session.cc",
++      "ignis/canvas_output_session.h",
++      "ignis/spout_sender_win.cc",
++      "ignis/spout_sender_win.h",
+       "installedapp/fetch_related_win_apps_task.cc",
+       "installedapp/fetch_related_win_apps_task.h",
+       "installedapp/native_win_app_fetcher.h",
+@@ -3389,6 +3393,12 @@ source_set("browser") {
+       "direct_sockets/direct_sockets_service_impl.cc",
+       "direct_sockets/direct_sockets_service_impl.h",
+ 
++      # Ignis: a worker's canvas for other programs.
++      "ignis/canvas_output_name.cc",
++      "ignis/canvas_output_name.h",
++      "ignis/canvas_output_service.cc",
++      "ignis/canvas_output_service.h",
++
+       # These fetch web app tasks, used by getInstalledRelatedApps API, are not
+       # supported in Android.
+       "installedapp/fetch_related_web_apps_task.cc",
+diff --git a/content/browser/browser_interface_binders.cc b/content/browser/browser_interface_binders.cc
+index 937378e819d0637789200a3cd5c72d307c6dae29..0ee6d285e07212d7641c09782ddbee72892353a3 100644
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -37,6 +37,7 @@
+ #include "content/browser/eye_dropper_chooser_impl.h"
+ #include "content/browser/handwriting/handwriting_recognition_service_factory.h"
+ #include "content/browser/haptics/haptics_service_impl.h"
++#include "content/browser/ignis/canvas_output_service.h"
+ #include "content/browser/image_capture/image_capture_impl.h"
+ #include "content/browser/indexed_db/indexed_db_internals.mojom.h"
+ #include "content/browser/indexed_db/indexed_db_internals_ui.h"
+@@ -1659,6 +1660,9 @@ void PopulateDedicatedWorkerBinders(DedicatedWorkerHost* host,
+   map->Add<blink::mojom::DirectSocketsService>(
+       base::BindRepeating(&DedicatedWorkerHost::CreateDirectSocketsService,
+                           base::Unretained(host)));
++  map->Add<blink::mojom::CanvasOutputService>(base::BindRepeating(
++      &ignis::CanvasOutputService::BindForDedicatedWorker,
++      base::Unretained(host)));
+ #endif
+   map->Add<blink::mojom::WebUsbService>(base::BindRepeating(
+       &DedicatedWorkerHost::CreateWebUsbService, base::Unretained(host)));
+diff --git a/content/browser/ignis/canvas_output_name.cc b/content/browser/ignis/canvas_output_name.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fface21bee08ea351f91676dfe9cce90f8ce8ea
+--- /dev/null
++++ b/content/browser/ignis/canvas_output_name.cc
+@@ -0,0 +1,80 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/canvas_output_name.h"
++
++#include <algorithm>
++#include <iterator>
++#include <string>
++#include <vector>
++
++#include "base/check.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++
++namespace content::ignis {
++
++namespace {
++
++constexpr size_t kMaxNameLength = 64;
++
++constexpr std::string_view kReservedEndings[] = {
++    "_map", "_mutex", "_SpoutAccessMutex", "_Count_Semaphore", "_Sync_Event"};
++
++bool IsNameCharacter(char c) {
++  return base::IsAsciiAlphaNumeric(c) || c == ' ' || c == '-' || c == '_' ||
++         c == '.';
++}
++
++// Drops what other programs may not show, spaces that do not separate anything,
++// and hyphens at either end of a word.
++std::string CleanAppName(std::string_view app_name) {
++  std::string plain;
++  std::ranges::copy_if(app_name, std::back_inserter(plain), IsNameCharacter);
++  std::vector<std::string_view> words;
++  for (std::string_view word : base::SplitStringPiece(
++           plain, " ", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    word = base::TrimString(word, "-", base::TRIM_ALL);
++    if (!word.empty()) {
++      words.push_back(word);
++    }
++  }
++  std::string name = base::JoinString(words, " ").substr(0, kMaxNameLength);
++  // The cut may have left one at the end.
++  base::TrimString(name, " -", &name);
++  return name;
++}
++
++}  // namespace
++
++bool IsValidCanvasOutputName(std::string_view name) {
++  if (name.empty() || name.size() > kMaxNameLength || name.front() == ' ' ||
++      name.back() == ' ' || !std::ranges::all_of(name, IsNameCharacter)) {
++    return false;
++  }
++  for (std::string_view ending : kReservedEndings) {
++    if (base::EndsWith(name, ending, base::CompareCase::INSENSITIVE_ASCII)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::string FullCanvasOutputName(std::string_view app_name,
++                                 std::string_view app_id,
++                                 std::string_view name) {
++  CHECK(IsValidCanvasOutputName(name));
++  std::string app = CleanAppName(app_name);
++  if (app.empty()) {
++    app = base::StrCat({"App ", CleanAppName(app_id)});
++  }
++  return base::StrCat({app, " - ", name});
++}
++
++std::string NumberedCanvasOutputName(std::string_view name, int number) {
++  return number == 0 ? std::string(name)
++                     : base::StrCat({name, "_", base::NumberToString(number)});
++}
++
++}  // namespace content::ignis
+diff --git a/content/browser/ignis/canvas_output_name.h b/content/browser/ignis/canvas_output_name.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..501b08d1ca1704345f3df80a5e9793a53bc6770b
+--- /dev/null
++++ b/content/browser/ignis/canvas_output_name.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CONTENT_BROWSER_IGNIS_CANVAS_OUTPUT_NAME_H_
++#define CONTENT_BROWSER_IGNIS_CANVAS_OUTPUT_NAME_H_
++
++#include <string>
++#include <string_view>
++
++#include "content/common/content_export.h"
++
++namespace content::ignis {
++
++// Whether a page may use `name` for an output. Names become names of system
++// objects and show up in the menus of other programs, so only short, plain ones
++// pass, and none that would collide with the objects around another output.
++CONTENT_EXPORT bool IsValidCanvasOutputName(std::string_view name);
++
++// "<app name> - <name>", which other programs see. The app's name keeps only
++// what a page's name may have, and never has " - " in it, so that no app can
++// make up a name that starts like another one's. `app_id` stands in for a name
++// of which nothing is left. `name` must be valid.
++CONTENT_EXPORT std::string FullCanvasOutputName(std::string_view app_name,
++                                                std::string_view app_id,
++                                                std::string_view name);
++
++// "name" for 0, "name_1" for 1 and so on, as Spout programs number them.
++CONTENT_EXPORT std::string NumberedCanvasOutputName(std::string_view name,
++                                                    int number);
++
++}  // namespace content::ignis
++
++#endif  // CONTENT_BROWSER_IGNIS_CANVAS_OUTPUT_NAME_H_
+diff --git a/content/browser/ignis/canvas_output_name_unittest.cc b/content/browser/ignis/canvas_output_name_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fce85ff60e04634a29bb122612d8ac05b42c74e
+--- /dev/null
++++ b/content/browser/ignis/canvas_output_name_unittest.cc
+@@ -0,0 +1,64 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/canvas_output_name.h"
++
++#include <string>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content::ignis {
++namespace {
++
++TEST(IgnisCanvasOutputNameTest, PlainNames) {
++  EXPECT_TRUE(IsValidCanvasOutputName("My Camera"));
++  EXPECT_TRUE(IsValidCanvasOutputName("Studio 2 - main_v1.0"));
++  EXPECT_TRUE(IsValidCanvasOutputName(std::string(64, 'a')));
++}
++
++TEST(IgnisCanvasOutputNameTest, RefusesUnsafeNames) {
++  EXPECT_FALSE(IsValidCanvasOutputName(""));
++  EXPECT_FALSE(IsValidCanvasOutputName(std::string(65, 'a')));
++  EXPECT_FALSE(IsValidCanvasOutputName(" a"));
++  EXPECT_FALSE(IsValidCanvasOutputName("a "));
++  // A backslash chooses another namespace of system objects.
++  EXPECT_FALSE(IsValidCanvasOutputName("Global\\a"));
++  EXPECT_FALSE(IsValidCanvasOutputName("a\nb"));
++  EXPECT_FALSE(IsValidCanvasOutputName(std::string("a\0b", 3)));
++  EXPECT_FALSE(IsValidCanvasOutputName("caf\xC3\xA9"));
++}
++
++TEST(IgnisCanvasOutputNameTest, RefusesNamesOfTheRegistry) {
++  EXPECT_FALSE(IsValidCanvasOutputName("Other_map"));
++  EXPECT_FALSE(IsValidCanvasOutputName("Other_mutex"));
++  EXPECT_FALSE(IsValidCanvasOutputName("Other_SpoutAccessMutex"));
++  EXPECT_FALSE(IsValidCanvasOutputName("Other_count_semaphore"));
++}
++
++TEST(IgnisCanvasOutputNameTest, StartsWithTheApp) {
++  EXPECT_EQ("Studio 2 - main", FullCanvasOutputName("Studio 2", "id", "main"));
++  EXPECT_EQ("Globala bc - main", FullCanvasOutputName("Global\\a\n  b\xC3\xA9"
++                                                      "c ",
++                                                      "id", "main"));
++  EXPECT_EQ("App id - main", FullCanvasOutputName("\xC3\xA9", "id", "main"));
++  EXPECT_EQ("App id - main", FullCanvasOutputName(" - ", "id", "main"));
++  EXPECT_EQ(std::string(64, 'a') + " - main",
++            FullCanvasOutputName(std::string(500, 'a'), "id", "main"));
++}
++
++TEST(IgnisCanvasOutputNameTest, NoTwoAppsShareAName) {
++  EXPECT_EQ("Spider-Man - x", FullCanvasOutputName("Spider-Man", "id", "x"));
++  // Would be the "B - x" of an app "A" otherwise.
++  EXPECT_EQ("A B - x", FullCanvasOutputName("A - B", "id", "x"));
++  EXPECT_EQ("A - B - x", FullCanvasOutputName("A", "id", "B - x"));
++  EXPECT_EQ("A - - x", FullCanvasOutputName("A", "id", "- x"));
++  EXPECT_EQ("A - x", FullCanvasOutputName("A -", "id", "x"));
++}
++
++TEST(IgnisCanvasOutputNameTest, Numbers) {
++  EXPECT_EQ("a", NumberedCanvasOutputName("a", 0));
++  EXPECT_EQ("a_1", NumberedCanvasOutputName("a", 1));
++  EXPECT_EQ("a_12", NumberedCanvasOutputName("a", 12));
++}
++
++}  // namespace
++}  // namespace content::ignis
+diff --git a/content/browser/ignis/canvas_output_service.cc b/content/browser/ignis/canvas_output_service.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a758c9a2ae5357e95096a1ba1b42d5858bb088c
+--- /dev/null
++++ b/content/browser/ignis/canvas_output_service.cc
+@@ -0,0 +1,162 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/canvas_output_service.h"
++
++#include <utility>
++
++#include "base/containers/unique_ptr_adapters.h"
++#include "base/functional/bind.h"
++#include "base/memory/self_deleting.h"
++#include "content/browser/ignis/canvas_output_name.h"
++#include "content/browser/renderer_host/render_frame_host_impl.h"
++#include "content/browser/worker_host/dedicated_worker_host.h"
++#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/ignis_canvas_output.h"
++#include "content/public/browser/isolated_context_util.h"
++#include "content/public/browser/web_contents.h"
++#include "mojo/public/cpp/bindings/message.h"
++#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
++#include "url/origin.h"
++
++#if BUILDFLAG(IS_WIN)
++#include "content/browser/ignis/canvas_output_session.h"
++#endif
++
++namespace content {
++
++IgnisCanvasOutputGrant::IgnisCanvasOutputGrant() = default;
++IgnisCanvasOutputGrant::IgnisCanvasOutputGrant(IgnisCanvasOutputGrant&&) =
++    default;
++IgnisCanvasOutputGrant& IgnisCanvasOutputGrant::operator=(
++    IgnisCanvasOutputGrant&&) = default;
++IgnisCanvasOutputGrant::~IgnisCanvasOutputGrant() = default;
++
++void SetIgnisCanvasOutputRequestCallback(
++    IgnisCanvasOutputRequestCallback callback) {
++#if BUILDFLAG(IS_WIN)
++  ignis::CanvasOutputSession::SetRequestCallback(std::move(callback));
++#endif
++}
++
++void EndIgnisCanvasOutputs(BrowserContext* browser_context,
++                           const url::Origin& origin) {
++#if BUILDFLAG(IS_WIN)
++  ignis::CanvasOutputSession::EndForApp(
++      browser_context, origin,
++      blink::mojom::CanvasOutputEndReason::kPermissionRemoved);
++#endif
++}
++
++namespace ignis {
++
++namespace {
++
++bool IsAppOrigin(const url::Origin& origin) {
++  // Same value as webapps::kIsolatedAppScheme, which content/ cannot include.
++  // Opaque origins of an app have no scheme.
++  return origin.scheme() == "isolated-app";
++}
++
++}  // namespace
++
++// static
++void CanvasOutputService::BindForDedicatedWorker(
++    DedicatedWorkerHost* worker_host,
++    mojo::PendingReceiver<blink::mojom::CanvasOutputService> receiver) {
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  RenderFrameHostImpl* frame = worker_host->GetAncestorRenderFrameHost();
++  // The frame may be gone already, or show another page. The worker is about
++  // to end then.
++  if (!frame || !frame->IsActive() ||
++      !frame->GetLastCommittedOrigin().IsSameOriginWith(
++          worker_host->GetWorkerStorageKey().origin())) {
++    return;
++  }
++  // A worker that gets here without these has made up the request: the API is
++  // not visible to it.
++  if (!IsAppOrigin(frame->GetLastCommittedOrigin()) ||
++      !HasIsolatedContextCapability(frame) ||
++      !frame->IsFeatureEnabled(
++          network::mojom::PermissionsPolicyFeature::kIgnisOutput)) {
++    mojo::ReportBadMessage("Ignis: canvas output is not for this page");
++    return;
++  }
++  base::MakeSelfDeleting<CanvasOutputService>(*frame, std::move(receiver));
++}
++
++CanvasOutputService::CanvasOutputService(
++    RenderFrameHost& render_frame_host,
++    mojo::PendingReceiver<blink::mojom::CanvasOutputService> receiver,
++    base::SelfDeletingPassKey key)
++    : DocumentService(render_frame_host, std::move(receiver), key),
++      WebContentsObserver(
++          WebContents::FromRenderFrameHost(&render_frame_host)) {}
++
++CanvasOutputService::~CanvasOutputService() = default;
++
++void CanvasOutputService::Start(
++    const std::string& name,
++    const gfx::Size& size,
++    mojo::PendingReceiver<viz::mojom::CanvasOutputSink> sink,
++    mojo::PendingRemote<blink::mojom::CanvasOutputClient> client,
++    StartCallback callback) {
++  if (size.IsEmpty() || size.width() > viz::mojom::kMaxCanvasOutputDimension ||
++      size.height() > viz::mojom::kMaxCanvasOutputDimension) {
++    std::move(callback).Run(blink::mojom::CanvasOutputStartResult::kUnavailable,
++                            "");
++    ReportBadMessageAndDeleteThis("Ignis: bad canvas output size");
++    return;
++  }
++  if (!IsValidCanvasOutputName(name)) {
++    std::move(callback).Run(blink::mojom::CanvasOutputStartResult::kBadName,
++                            "");
++    return;
++  }
++  if (!render_frame_host().IsActive()) {
++    std::move(callback).Run(blink::mojom::CanvasOutputStartResult::kUnavailable,
++                            "");
++    return;
++  }
++#if BUILDFLAG(IS_WIN)
++  if (CanvasOutputSession::CountForApp(render_frame_host().GetBrowserContext(),
++                                       origin()) >= kMaxOutputsPerApp) {
++    std::move(callback).Run(blink::mojom::CanvasOutputStartResult::kTooMany,
++                            "");
++    return;
++  }
++  sessions_.push_back(std::make_unique<CanvasOutputSession>(
++      render_frame_host(), name, size, std::move(sink), std::move(client),
++      std::move(callback),
++      base::BindOnce(&CanvasOutputService::OnSessionDone,
++                     base::Unretained(this))));
++  sessions_.back()->Start();
++#else
++  std::move(callback).Run(blink::mojom::CanvasOutputStartResult::kUnavailable,
++                          "");
++#endif
++}
++
++void CanvasOutputService::RenderFrameHostStateChanged(
++    RenderFrameHost* render_frame_host,
++    RenderFrameHost::LifecycleState old_state,
++    RenderFrameHost::LifecycleState new_state) {
++  // A page kept for the back button must not go on showing pictures.
++  if (render_frame_host != &DocumentService::render_frame_host() ||
++      new_state == RenderFrameHost::LifecycleState::kActive) {
++    return;
++  }
++#if BUILDFLAG(IS_WIN)
++  while (!sessions_.empty()) {
++    sessions_.back()->End(blink::mojom::CanvasOutputEndReason::kPageInactive);
++  }
++#endif
++}
++
++#if BUILDFLAG(IS_WIN)
++void CanvasOutputService::OnSessionDone(CanvasOutputSession* session) {
++  std::erase_if(sessions_, base::MatchesUniquePtr(session));
++}
++#endif
++
++}  // namespace ignis
++}  // namespace content
+diff --git a/content/browser/ignis/canvas_output_service.h b/content/browser/ignis/canvas_output_service.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b015e2e1223ea8653d08fd0a0cbb5bb74610322
+--- /dev/null
++++ b/content/browser/ignis/canvas_output_service.h
+@@ -0,0 +1,72 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CONTENT_BROWSER_IGNIS_CANVAS_OUTPUT_SERVICE_H_
++#define CONTENT_BROWSER_IGNIS_CANVAS_OUTPUT_SERVICE_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/types/pass_key.h"
++#include "build/build_config.h"
++#include "content/public/browser/document_service.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "third_party/blink/public/mojom/ignis/canvas_output.mojom.h"
++
++namespace content {
++
++class DedicatedWorkerHost;
++
++namespace ignis {
++
++class CanvasOutputSession;
++
++// Lets a dedicated worker of an installed app show a canvas to other programs.
++// Decides everything about it: whether the app may, under which name, how many.
++class CanvasOutputService
++    : public DocumentService<blink::mojom::CanvasOutputService>,
++      public WebContentsObserver {
++ public:
++  static constexpr int kMaxOutputsPerApp = 2;
++
++  // Refuses workers that cannot have seen the API.
++  static void BindForDedicatedWorker(
++      DedicatedWorkerHost* worker_host,
++      mojo::PendingReceiver<blink::mojom::CanvasOutputService> receiver);
++
++  CanvasOutputService(
++      RenderFrameHost& render_frame_host,
++      mojo::PendingReceiver<blink::mojom::CanvasOutputService> receiver,
++      base::SelfDeletingPassKey key);
++  CanvasOutputService(const CanvasOutputService&) = delete;
++  CanvasOutputService& operator=(const CanvasOutputService&) = delete;
++
++  // blink::mojom::CanvasOutputService:
++  void Start(const std::string& name,
++             const gfx::Size& size,
++             mojo::PendingReceiver<viz::mojom::CanvasOutputSink> sink,
++             mojo::PendingRemote<blink::mojom::CanvasOutputClient> client,
++             StartCallback callback) override;
++
++  // WebContentsObserver:
++  void RenderFrameHostStateChanged(
++      RenderFrameHost* render_frame_host,
++      RenderFrameHost::LifecycleState old_state,
++      RenderFrameHost::LifecycleState new_state) override;
++
++ private:
++  ~CanvasOutputService() override;
++
++#if BUILDFLAG(IS_WIN)
++  void OnSessionDone(CanvasOutputSession* session);
++
++  std::vector<std::unique_ptr<CanvasOutputSession>> sessions_;
++#endif
++};
++
++}  // namespace ignis
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_IGNIS_CANVAS_OUTPUT_SERVICE_H_
+diff --git a/content/browser/ignis/canvas_output_session.cc b/content/browser/ignis/canvas_output_session.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..14a534682d517c432e0345e37fd6a9e528adacfe
+--- /dev/null
++++ b/content/browser/ignis/canvas_output_session.cc
+@@ -0,0 +1,233 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/canvas_output_session.h"
++
++#include <algorithm>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/task/thread_pool.h"
++#include "content/browser/gpu/gpu_process_host.h"
++#include "content/browser/ignis/canvas_output_name.h"
++#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/render_frame_host.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
++
++namespace content::ignis {
++
++namespace {
++
++// All of them, of every profile. UI thread only.
++std::vector<CanvasOutputSession*>& GetSessions() {
++  static base::NoDestructor<std::vector<CanvasOutputSession*>> sessions;
++  return *sessions;
++}
++
++IgnisCanvasOutputRequestCallback& GetRequestCallback() {
++  static base::NoDestructor<IgnisCanvasOutputRequestCallback> callback;
++  return *callback;
++}
++
++}  // namespace
++
++CanvasOutputSession::CanvasOutputSession(
++    RenderFrameHost& render_frame_host,
++    const std::string& name,
++    const gfx::Size& size,
++    mojo::PendingReceiver<viz::mojom::CanvasOutputSink> sink,
++    mojo::PendingRemote<blink::mojom::CanvasOutputClient> client,
++    StartCallback start_callback,
++    base::OnceCallback<void(CanvasOutputSession*)> on_done)
++    : render_frame_host_(render_frame_host),
++      origin_(render_frame_host.GetLastCommittedOrigin()),
++      name_(name),
++      size_(size),
++      sink_(std::move(sink)),
++      client_(std::move(client)),
++      start_callback_(std::move(start_callback)),
++      on_done_(std::move(on_done)) {
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  GetSessions().push_back(this);
++  client_.set_disconnect_handler(
++      base::BindOnce(&CanvasOutputSession::Done, base::Unretained(this)));
++}
++
++CanvasOutputSession::~CanvasOutputSession() {
++  std::erase(GetSessions(), this);
++  if (start_callback_) {
++    std::move(start_callback_)
++        .Run(blink::mojom::CanvasOutputStartResult::kUnavailable, "");
++  }
++}
++
++// static
++void CanvasOutputSession::SetRequestCallback(
++    IgnisCanvasOutputRequestCallback callback) {
++  GetRequestCallback() = std::move(callback);
++}
++
++// static
++int CanvasOutputSession::CountForApp(BrowserContext* browser_context,
++                                     const url::Origin& origin) {
++  return std::ranges::count_if(
++      GetSessions(), [&](const CanvasOutputSession* session) {
++        return session->BelongsTo(browser_context, origin);
++      });
++}
++
++// static
++void CanvasOutputSession::EndForApp(
++    BrowserContext* browser_context,
++    const url::Origin& origin,
++    blink::mojom::CanvasOutputEndReason reason) {
++  // End() changes the list.
++  const std::vector<CanvasOutputSession*> sessions = GetSessions();
++  for (CanvasOutputSession* session : sessions) {
++    if (session->BelongsTo(browser_context, origin)) {
++      session->End(reason);
++    }
++  }
++}
++
++void CanvasOutputSession::Start() {
++  if (!GetRequestCallback()) {
++    FailToStart(blink::mojom::CanvasOutputStartResult::kNotAllowed);
++    return;
++  }
++  GetRequestCallback().Run(
++      *render_frame_host_,
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          base::BindOnce(&CanvasOutputSession::OnPermission,
++                         weak_factory_.GetWeakPtr()),
++          std::nullopt));
++}
++
++void CanvasOutputSession::End(blink::mojom::CanvasOutputEndReason reason) {
++  if (start_callback_) {
++    FailToStart(reason ==
++                        blink::mojom::CanvasOutputEndReason::kPermissionRemoved
++                    ? blink::mojom::CanvasOutputStartResult::kNotAllowed
++                    : blink::mojom::CanvasOutputStartResult::kUnavailable);
++    return;
++  }
++  client_->OnEnded(reason);
++  Done();
++}
++
++void CanvasOutputSession::OnTextureChanged(
++    viz::mojom::CanvasOutputTexturePtr texture,
++    const gfx::Size& size,
++    OnTextureChangedCallback callback) {
++  // The page's process sends no pictures before it knows that the output is on.
++  // One that does would have the first texture published in place of this one.
++  if (start_callback_ || !texture->is_dxgi_shared_handle()) {
++    OnGraphicsLost();
++    return;
++  }
++  sender_.AsyncCall(&SpoutSender::Publish)
++      .WithArgs(texture->get_dxgi_shared_handle(), size)
++      .Then(base::BindOnce(&CanvasOutputSession::OnChangePublished,
++                           weak_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++bool CanvasOutputSession::BelongsTo(BrowserContext* browser_context,
++                                    const url::Origin& origin) const {
++  return render_frame_host_->GetBrowserContext() == browser_context &&
++         origin_.IsSameOriginWith(origin);
++}
++
++void CanvasOutputSession::OnPermission(
++    std::optional<IgnisCanvasOutputGrant> grant) {
++  if (!grant) {
++    FailToStart(blink::mojom::CanvasOutputStartResult::kNotAllowed);
++    return;
++  }
++  sign_ = std::move(grant->sign);
++  name_ = FullCanvasOutputName(
++      grant->app_name, std::string_view(origin_.host()).substr(0, 12), name_);
++  // The entry has to go even when the browser is on its way out.
++  sender_ = base::SequenceBound<SpoutSender>(
++      base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++           base::TaskShutdownBehavior::BLOCK_SHUTDOWN}));
++  sender_.AsyncCall(&SpoutSender::Reserve)
++      .WithArgs(name_)
++      .Then(base::BindOnce(&CanvasOutputSession::OnReserved,
++                           weak_factory_.GetWeakPtr()));
++}
++
++void CanvasOutputSession::OnReserved(
++    std::optional<SpoutSender::Reservation> reservation) {
++  GpuProcessHost* gpu_host = reservation ? GpuProcessHost::Get() : nullptr;
++  if (!gpu_host) {
++    FailToStart(blink::mojom::CanvasOutputStartResult::kUnavailable);
++    return;
++  }
++  name_ = std::move(reservation->name);
++
++  auto params = viz::mojom::CanvasOutputParams::New();
++  params->size = size_;
++  params->access_mutex =
++      mojo::PlatformHandle(std::move(reservation->access_mutex));
++  params->frame_counter =
++      mojo::PlatformHandle(std::move(reservation->frame_counter));
++  mojo::PendingRemote<viz::mojom::CanvasOutputHost> host =
++      host_receiver_.BindNewPipeAndPassRemote();
++  host_receiver_.set_disconnect_handler(base::BindOnce(
++      &CanvasOutputSession::OnGraphicsLost, base::Unretained(this)));
++  gpu_host->gpu_service()->CreateIgnisCanvasOutput(
++      std::move(params), std::move(sink_), std::move(host),
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          base::BindOnce(&CanvasOutputSession::OnTexture,
++                         weak_factory_.GetWeakPtr()),
++          nullptr));
++}
++
++void CanvasOutputSession::OnTexture(
++    viz::mojom::CanvasOutputTexturePtr texture) {
++  if (!texture || !texture->is_dxgi_shared_handle()) {
++    OnGraphicsLost();
++    return;
++  }
++  sender_.AsyncCall(&SpoutSender::Publish)
++      .WithArgs(texture->get_dxgi_shared_handle(), size_)
++      .Then(base::BindOnce(&CanvasOutputSession::OnPublished,
++                           weak_factory_.GetWeakPtr()));
++}
++
++void CanvasOutputSession::OnPublished(bool published) {
++  if (!published) {
++    FailToStart(blink::mojom::CanvasOutputStartResult::kUnavailable);
++    return;
++  }
++  std::move(start_callback_)
++      .Run(blink::mojom::CanvasOutputStartResult::kOk, name_);
++}
++
++void CanvasOutputSession::OnChangePublished(OnTextureChangedCallback callback,
++                                            bool published) {
++  // The entry still names the texture that is about to go away.
++  if (!published) {
++    OnGraphicsLost();
++    return;
++  }
++  std::move(callback).Run();
++}
++
++void CanvasOutputSession::OnGraphicsLost() {
++  End(blink::mojom::CanvasOutputEndReason::kGraphicsLost);
++}
++
++void CanvasOutputSession::FailToStart(
++    blink::mojom::CanvasOutputStartResult result) {
++  std::move(start_callback_).Run(result, "");
++  Done();
++}
++
++void CanvasOutputSession::Done() {
++  std::move(on_done_).Run(this);
++}
++
++}  // namespace content::ignis
+diff --git a/content/browser/ignis/canvas_output_session.h b/content/browser/ignis/canvas_output_session.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..be32f3560b5b40935d268ad11b02eff845155780
+--- /dev/null
++++ b/content/browser/ignis/canvas_output_session.h
+@@ -0,0 +1,112 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CONTENT_BROWSER_IGNIS_CANVAS_OUTPUT_SESSION_H_
++#define CONTENT_BROWSER_IGNIS_CANVAS_OUTPUT_SESSION_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/threading/sequence_bound.h"
++#include "content/browser/ignis/spout_sender_win.h"
++#include "content/public/browser/ignis_canvas_output.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "services/viz/privileged/mojom/gl/ignis_canvas_output_host.mojom.h"
++#include "services/viz/public/mojom/ignis/canvas_output.mojom.h"
++#include "third_party/blink/public/mojom/ignis/canvas_output.mojom.h"
++#include "ui/gfx/geometry/size.h"
++#include "url/origin.h"
++
++namespace content {
++
++class BrowserContext;
++class RenderFrameHost;
++
++namespace ignis {
++
++// One output of one app, from the question to the user until its end. Ties
++// together the three that take part: the page's worker, the GPU process, which
++// gets the pictures from it directly, and the registry of Spout.
++class CanvasOutputSession : public viz::mojom::CanvasOutputHost {
++ public:
++  using StartCallback = blink::mojom::CanvasOutputService::StartCallback;
++
++  // `on_done` runs when the output has failed to start or has ended, and should
++  // delete this object. `client` closing ends it, too.
++  CanvasOutputSession(
++      RenderFrameHost& render_frame_host,
++      const std::string& name,
++      const gfx::Size& size,
++      mojo::PendingReceiver<viz::mojom::CanvasOutputSink> sink,
++      mojo::PendingRemote<blink::mojom::CanvasOutputClient> client,
++      StartCallback start_callback,
++      base::OnceCallback<void(CanvasOutputSession*)> on_done);
++  CanvasOutputSession(const CanvasOutputSession&) = delete;
++  CanvasOutputSession& operator=(const CanvasOutputSession&) = delete;
++  ~CanvasOutputSession() override;
++
++  // Without one, nobody gets an output.
++  static void SetRequestCallback(IgnisCanvasOutputRequestCallback callback);
++
++  // Outputs of an app, with those that are still starting.
++  static int CountForApp(BrowserContext* browser_context,
++                         const url::Origin& origin);
++  static void EndForApp(BrowserContext* browser_context,
++                        const url::Origin& origin,
++                        blink::mojom::CanvasOutputEndReason reason);
++
++  // Asks the user if need be, then sets everything up.
++  void Start();
++
++  void End(blink::mojom::CanvasOutputEndReason reason);
++
++  // viz::mojom::CanvasOutputHost:
++  void OnTextureChanged(viz::mojom::CanvasOutputTexturePtr texture,
++                        const gfx::Size& size,
++                        OnTextureChangedCallback callback) override;
++
++ private:
++  bool BelongsTo(BrowserContext* browser_context,
++                 const url::Origin& origin) const;
++
++  void OnPermission(std::optional<IgnisCanvasOutputGrant> grant);
++  void OnReserved(std::optional<SpoutSender::Reservation> reservation);
++  void OnTexture(viz::mojom::CanvasOutputTexturePtr texture);
++  void OnPublished(bool published);
++  void OnChangePublished(OnTextureChangedCallback callback, bool published);
++  void OnGraphicsLost();
++
++  void FailToStart(blink::mojom::CanvasOutputStartResult result);
++  // Deletes this.
++  void Done();
++
++  const raw_ref<RenderFrameHost> render_frame_host_;
++  const url::Origin origin_;
++  std::string name_;
++  const gfx::Size size_;
++
++  mojo::PendingReceiver<viz::mojom::CanvasOutputSink> sink_;
++  mojo::Remote<blink::mojom::CanvasOutputClient> client_;
++  mojo::Receiver<viz::mojom::CanvasOutputHost> host_receiver_{this};
++  // Not null until the output is on or has failed.
++  StartCallback start_callback_;
++  base::OnceCallback<void(CanvasOutputSession*)> on_done_;
++  // The browser's own sign that this page is seen elsewhere.
++  base::ScopedClosureRunner sign_;
++
++  base::SequenceBound<SpoutSender> sender_;
++
++  base::WeakPtrFactory<CanvasOutputSession> weak_factory_{this};
++};
++
++}  // namespace ignis
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_IGNIS_CANVAS_OUTPUT_SESSION_H_
+diff --git a/content/browser/ignis/spout_sender_win.cc b/content/browser/ignis/spout_sender_win.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d298a1157470f6400bff3b95e292f93089c4ca8b
+--- /dev/null
++++ b/content/browser/ignis/spout_sender_win.cc
+@@ -0,0 +1,351 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/spout_sender_win.h"
++
++#include <windows.h>
++
++#include <dxgiformat.h>
++
++#include <algorithm>
++#include <limits>
++#include <set>
++#include <string_view>
++#include <utility>
++
++#include "base/base_paths.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/files/file_path.h"
++#include "base/memory/ptr_util.h"
++#include "base/memory/raw_ptr_exclusion.h"
++#include "base/memory/raw_ref.h"
++#include "base/path_service.h"
++#include "base/strings/strcat.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/threading/platform_thread.h"
++#include "base/threading/scoped_blocking_call.h"
++#include "base/time/time.h"
++#include "base/win/registry.h"
++#include "content/browser/ignis/canvas_output_name.h"
++
++namespace content::ignis {
++
++namespace {
++
++constexpr char kNamesBlock[] = "SpoutSenderNames";
++constexpr char kActiveBlock[] = "ActiveSenderName";
++// Space for one name, with its terminating zero.
++constexpr size_t kNameSize = 256;
++constexpr DWORD kDefaultMaxSenders = 64;
++constexpr DWORD kMaxMaxSenders = 1024;
++// Four frames at 60 Hz, the time Spout programs wait for each other.
++constexpr DWORD kLockTimeoutMs = 67;
++constexpr int kMaxNumberedNames = 100;
++
++// What a program finds under the name of a sender.
++struct SharedTextureInfo {
++  uint32_t shared_handle;
++  uint32_t width;
++  uint32_t height;
++  uint32_t format;
++  uint32_t usage;
++  char description[256];
++  uint32_t partner_id;
++};
++static_assert(sizeof(SharedTextureInfo) == 280);
++
++DWORD GetMaxSenders() {
++  DWORD max_senders = kDefaultMaxSenders;
++  base::win::RegKey key;
++  if (key.Open(HKEY_CURRENT_USER, L"Software\\Leading Edge\\Spout",
++               KEY_QUERY_VALUE) == ERROR_SUCCESS) {
++    key.ReadValueDW(L"MaxSenders", &max_senders);
++  }
++  return std::clamp<DWORD>(max_senders, 1, kMaxMaxSenders);
++}
++
++// Copies `text` into `field`, cut to fit, zero to the end.
++void WriteText(base::span<char> field, std::string_view text) {
++  const size_t length = std::min(text.size(), field.size() - 1);
++  field.first(length).copy_from(base::span(text).first(length));
++  std::ranges::fill(field.subspan(length), '\0');
++}
++
++// Reads up to the first zero, which another program may have forgotten.
++std::string ReadText(base::span<const char> field) {
++  return std::string(field.begin(), std::ranges::find(field, '\0'));
++}
++
++std::set<std::string> ReadNames(base::span<const char> block) {
++  std::set<std::string> names;
++  while (block.size() >= kNameSize) {
++    std::string name = ReadText(block.take_first(kNameSize));
++    if (name.empty()) {
++      break;
++    }
++    names.insert(std::move(name));
++  }
++  return names;
++}
++
++void WriteNames(base::span<char> block, const std::set<std::string>& names) {
++  for (const std::string& name : names) {
++    if (block.size() < kNameSize) {
++      return;
++    }
++    WriteText(block.take_first(kNameSize), name);
++  }
++  if (!block.empty()) {
++    block.front() = '\0';
++  }
++}
++
++}  // namespace
++
++// A named piece of shared memory with a mutex called like it.
++class SpoutSender::SharedBlock {
++ public:
++  // Opens the block or makes it, zeroed.
++  static std::unique_ptr<SharedBlock> Create(const std::string& name,
++                                             size_t size) {
++    const HANDLE handle =
++        ::CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
++                             static_cast<DWORD>(size), name.c_str());
++    const bool existed = ::GetLastError() == ERROR_ALREADY_EXISTS;
++    base::win::ScopedHandle mapping(handle);
++    if (!mapping.is_valid()) {
++      return nullptr;
++    }
++    void* memory =
++        ::MapViewOfFile(mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
++    if (!memory) {
++      return nullptr;
++    }
++    auto block = base::WrapUnique(
++        new SharedBlock(std::move(mapping), memory, size, existed));
++    block->mutex_.Set(
++        ::CreateMutexA(nullptr, FALSE, base::StrCat({name, "_mutex"}).c_str()));
++    return block->mutex_.is_valid() ? std::move(block) : nullptr;
++  }
++
++  static bool Exists(const std::string& name) {
++    return base::win::ScopedHandle(
++               ::OpenFileMappingA(FILE_MAP_READ, FALSE, name.c_str()))
++        .is_valid();
++  }
++
++  SharedBlock(const SharedBlock&) = delete;
++  SharedBlock& operator=(const SharedBlock&) = delete;
++  ~SharedBlock() { ::UnmapViewOfFile(memory_); }
++
++  // Whether another program had made the block before.
++  bool existed() const { return existed_; }
++
++  // The memory while it is locked. Empty if the lock could not be had in time.
++  class Lock {
++   public:
++    explicit Lock(SharedBlock& block) : block_(block) {
++      const DWORD result =
++          ::WaitForSingleObject(block.mutex_.get(), kLockTimeoutMs);
++      held_ = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
++    }
++    Lock(const Lock&) = delete;
++    Lock& operator=(const Lock&) = delete;
++    ~Lock() {
++      if (held_) {
++        ::ReleaseMutex(block_->mutex_.get());
++      }
++    }
++
++    base::span<char> memory() const {
++      if (!held_) {
++        return {};
++      }
++      // SAFETY: `size_` was cut to what the system mapped.
++      return UNSAFE_BUFFERS(
++          base::span(static_cast<char*>(block_->memory_), block_->size_));
++    }
++
++   private:
++    const raw_ref<SharedBlock> block_;
++    bool held_ = false;
++  };
++
++ private:
++  SharedBlock(base::win::ScopedHandle mapping,
++              void* memory,
++              size_t size,
++              bool existed)
++      : mapping_(std::move(mapping)), memory_(memory), existed_(existed) {
++    // A program that was here first may have made it smaller.
++    MEMORY_BASIC_INFORMATION region = {};
++    if (::VirtualQuery(memory, &region, sizeof(region))) {
++      size_ = std::min(size, region.RegionSize);
++    }
++  }
++
++  const base::win::ScopedHandle mapping_;
++  // Not a raw_ptr: a view of a mapping, not memory of the allocator.
++  RAW_PTR_EXCLUSION void* const memory_;
++  size_t size_ = 0;
++  const bool existed_;
++  base::win::ScopedHandle mutex_;
++};
++
++SpoutSender::Reservation::Reservation() = default;
++SpoutSender::Reservation::Reservation(Reservation&&) = default;
++SpoutSender::Reservation& SpoutSender::Reservation::operator=(Reservation&&) =
++    default;
++SpoutSender::Reservation::~Reservation() = default;
++
++SpoutSender::SpoutSender() = default;
++
++SpoutSender::~SpoutSender() {
++  if (name_.empty()) {
++    return;
++  }
++  base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++  SharedBlock::Lock names_lock(*names_);
++  // Closed while the list is locked, so that nobody finds one without the
++  // other.
++  info_.reset();
++  if (names_lock.memory().empty()) {
++    // The name stays in the list. Programs drop names without an entry.
++    return;
++  }
++  std::set<std::string> names = ReadNames(names_lock.memory());
++  names.erase(name_);
++  WriteNames(names_lock.memory(), names);
++
++  SharedBlock::Lock active_lock(*active_);
++  if (!active_lock.memory().empty() &&
++      ReadText(active_lock.memory()) == name_) {
++    WriteText(active_lock.memory(), names.empty() ? "" : *names.begin());
++  }
++}
++
++std::optional<SpoutSender::Reservation> SpoutSender::Reserve(
++    const std::string& wanted_name) {
++  CHECK(name_.empty());
++  // Room for the number and for the endings of the objects around it.
++  CHECK_LT(wanted_name.size(), kNameSize - 64);
++  CHECK(!wanted_name.empty() && !wanted_name.contains('\\'));
++  base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++
++  names_ = SharedBlock::Create(kNamesBlock, GetMaxSenders() * kNameSize);
++  active_ = SharedBlock::Create(kActiveBlock, kNameSize);
++  if (!names_ || !active_) {
++    return std::nullopt;
++  }
++
++  SharedBlock::Lock names_lock(*names_);
++  if (names_lock.memory().empty()) {
++    return std::nullopt;
++  }
++  std::set<std::string> names = ReadNames(names_lock.memory());
++  const size_t max_names = names_lock.memory().size() / kNameSize;
++  if (names.size() >= max_names) {
++    // A program that crashed leaves its name behind, but not its entry. Only
++    // done when there is need, as a sender that is just starting looks alike.
++    std::erase_if(names, [](const std::string& name) {
++      return !SharedBlock::Exists(name);
++    });
++  }
++  if (names.size() >= max_names) {
++    return std::nullopt;
++  }
++
++  Reservation reservation;
++  for (int number = 0; number < kMaxNumberedNames && !info_; ++number) {
++    reservation.name = NumberedCanvasOutputName(wanted_name, number);
++    if (names.contains(reservation.name) &&
++        SharedBlock::Exists(reservation.name)) {
++      continue;
++    }
++    // Free, but a program that looks at an entry that just went away may
++    // hold it for a moment. Without the second look an output that is turned
++    // off and on again would come back under another name.
++    for (int attempt = 0; attempt < 3 && !info_; ++attempt) {
++      if (attempt > 0) {
++        base::PlatformThread::Sleep(base::Milliseconds(5));
++      }
++      info_ = SharedBlock::Create(reservation.name, sizeof(SharedTextureInfo));
++      if (!info_ || info_->existed()) {
++        info_.reset();
++      }
++    }
++  }
++  if (!info_) {
++    return std::nullopt;
++  }
++
++  access_mutex_.Set(::CreateMutexA(
++      nullptr, FALSE,
++      base::StrCat({reservation.name, "_SpoutAccessMutex"}).c_str()));
++  // Starts at one: the count is only ever looked at by taking one.
++  frame_counter_.Set(::CreateSemaphoreA(
++      nullptr, 1, std::numeric_limits<LONG>::max(),
++      base::StrCat({reservation.name, "_Count_Semaphore"}).c_str()));
++  HANDLE access_mutex = nullptr;
++  HANDLE frame_counter = nullptr;
++  if (!access_mutex_.is_valid() || !frame_counter_.is_valid()) {
++    info_.reset();
++    return std::nullopt;
++  }
++  const HANDLE self = ::GetCurrentProcess();
++  if (::DuplicateHandle(self, access_mutex_.get(), self, &access_mutex,
++                        SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, 0)) {
++    reservation.access_mutex.Set(access_mutex);
++  }
++  if (::DuplicateHandle(self, frame_counter_.get(), self, &frame_counter,
++                        SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, FALSE, 0)) {
++    reservation.frame_counter.Set(frame_counter);
++  }
++  if (!reservation.access_mutex.is_valid() ||
++      !reservation.frame_counter.is_valid()) {
++    info_.reset();
++    return std::nullopt;
++  }
++
++  name_ = reservation.name;
++  names.insert(name_);
++  WriteNames(names_lock.memory(), names);
++  return reservation;
++}
++
++bool SpoutSender::Publish(uint32_t shared_handle, const gfx::Size& size) {
++  CHECK(!name_.empty());
++  base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++
++  SharedTextureInfo info = {};
++  info.shared_handle = shared_handle;
++  info.width = size.width();
++  info.height = size.height();
++  info.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++  // Programs show whose texture it is.
++  base::FilePath executable;
++  if (base::PathService::Get(base::FILE_EXE, &executable)) {
++    WriteText(info.description,
++              base::SysWideToMultiByte(executable.value(), CP_ACP));
++  }
++  {
++    SharedBlock::Lock lock(*info_);
++    if (lock.memory().size() < sizeof(info)) {
++      return false;
++    }
++    lock.memory().copy_prefix_from(base::as_chars(base::span_from_ref(info)));
++  }
++
++  // The newest sender is the one that programs show without being asked.
++  if (!published_) {
++    published_ = true;
++    SharedBlock::Lock lock(*active_);
++    if (!lock.memory().empty()) {
++      WriteText(lock.memory(), name_);
++    }
++  }
++  return true;
++}
++
++}  // namespace content::ignis
+diff --git a/content/browser/ignis/spout_sender_win.h b/content/browser/ignis/spout_sender_win.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..490505052c6fbfc1cdcfd9d57e864bea6cb34daf
+--- /dev/null
++++ b/content/browser/ignis/spout_sender_win.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CONTENT_BROWSER_IGNIS_SPOUT_SENDER_WIN_H_
++#define CONTENT_BROWSER_IGNIS_SPOUT_SENDER_WIN_H_
++
++#include <stdint.h>
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/win/scoped_handle.h"
++#include "content/common/content_export.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace content::ignis {
++
++// The entry of one texture in the registry through which Spout 2 programs find
++// each other: a list of names in shared memory, and per name the texture's
++// handle and size, a mutex for access to it and a semaphore that counts
++// pictures. Written after the public Spout 2 sources, sharing no code with
++// them. Waits for other programs, so it lives on a sequence that may block.
++class CONTENT_EXPORT SpoutSender {
++ public:
++  struct CONTENT_EXPORT Reservation {
++    Reservation();
++    Reservation(Reservation&&);
++    Reservation& operator=(Reservation&&);
++    ~Reservation();
++
++    // `name` or a numbered one if that was taken.
++    std::string name;
++    // For the GPU process, with no more rights than it needs.
++    base::win::ScopedHandle access_mutex;
++    base::win::ScopedHandle frame_counter;
++  };
++
++  SpoutSender();
++  SpoutSender(const SpoutSender&) = delete;
++  SpoutSender& operator=(const SpoutSender&) = delete;
++  // Takes the entry back.
++  ~SpoutSender();
++
++  // Claims a name. Other programs list it from now on and find no texture yet.
++  std::optional<Reservation> Reserve(const std::string& wanted_name);
++
++  // Names the BGRA texture that pictures go to from now on.
++  bool Publish(uint32_t shared_handle, const gfx::Size& size);
++
++ private:
++  class SharedBlock;
++
++  std::string name_;
++  bool published_ = false;
++  // Open for as long as the entry exists, or the system would drop it.
++  std::unique_ptr<SharedBlock> names_;
++  std::unique_ptr<SharedBlock> active_;
++  std::unique_ptr<SharedBlock> info_;
++  base::win::ScopedHandle access_mutex_;
++  base::win::ScopedHandle frame_counter_;
++};
++
++}  // namespace content::ignis
++
++#endif  // CONTENT_BROWSER_IGNIS_SPOUT_SENDER_WIN_H_
+diff --git a/content/browser/ignis/spout_sender_win_unittest.cc b/content/browser/ignis/spout_sender_win_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fcc8883fe0f06c23c75e7ec52de229230b4a07c
+--- /dev/null
++++ b/content/browser/ignis/spout_sender_win_unittest.cc
+@@ -0,0 +1,131 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/spout_sender_win.h"
++
++#include <windows.h>
++
++#include <stdint.h>
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/win/scoped_handle.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content::ignis {
++namespace {
++
++// The registry belongs to the whole Windows session, so tests that run side by
++// side need names of their own.
++std::string TestName(const char* name) {
++  return base::StrCat({"ignis test ", name, " ",
++                       base::NumberToString(::GetCurrentProcessId())});
++}
++
++// The first bytes of a named block as another program sees them, or nothing if
++// there is no such block.
++std::optional<std::string> ReadBlock(const std::string& name, size_t size) {
++  base::win::ScopedHandle mapping(
++      ::OpenFileMappingA(FILE_MAP_READ, FALSE, name.c_str()));
++  if (!mapping.is_valid()) {
++    return std::nullopt;
++  }
++  void* memory = ::MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, size);
++  if (!memory) {
++    return std::nullopt;
++  }
++  // SAFETY: the system mapped at least `size` bytes.
++  std::string bytes(
++      UNSAFE_BUFFERS(base::span(static_cast<const char*>(memory), size))
++          .begin(),
++      UNSAFE_BUFFERS(base::span(static_cast<const char*>(memory), size)).end());
++  ::UnmapViewOfFile(memory);
++  return bytes;
++}
++
++bool IsListed(const std::string& name) {
++  constexpr size_t kNameSize = 256;
++  const std::optional<std::string> list = ReadBlock("SpoutSenderNames", 4096);
++  for (size_t at = 0; list && at < list->size(); at += kNameSize) {
++    if (std::string(list->substr(at, kNameSize).c_str()) == name) {
++      return true;
++    }
++  }
++  return false;
++}
++
++uint32_t ReadNumber(const std::string& block, size_t index) {
++  return base::U32FromNativeEndian(
++      base::as_byte_span(block).subspan(index * 4).first<4>());
++}
++
++TEST(IgnisSpoutSenderTest, EntryComesAndGoes) {
++  const std::string name = TestName("entry");
++  {
++    SpoutSender sender;
++    std::optional<SpoutSender::Reservation> reservation = sender.Reserve(name);
++    ASSERT_TRUE(reservation);
++    EXPECT_EQ(name, reservation->name);
++    EXPECT_TRUE(reservation->access_mutex.is_valid());
++    EXPECT_TRUE(reservation->frame_counter.is_valid());
++    EXPECT_TRUE(IsListed(name));
++
++    ASSERT_TRUE(sender.Publish(0x40001234, gfx::Size(1920, 1080)));
++    const std::optional<std::string> info = ReadBlock(name, 280);
++    ASSERT_TRUE(info);
++    EXPECT_EQ(0x40001234u, ReadNumber(*info, 0));
++    EXPECT_EQ(1920u, ReadNumber(*info, 1));
++    EXPECT_EQ(1080u, ReadNumber(*info, 2));
++    // DXGI_FORMAT_B8G8R8A8_UNORM.
++    EXPECT_EQ(87u, ReadNumber(*info, 3));
++  }
++  EXPECT_FALSE(IsListed(name));
++  EXPECT_FALSE(ReadBlock(name, 280));
++}
++
++TEST(IgnisSpoutSenderTest, SecondOneGetsANumber) {
++  const std::string name = TestName("twice");
++  auto first = std::make_unique<SpoutSender>();
++  ASSERT_TRUE(first->Reserve(name));
++  SpoutSender second;
++  std::optional<SpoutSender::Reservation> reservation = second.Reserve(name);
++  ASSERT_TRUE(reservation);
++  EXPECT_EQ(base::StrCat({name, "_1"}), reservation->name);
++
++  // The plain name is free again at once.
++  first.reset();
++  SpoutSender third;
++  reservation = third.Reserve(name);
++  ASSERT_TRUE(reservation);
++  EXPECT_EQ(name, reservation->name);
++}
++
++TEST(IgnisSpoutSenderTest, GraphicsProcessHandlesHaveTheRightsTheyNeed) {
++  SpoutSender sender;
++  std::optional<SpoutSender::Reservation> reservation =
++      sender.Reserve(TestName("rights"));
++  ASSERT_TRUE(reservation);
++
++  const HANDLE mutex = reservation->access_mutex.get();
++  EXPECT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(mutex, 0));
++  EXPECT_TRUE(::ReleaseMutex(mutex));
++
++  // One picture: take one, give two back. The next look finds two.
++  const HANDLE counter = reservation->frame_counter.get();
++  EXPECT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(counter, 0));
++  LONG before = -1;
++  EXPECT_TRUE(::ReleaseSemaphore(counter, 2, &before));
++  EXPECT_EQ(0, before);
++  EXPECT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(counter, 0));
++  EXPECT_TRUE(::ReleaseSemaphore(counter, 1, &before));
++  EXPECT_EQ(1, before);
++}
++
++}  // namespace
++}  // namespace content::ignis
+diff --git a/content/public/browser/BUILD.gn b/content/public/browser/BUILD.gn
+index 08510753e671aefae3e57b11b25ef7de999a68c5..98a350b610f48caa981d16ad03e0842226317148 100644
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -222,6 +222,7 @@ source_set("browser_sources") {
+     "hid_delegate.h",
+     "histogram_fetcher.h",
+     "host_zoom_map.h",
++    "ignis_canvas_output.h",
+     "immersive_playback_options.h",
+     "initiator_navigation_state.cc",
+     "initiator_navigation_state.h",
+diff --git a/content/public/browser/ignis_canvas_output.h b/content/public/browser/ignis_canvas_output.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc90927d7a1924110bedc8df7bbbe35121eeaa10
+--- /dev/null
++++ b/content/public/browser/ignis_canvas_output.h
+@@ -0,0 +1,52 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CONTENT_PUBLIC_BROWSER_IGNIS_CANVAS_OUTPUT_H_
++#define CONTENT_PUBLIC_BROWSER_IGNIS_CANVAS_OUTPUT_H_
++
++#include <optional>
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "content/common/content_export.h"
++
++namespace url {
++class Origin;
++}
++
++namespace content {
++
++class BrowserContext;
++class RenderFrameHost;
++
++// A yes to showing one canvas of an app to other programs on this computer.
++struct CONTENT_EXPORT IgnisCanvasOutputGrant {
++  IgnisCanvasOutputGrant();
++  IgnisCanvasOutputGrant(IgnisCanvasOutputGrant&&);
++  IgnisCanvasOutputGrant& operator=(IgnisCanvasOutputGrant&&);
++  ~IgnisCanvasOutputGrant();
++
++  // In front of the name that the page chose, in UTF-8.
++  std::string app_name;
++  // The user is told, and the page is not frozen, until this runs.
++  base::ScopedClosureRunner sign;
++};
++
++// Decides whether the app in the frame may, which may mean asking the user.
++// Dropping the inner callback means no.
++using IgnisCanvasOutputRequestCallback = base::RepeatingCallback<void(
++    RenderFrameHost&,
++    base::OnceCallback<void(std::optional<IgnisCanvasOutputGrant>)>)>;
++
++// For the embedder, once at startup. Without it the answer is always no.
++CONTENT_EXPORT void SetIgnisCanvasOutputRequestCallback(
++    IgnisCanvasOutputRequestCallback callback);
++
++// Takes the canvases of an app that other programs can see away from them. For
++// when the request callback would answer no from now on.
++CONTENT_EXPORT void EndIgnisCanvasOutputs(BrowserContext* browser_context,
++                                          const url::Origin& origin);
++
++}  // namespace content
++
++#endif  // CONTENT_PUBLIC_BROWSER_IGNIS_CANVAS_OUTPUT_H_
+diff --git a/content/test/BUILD.gn b/content/test/BUILD.gn
+index c26af3af07d07b75a98a7495d24678b565156d84..9ab88f7fa31be689b64e438fd84c587b33253a63 100644
+--- a/content/test/BUILD.gn
++++ b/content/test/BUILD.gn
+@@ -2722,6 +2722,7 @@ test("content_unittests") {
+     "../browser/gpu/gpu_data_manager_impl_private_unittest.cc",
+     "../browser/handwriting/handwriting_recognition_service_impl_unittest.cc",
+     "../browser/idle/idle_manager_unittest.cc",
++    "../browser/ignis/canvas_output_name_unittest.cc",
+     "../browser/image_capture/image_capture_impl_unittest.cc",
+     "../browser/installedapp/installed_app_provider_impl_unittest.cc",
+     "../browser/loader/connection_allowlist_unittest.cc",
+@@ -3617,6 +3618,7 @@ test("content_unittests") {
+       "../browser/child_process_sandbox_support_win_unittest.cc",
+       "../browser/device_posture/device_posture_registry_watcher_win_unittest.cc",
+       "../browser/haptics/haptics_manager_impl_win_unittest.cc",
++      "../browser/ignis/spout_sender_win_unittest.cc",
+       "../browser/media/media_interface_proxy_unittest.cc",
+       "../browser/renderer_host/direct_manipulation_test_helper_win.cc",
+       "../browser/renderer_host/direct_manipulation_test_helper_win.h",
+diff --git a/services/network/public/cpp/permissions_policy/permissions_policy_features.json5 b/services/network/public/cpp/permissions_policy/permissions_policy_features.json5
+index eb146856599b44bad7ba636620e53ebeaee6c6da..96f7cdc86027a8f3df332dcaa31c65c3b42be99e 100644
+--- a/services/network/public/cpp/permissions_policy/permissions_policy_features.json5
++++ b/services/network/public/cpp/permissions_policy/permissions_policy_features.json5
+@@ -377,6 +377,11 @@
+       name: "IdleDetection",
+       permissions_policy_name: "idle-detection",
+     },
++    {
++      name: "IgnisOutput",
++      permissions_policy_name: "output",
++      visibility: "IsolatedContext",
++    },
+     {
+       name: "KeyboardMap",
+       permissions_policy_name: "keyboard-map",
+diff --git a/services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom b/services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom
+index 71a35443321cfce23cbdb58ef1d3fbdc6dcc5c82..2ef991b8ac7ab4abf358d1e38597ff90e108ab3a 100644
+--- a/services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom
++++ b/services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom
+@@ -354,6 +354,9 @@ enum PermissionsPolicyFeature {
+   // See https://github.com/explainers-by-googlers/semantic-embedder-api
+   kSemanticEmbedder = 151,
+ 
++  // Ignis: a worker's canvas as a picture source for other programs.
++  kIgnisOutput = 152,
++
+   // Don't change assigned numbers of any item, and don't reuse removed slots.
+   // Add new features at the end of the enum.
+   // Run tools/metrics/histograms/update_permissions_policy_enum.py to update
+diff --git a/services/viz/privileged/mojom/gl/BUILD.gn b/services/viz/privileged/mojom/gl/BUILD.gn
+index 071d84e9586f0bb89cf048c489c2d3f7849100bc..73ef213a2b664a3e44b91a2a8f553f1f85135a73 100644
+--- a/services/viz/privileged/mojom/gl/BUILD.gn
++++ b/services/viz/privileged/mojom/gl/BUILD.gn
+@@ -19,6 +19,7 @@ mojom("gl") {
+     "gpu_host.mojom",
+     "gpu_logging.mojom",
+     "gpu_service.mojom",
++    "ignis_canvas_output_host.mojom",
+   ]
+ 
+   parser_deps = [ "//components/viz/common:buildflags" ]
+@@ -30,6 +31,7 @@ mojom("gl") {
+     "//gpu/ipc/common:surface_handle",
+     "//media/mojo/mojom",
+     "//media/mojo/mojom:video_encode",
++    "//services/viz/public/mojom",
+     "//services/webnn/public/mojom",
+     "//third_party/blink/public/mojom/tokens",
+     "//ui/gfx/geometry/mojom",
+diff --git a/services/viz/privileged/mojom/gl/gpu_service.mojom b/services/viz/privileged/mojom/gl/gpu_service.mojom
+index 3fcfa9ac4b2ac53692d1daaaa9d02a93723c6a2b..6966f73b83c20e7ac10a6056bd5fb4ec8c3bfe77 100644
+--- a/services/viz/privileged/mojom/gl/gpu_service.mojom
++++ b/services/viz/privileged/mojom/gl/gpu_service.mojom
+@@ -17,6 +17,8 @@ import "gpu/ipc/common/sync_token.mojom";
+ import "media/mojo/mojom/video_encode_accelerator.mojom";
+ import "mojo/public/mojom/base/byte_string.mojom";
+ import "mojo/public/mojom/base/process_id.mojom";
++import "services/viz/privileged/mojom/gl/ignis_canvas_output_host.mojom";
++import "services/viz/public/mojom/ignis/canvas_output.mojom";
+ import "services/webnn/public/mojom/features.mojom";
+ import "services/webnn/public/mojom/webnn_context_provider.mojom";
+ import "services/webnn/public/mojom/webnn_service_introspection.mojom";
+@@ -148,6 +150,13 @@ interface GpuService {
+   BindWebNNServiceIntrospection(
+       pending_receiver<webnn.mojom.WebNNServiceIntrospection>? receiver);
+ 
++  // Ignis: makes a texture that other programs can open and copies the pictures
++  // sent to `sink` into it. No texture when this system cannot do it.
++  CreateIgnisCanvasOutput(CanvasOutputParams params,
++                          pending_receiver<CanvasOutputSink> sink,
++                          pending_remote<CanvasOutputHost> host)
++      => (CanvasOutputTexture? texture);
++
+   // Returns current video memory usage.
+   GetVideoMemoryUsageStats() => (gpu.mojom.VideoMemoryUsageStats stats);
+ 
+diff --git a/services/viz/privileged/mojom/gl/ignis_canvas_output_host.mojom b/services/viz/privileged/mojom/gl/ignis_canvas_output_host.mojom
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebcfd8b9387d61835bb13fee5766c1b96abce058
+--- /dev/null
++++ b/services/viz/privileged/mojom/gl/ignis_canvas_output_host.mojom
+@@ -0,0 +1,33 @@
++// Copyright 2026 The Ignis Authors
++
++module viz.mojom;
++
++import "ui/gfx/geometry/mojom/geometry.mojom";
++
++// A picture in graphics memory that any program of this user can open. Both
++// kinds are plain numbers that the system hands out.
++union CanvasOutputTexture {
++  // Windows: handle from IDXGIResource::GetSharedHandle(). BGRA, 8 bits.
++  uint32 dxgi_shared_handle;
++  // macOS: IOSurfaceID, which is what Syphon publishes. Not produced yet.
++  uint32 io_surface_id;
++};
++
++// What the GPU process needs to publish into names it cannot open itself: its
++// sandbox has no access to named objects. Absent handles mean "do not lock" and
++// "do not count".
++struct CanvasOutputParams {
++  gfx.mojom.Size size;
++  // Mutex held while the shared picture is written.
++  handle<platform>? access_mutex;
++  // Semaphore whose count is the number of pictures written so far.
++  handle<platform>? frame_counter;
++};
++
++// Implemented in the browser process. When the GPU process closes this pipe,
++// the output is over.
++interface CanvasOutputHost {
++  // The canvas got another size, so pictures now go to `texture`. The old one
++  // is kept until the reply.
++  OnTextureChanged(CanvasOutputTexture texture, gfx.mojom.Size size) => ();
++};
+diff --git a/services/viz/public/mojom/BUILD.gn b/services/viz/public/mojom/BUILD.gn
+index e6047b0be6fd4c5a7b26ee241e2d4dca378dd76c..9182d3ba90ec69a919b2efebbb685407a712f432 100644
+--- a/services/viz/public/mojom/BUILD.gn
++++ b/services/viz/public/mojom/BUILD.gn
+@@ -51,6 +51,7 @@ mojom("mojom") {
+     "hit_test/aggregated_hit_test_region.mojom",
+     "hit_test/hit_test_region_list.mojom",
+     "hit_test/input_target_client.mojom",
++    "ignis/canvas_output.mojom",
+   ]
+ 
+   # Used in thread.mojom
+diff --git a/services/viz/public/mojom/ignis/canvas_output.mojom b/services/viz/public/mojom/ignis/canvas_output.mojom
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcb4b1d8c03febc198ae38ce8dfc041004759cb0
+--- /dev/null
++++ b/services/viz/public/mojom/ignis/canvas_output.mojom
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Ignis Authors
++
++module viz.mojom;
++
++import "gpu/ipc/common/mailbox.mojom";
++import "gpu/ipc/common/sync_token.mojom";
++import "ui/gfx/geometry/mojom/geometry.mojom";
++
++// Largest canvas an output takes, in either direction.
++const int32 kMaxCanvasOutputDimension = 4096;
++
++// Takes the finished pictures of one canvas. Implemented in the GPU process,
++// called by the page's process. The browser process creates the pair, so a page
++// can only have one after it was allowed to. Says nothing about where pictures
++// go: the same interface serves Spout, Syphon and a camera.
++interface CanvasOutputSink {
++  // Copies the picture named by `mailbox` once `sync_token` has passed. The
++  // sender keeps the picture alive and unchanged until the reply, and sends the
++  // next one only after it: there is no queue. `published` is false when other
++  // programs did not get this picture.
++  SubmitFrame(gpu.mojom.Mailbox mailbox,
++              gpu.mojom.SyncToken sync_token,
++              gfx.mojom.Size size) => (bool published);
++};
+diff --git a/third_party/blink/public/devtools_protocol/domains/Page.pdl b/third_party/blink/public/devtools_protocol/domains/Page.pdl
+index 3da7a899288c5bc47cb3218b151537101429d7b9..83a510a8941f9c00a16211fdc857b1231c795a06 100644
+--- a/third_party/blink/public/devtools_protocol/domains/Page.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Page.pdl
+@@ -144,6 +144,7 @@ domain Page
+       midi
+       on-device-speech-recognition
+       otp-credentials
++      output
+       payment
+       picture-in-picture
+       private-state-token-issuance
+diff --git a/third_party/blink/public/mojom/BUILD.gn b/third_party/blink/public/mojom/BUILD.gn
+index 08a4ca9e430569eb39ab7e9202a64f620d57678f..86588137c174ba403abee1954906758f2dfe602c 100644
+--- a/third_party/blink/public/mojom/BUILD.gn
++++ b/third_party/blink/public/mojom/BUILD.gn
+@@ -372,6 +372,7 @@ mojom("mojom_platform") {
+   if (!is_android) {
+     sources += [
+       "direct_sockets/direct_sockets.mojom",
++      "ignis/canvas_output.mojom",
+       "printing/web_printing.mojom",
+     ]
+   }
+diff --git a/third_party/blink/public/mojom/ignis/canvas_output.mojom b/third_party/blink/public/mojom/ignis/canvas_output.mojom
+new file mode 100644
+index 0000000000000000000000000000000000000000..021da4dfe75ede56c4b828d70f134378f90c911a
+--- /dev/null
++++ b/third_party/blink/public/mojom/ignis/canvas_output.mojom
+@@ -0,0 +1,42 @@
++// Copyright 2026 The Ignis Authors
++
++module blink.mojom;
++
++import "services/viz/public/mojom/ignis/canvas_output.mojom";
++import "ui/gfx/geometry/mojom/geometry.mojom";
++
++enum CanvasOutputStartResult {
++  kOk,
++  // The person said no, now or earlier, or cannot be asked: that takes a click
++  // or a key press in the app, and not having closed the question before.
++  kNotAllowed,
++  // The name is empty, too long or has characters that are not allowed.
++  kBadName,
++  // The app already has as many outputs as it may have.
++  kTooMany,
++  // This system or graphics card cannot do it, or the GPU process is gone.
++  kUnavailable,
++};
++
++enum CanvasOutputEndReason {
++  kPermissionRemoved,
++  kGraphicsLost,
++  kPageInactive,
++};
++
++// Held by the page's process. Closing it stops the output.
++interface CanvasOutputClient {
++  OnEnded(CanvasOutputEndReason reason);
++};
++
++// Hands the pictures of a dedicated worker's canvas to other programs.
++// Implemented in the browser process, for installed apps only.
++interface CanvasOutputService {
++  // `actual_name` is what other programs see: the app's name, then `name`, then
++  // a number if that is taken.
++  Start(string name,
++        gfx.mojom.Size size,
++        pending_receiver<viz.mojom.CanvasOutputSink> sink,
++        pending_remote<CanvasOutputClient> client)
++      => (CanvasOutputStartResult result, string actual_name);
++};
+diff --git a/third_party/blink/renderer/bindings/generated_in_core.gni b/third_party/blink/renderer/bindings/generated_in_core.gni
+index f76fd6ff2b10f4d27beafd83e1b1f70c3add50a6..587ccd552085e5f2893748e8aa95665b2916fbc1 100644
+--- a/third_party/blink/renderer/bindings/generated_in_core.gni
++++ b/third_party/blink/renderer/bindings/generated_in_core.gni
+@@ -152,6 +152,8 @@ generated_dictionary_sources_in_core = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_box_quad_options.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_high_dynamic_range_options.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_high_dynamic_range_options.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_output_options.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_output_options.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_smpte_st_2086_metadata.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_smpte_st_2086_metadata.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_tone_mapping.cc",
+@@ -601,6 +603,10 @@ generated_enumeration_sources_in_core = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_can_play_type_result.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_high_dynamic_range_mode.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_high_dynamic_range_mode.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_output_end_reason.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_output_end_reason.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_output_state.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_output_state.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_text_align.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_text_align.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_text_baseline.cc",
+@@ -784,6 +790,8 @@ generated_enumeration_sources_in_core = [
+ ]
+ 
+ generated_interface_sources_in_core = [
++  "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_output.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_canvas_output.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_tool.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_tool.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/core/v8/v8_abort_controller.cc",
+diff --git a/third_party/blink/renderer/bindings/idl_in_core.gni b/third_party/blink/renderer/bindings/idl_in_core.gni
+index 39ec8183e9ba4098140a4a2936b0a269ea45a07c..6ea86f19849371a25eb74d70e90a9c00fe4aff81 100644
+--- a/third_party/blink/renderer/bindings/idl_in_core.gni
++++ b/third_party/blink/renderer/bindings/idl_in_core.gni
+@@ -602,6 +602,8 @@ static_idl_files_in_core = [
+   "//third_party/blink/renderer/core/navigation_api/navigation_result.idl",
+   "//third_party/blink/renderer/core/navigation_api/navigation_transition.idl",
+   "//third_party/blink/renderer/core/navigation_api/navigation_update_current_entry_options.idl",
++  "//third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.idl",
++  "//third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_options.idl",
+   "//third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.idl",
+   "//third_party/blink/renderer/core/overscroll/overscroll_event.idl",
+   "//third_party/blink/renderer/core/overscroll/overscroll_event_init.idl",
+diff --git a/third_party/blink/renderer/core/BUILD.gn b/third_party/blink/renderer/core/BUILD.gn
+index 2f9de8554717f49636b388e59ca21d44b9ac010f..39d59dd949a6e9faedcb51ad752615d36974c524 100644
+--- a/third_party/blink/renderer/core/BUILD.gn
++++ b/third_party/blink/renderer/core/BUILD.gn
+@@ -1592,6 +1592,8 @@ source_set("unit_tests") {
+   sources += rebase_path(blink_core_tests_mobile_metrics, "", "mobile_metrics")
+   sources += rebase_path(blink_core_tests_navigation_api, "", "navigation_api")
+   sources += rebase_path(blink_core_tests_origin_trials, "", "origin_trials")
++  sources +=
++      rebase_path(blink_core_tests_offscreencanvas, "", "offscreencanvas")
+   sources += rebase_path(blink_core_tests_page, "", "page")
+   sources += rebase_path(blink_core_tests_paint, "", "paint")
+   sources +=
+diff --git a/third_party/blink/renderer/core/events/event_target_names.json5 b/third_party/blink/renderer/core/events/event_target_names.json5
+index a0e2048beae6d799b36ec99f1a4ef0594752e72c..867dc1f6605b9eb58e9afd6fb931c084e82c6fc8 100644
+--- a/third_party/blink/renderer/core/events/event_target_names.json5
++++ b/third_party/blink/renderer/core/events/event_target_names.json5
+@@ -31,6 +31,7 @@
+     "VideoTrackList",
+     "ApplicationCache",
+     "MojoInterfaceInterceptor",
++    "CanvasOutput",
+     "OffscreenCanvas",
+     "EventSource",
+     "Performance",
+diff --git a/third_party/blink/renderer/core/offscreencanvas/build.gni b/third_party/blink/renderer/core/offscreencanvas/build.gni
+index b6e96585636a02d6cc9640112642817e57011e2b..ec330cb7412a5fa4eb6a284fc8aa5157a1d00f6a 100644
+--- a/third_party/blink/renderer/core/offscreencanvas/build.gni
++++ b/third_party/blink/renderer/core/offscreencanvas/build.gni
+@@ -3,6 +3,12 @@
+ # found in the LICENSE file.
+ 
+ blink_core_sources_offscreencanvas = [
++  "ignis/canvas_output.cc",
++  "ignis/canvas_output.h",
++  "ignis/canvas_output_pacer.cc",
++  "ignis/canvas_output_pacer.h",
+   "offscreen_canvas.cc",
+   "offscreen_canvas.h",
+ ]
++
++blink_core_tests_offscreencanvas = [ "ignis/canvas_output_pacer_test.cc" ]
+diff --git a/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.cc b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a12e042e47be97761f40d5f8170415d630660d6d
+--- /dev/null
++++ b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.cc
+@@ -0,0 +1,358 @@
++// Copyright 2026 The Ignis Authors
++
++#include "third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.h"
++
++#include <utility>
++
++#include "gpu/command_buffer/client/shared_image_interface.h"
++#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
++#include "third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom-blink.h"
++#include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
++#include "third_party/blink/public/platform/task_type.h"
++#include "third_party/blink/renderer/bindings/core/v8/v8_canvas_output_options.h"
++#include "third_party/blink/renderer/core/dom/dom_exception.h"
++#include "third_party/blink/renderer/core/dom/events/event.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h"
++#include "third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h"
++#include "third_party/blink/renderer/platform/bindings/exception_state.h"
++#include "third_party/blink/renderer/platform/bindings/script_state.h"
++#include "third_party/blink/renderer/platform/graphics/exported_canvas_resource.h"
++#include "third_party/blink/renderer/platform/graphics/gpu/shared_gpu_context.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++#include "third_party/blink/renderer/platform/weborigin/kurl.h"
++#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
++#include "third_party/blink/renderer/platform/wtf/functional.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace blink {
++
++namespace {
++
++bool IsSizeAllowed(const gfx::Size& size) {
++  return size.width() <= viz::mojom::blink::kMaxCanvasOutputDimension &&
++         size.height() <= viz::mojom::blink::kMaxCanvasOutputDimension;
++}
++
++}  // namespace
++
++// static
++ScriptPromise<CanvasOutput> CanvasOutput::Start(
++    ScriptState* script_state,
++    OffscreenCanvas* canvas,
++    const CanvasOutputOptions* options,
++    ExceptionState& exception_state) {
++  if (!script_state->ContextIsValid()) {
++    exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
++                                      "The worker is about to end.");
++    return EmptyPromise();
++  }
++  // Only such a canvas hands on finished pictures.
++  if (canvas->IsNeutered() || !canvas->HasPlaceholderCanvas() ||
++      !canvas->RenderingContext()) {
++    exception_state.ThrowDOMException(
++        DOMExceptionCode::kInvalidStateError,
++        "The canvas must come from transferControlToOffscreen() and have a "
++        "rendering context.");
++    return EmptyPromise();
++  }
++  if (canvas->GetIgnisOutput()) {
++    exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
++                                      "The canvas has an output already.");
++    return EmptyPromise();
++  }
++  if (!canvas->OriginClean()) {
++    exception_state.ThrowSecurityError(
++        "The canvas has content of another origin.");
++    return EmptyPromise();
++  }
++  if (canvas->Size().IsEmpty() || !IsSizeAllowed(canvas->Size())) {
++    exception_state.ThrowDOMException(
++        DOMExceptionCode::kNotSupportedError,
++        "The canvas must have between 1 and 4096 pixels on each side.");
++    return EmptyPromise();
++  }
++  if (!SharedGpuContext::IsGpuCompositingEnabled()) {
++    exception_state.ThrowDOMException(DOMExceptionCode::kNotSupportedError,
++                                      "There is no graphics acceleration.");
++    return EmptyPromise();
++  }
++
++  auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<CanvasOutput>>(
++      script_state, exception_state.GetContext());
++  ScriptPromise<CanvasOutput> promise = resolver->Promise();
++  auto* output = MakeGarbageCollected<CanvasOutput>(
++      ExecutionContext::From(script_state), canvas, resolver);
++  canvas->SetIgnisOutput(output);
++  output->Connect(options->name());
++  return promise;
++}
++
++// static
++void CanvasOutput::ShowToWorker(
++    const ExecutionContext& creator,
++    const SecurityOrigin* worker_origin,
++    const KURL& script_url,
++    std::unique_ptr<Vector<mojom::blink::OriginTrialFeature>>&
++        inherited_features) {
++  constexpr auto kFeature =
++      mojom::blink::OriginTrialFeature::kIgnisCanvasOutput;
++  const bool creator_may =
++      creator.IsWorkerGlobalScope()
++          ? RuntimeEnabledFeatures::IgnisCanvasOutputEnabled(&creator)
++          : creator.GetSecurityOrigin()->Protocol() == "isolated-app" &&
++                creator.IsIsolatedContext() &&
++                creator.IsFeatureEnabled(
++                    network::mojom::PermissionsPolicyFeature::kIgnisOutput);
++  if (inherited_features) {
++    EraseIf(*inherited_features,
++            [](auto feature) { return feature == kFeature; });
++  }
++  if (!creator_may || (worker_origin && worker_origin->IsOpaque()) ||
++      script_url.ProtocolIsData()) {
++    return;
++  }
++  if (!inherited_features) {
++    inherited_features =
++        std::make_unique<Vector<mojom::blink::OriginTrialFeature>>();
++  }
++  inherited_features->push_back(kFeature);
++}
++
++CanvasOutput::CanvasOutput(ExecutionContext* context,
++                           OffscreenCanvas* canvas,
++                           ScriptPromiseResolver<CanvasOutput>* resolver)
++    : ExecutionContextLifecycleObserver(context),
++      canvas_(canvas),
++      resolver_(resolver),
++      next_frame_timer_(context->GetTaskRunner(TaskType::kInternalDefault),
++                        this,
++                        &CanvasOutput::OnTimeToContinue),
++      service_(context),
++      sink_(context),
++      client_(this, context) {}
++
++CanvasOutput::~CanvasOutput() = default;
++
++V8CanvasOutputState CanvasOutput::state() const {
++  return V8CanvasOutputState(end_reason_ ? V8CanvasOutputState::Enum::kEnded
++                                         : V8CanvasOutputState::Enum::kActive);
++}
++
++void CanvasOutput::stop() {
++  End(V8CanvasOutputEndReason::Enum::kStopped);
++}
++
++void CanvasOutput::DidDraw() {
++  if (!canvas_ || draw_task_posted_) {
++    return;
++  }
++  draw_task_posted_ = true;
++  GetExecutionContext()
++      ->GetTaskRunner(TaskType::kInternalDefault)
++      ->PostTask(FROM_HERE, BindOnce(&CanvasOutput::TakeDrawing,
++                                     WrapWeakPersistent(this)));
++}
++
++void CanvasOutput::SubmitFrame(scoped_refptr<ExportedCanvasResource> frame) {
++  if (!canvas_) {
++    return;
++  }
++  if (!frame->OriginClean()) {
++    End(V8CanvasOutputEndReason::Enum::kCanvasTainted);
++    return;
++  }
++  if (!IsSizeAllowed(frame->Size())) {
++    End(V8CanvasOutputEndReason::Enum::kCanvasTooLarge);
++    return;
++  }
++  pacer_.OnFrame();
++  waiting_frame_ = std::move(frame);
++  Continue();
++}
++
++void CanvasOutput::OnEnded(mojom::blink::CanvasOutputEndReason reason) {
++  switch (reason) {
++    case mojom::blink::CanvasOutputEndReason::kPermissionRemoved:
++      End(V8CanvasOutputEndReason::Enum::kPermissionRemoved);
++      return;
++    case mojom::blink::CanvasOutputEndReason::kGraphicsLost:
++      End(V8CanvasOutputEndReason::Enum::kGraphicsLost);
++      return;
++    case mojom::blink::CanvasOutputEndReason::kPageInactive:
++      End(V8CanvasOutputEndReason::Enum::kPageInactive);
++      return;
++  }
++}
++
++void CanvasOutput::ContextDestroyed() {
++  Release();
++}
++
++void CanvasOutput::Trace(Visitor* visitor) const {
++  visitor->Trace(canvas_);
++  visitor->Trace(resolver_);
++  visitor->Trace(next_frame_timer_);
++  visitor->Trace(service_);
++  visitor->Trace(sink_);
++  visitor->Trace(client_);
++  EventTarget::Trace(visitor);
++  ExecutionContextLifecycleObserver::Trace(visitor);
++}
++
++void CanvasOutput::Connect(const String& name) {
++  ExecutionContext* context = GetExecutionContext();
++  scoped_refptr<base::SingleThreadTaskRunner> task_runner =
++      context->GetTaskRunner(TaskType::kInternalDefault);
++  context->GetBrowserInterfaceBroker().GetInterface(
++      service_.BindNewPipeAndPassReceiver(task_runner));
++  service_.set_disconnect_handler(
++      BindOnce(&CanvasOutput::OnDisconnected, WrapWeakPersistent(this)));
++  mojo::PendingReceiver<viz::mojom::blink::CanvasOutputSink> sink =
++      sink_.BindNewPipeAndPassReceiver(task_runner);
++  service_->Start(name, canvas_->Size(), std::move(sink),
++                  client_.BindNewPipeAndPassRemote(task_runner),
++                  BindOnce(&CanvasOutput::OnStarted, WrapPersistent(this)));
++}
++
++void CanvasOutput::OnStarted(mojom::blink::CanvasOutputStartResult result,
++                             const String& actual_name) {
++  if (!resolver_) {
++    return;
++  }
++  if (result == mojom::blink::CanvasOutputStartResult::kOk) {
++    name_ = actual_name;
++    resolver_.Release()->Resolve(this);
++    pacer_.OnReady();
++    Continue();
++    return;
++  }
++
++  ScriptPromiseResolver<CanvasOutput>* resolver = resolver_.Release();
++  Release();
++  switch (result) {
++    case mojom::blink::CanvasOutputStartResult::kOk:
++      NOTREACHED();
++    case mojom::blink::CanvasOutputStartResult::kNotAllowed:
++      resolver->RejectWithDOMException(
++          DOMExceptionCode::kNotAllowedError,
++          "The user does not allow this app to have outputs, or cannot be "
++          "asked now. The first output needs a click or a key press.");
++      return;
++    case mojom::blink::CanvasOutputStartResult::kBadName:
++      resolver->RejectWithTypeError(
++          "The name must have 1 to 64 letters, digits, spaces or \"-_.\", and "
++          "must not be one that the system uses.");
++      return;
++    case mojom::blink::CanvasOutputStartResult::kTooMany:
++      resolver->RejectWithDOMException(
++          DOMExceptionCode::kInvalidStateError,
++          "The app has as many outputs as it can have.");
++      return;
++    case mojom::blink::CanvasOutputStartResult::kUnavailable:
++      resolver->RejectWithDOMException(
++          DOMExceptionCode::kOperationError,
++          "This computer cannot show the canvas to other programs.");
++      return;
++  }
++}
++
++void CanvasOutput::OnDisconnected() {
++  if (resolver_) {
++    OnStarted(mojom::blink::CanvasOutputStartResult::kUnavailable, String());
++    return;
++  }
++  End(V8CanvasOutputEndReason::Enum::kPageInactive);
++}
++
++void CanvasOutput::TakeDrawing() {
++  draw_task_posted_ = false;
++  // An animation frame may have finished it in the meantime.
++  if (canvas_ && canvas_->IsPendingFrame()) {
++    pacer_.OnDraw();
++    Continue();
++  }
++}
++
++void CanvasOutput::OnFrameDone(bool published) {
++  if (pacer_.OnDone(published)) {
++    waiting_frame_ = std::move(sent_frame_);
++  }
++  sent_frame_ = nullptr;
++  Continue();
++}
++
++void CanvasOutput::Continue() {
++  if (!canvas_) {
++    return;
++  }
++  const base::TimeTicks now = base::TimeTicks::Now();
++  switch (pacer_.GetNext(now)) {
++    case CanvasOutputPacer::Next::kNothing:
++      return;
++    case CanvasOutputPacer::Next::kWait:
++      if (!next_frame_timer_.IsActive()) {
++        next_frame_timer_.StartOneShot(pacer_.next_send_time() - now, FROM_HERE,
++                                       /*precise=*/true);
++      }
++      return;
++    case CanvasOutputPacer::Next::kTakeFromCanvas:
++      // Comes back through SubmitFrame().
++      canvas_->PushFrameIfNeeded();
++      // The canvas may have had nothing, and an older picture may be kept.
++      Continue();
++      return;
++    case CanvasOutputPacer::Next::kSend:
++      Send();
++      return;
++  }
++}
++
++void CanvasOutput::Send() {
++  scoped_refptr<ExportedCanvasResource> frame = std::move(waiting_frame_);
++  viz::TransferableResource resource = frame->PrepareTransferableResource();
++  // Another process will wait for the token, so it has to be on its way there.
++  if (auto wrapper = SharedGpuContext::ContextProviderWrapper()) {
++    wrapper->ContextProvider().SharedImageInterface()->VerifySyncToken(
++        resource.mutable_sync_token());
++  }
++  sent_frame_ = std::move(frame);
++  sink_->SubmitFrame(
++      resource.mailbox(), resource.sync_token(), resource.GetSize(),
++      BindOnce(&CanvasOutput::OnFrameDone, WrapWeakPersistent(this)));
++}
++
++void CanvasOutput::Release() {
++  if (canvas_) {
++    canvas_->SetIgnisOutput(nullptr);
++    canvas_ = nullptr;
++  }
++  resolver_ = nullptr;
++  sent_frame_ = nullptr;
++  waiting_frame_ = nullptr;
++  next_frame_timer_.Stop();
++  service_.reset();
++  sink_.reset();
++  client_.reset();
++}
++
++void CanvasOutput::End(V8CanvasOutputEndReason::Enum reason) {
++  // An output that never was on has no event but a rejected promise.
++  if (resolver_) {
++    ScriptPromiseResolver<CanvasOutput>* resolver = resolver_.Release();
++    Release();
++    resolver->RejectWithDOMException(
++        DOMExceptionCode::kInvalidStateError,
++        "The canvas changed while the output was starting.");
++    return;
++  }
++  if (end_reason_) {
++    return;
++  }
++  end_reason_ = V8CanvasOutputEndReason(reason);
++  Release();
++  EnqueueEvent(*Event::Create(event_type_names::kEnded),
++               TaskType::kInternalDefault);
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.h b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e0dcb360db279922076967076bcd96732b78d44
+--- /dev/null
++++ b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.h
+@@ -0,0 +1,137 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_OFFSCREENCANVAS_IGNIS_CANVAS_OUTPUT_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_OFFSCREENCANVAS_IGNIS_CANVAS_OUTPUT_H_
++
++#include <memory>
++#include <optional>
++
++#include "base/memory/scoped_refptr.h"
++#include "services/viz/public/mojom/ignis/canvas_output.mojom-blink.h"
++#include "third_party/blink/public/mojom/ignis/canvas_output.mojom-blink.h"
++#include "third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom-blink-forward.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
++#include "third_party/blink/renderer/bindings/core/v8/v8_canvas_output_end_reason.h"
++#include "third_party/blink/renderer/bindings/core/v8/v8_canvas_output_state.h"
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/core/dom/events/event_target.h"
++#include "third_party/blink/renderer/core/event_target_names.h"
++#include "third_party/blink/renderer/core/event_type_names.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
++#include "third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer.h"
++#include "third_party/blink/renderer/platform/mojo/heap_mojo_receiver.h"
++#include "third_party/blink/renderer/platform/mojo/heap_mojo_remote.h"
++#include "third_party/blink/renderer/platform/timer.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++#include "third_party/blink/renderer/platform/wtf/vector.h"
++
++namespace blink {
++
++class CanvasOutputOptions;
++class ExceptionState;
++class ExportedCanvasResource;
++class KURL;
++class OffscreenCanvas;
++class ScriptState;
++class SecurityOrigin;
++
++// Shows the pictures of an OffscreenCanvas to other programs. Each finished
++// picture goes to the GPU process by name; the browser process decides whether
++// it may and connects the two. Lives as long as its canvas, which refers to it.
++class CORE_EXPORT CanvasOutput final : public EventTarget,
++                                       public ExecutionContextLifecycleObserver,
++                                       public mojom::blink::CanvasOutputClient {
++  DEFINE_WRAPPERTYPEINFO();
++
++ public:
++  // Implements OffscreenCanvas.startOutput().
++  static ScriptPromise<CanvasOutput> Start(ScriptState*,
++                                           OffscreenCanvas*,
++                                           const CanvasOutputOptions*,
++                                           ExceptionState&);
++
++  // Makes the API visible to a dedicated worker that is about to start, by way
++  // of the features it inherits from `creator`: in installed apps whose
++  // manifest asks for it. The browser process checks all of this by itself.
++  static void ShowToWorker(
++      const ExecutionContext& creator,
++      const SecurityOrigin* worker_origin,
++      const KURL& script_url,
++      std::unique_ptr<Vector<mojom::blink::OriginTrialFeature>>&
++          inherited_features);
++
++  CanvasOutput(ExecutionContext*,
++               OffscreenCanvas*,
++               ScriptPromiseResolver<CanvasOutput>*);
++  ~CanvasOutput() override;
++
++  // IDL attributes and methods.
++  const String& name() const { return name_; }
++  V8CanvasOutputState state() const;
++  std::optional<V8CanvasOutputEndReason> endReason() const {
++    return end_reason_;
++  }
++  void stop();
++  DEFINE_ATTRIBUTE_EVENT_LISTENER(ended, kEnded)
++
++  // The canvas was drawn on outside of an animation frame. It may be drawn on
++  // more in this task, so the picture is taken after it.
++  void DidDraw();
++  // The canvas finished a picture, for the window or for this output.
++  void SubmitFrame(scoped_refptr<ExportedCanvasResource> frame);
++
++  // mojom::blink::CanvasOutputClient:
++  void OnEnded(mojom::blink::CanvasOutputEndReason reason) override;
++
++  // EventTarget:
++  const AtomicString& InterfaceName() const override {
++    return event_target_names::kCanvasOutput;
++  }
++  ExecutionContext* GetExecutionContext() const override {
++    return ExecutionContextLifecycleObserver::GetExecutionContext();
++  }
++
++  // ExecutionContextLifecycleObserver:
++  void ContextDestroyed() override;
++
++  void Trace(Visitor*) const override;
++
++ private:
++  void Connect(const String& name);
++  void OnStarted(mojom::blink::CanvasOutputStartResult result,
++                 const String& actual_name);
++  void OnDisconnected();
++  void TakeDrawing();
++  void OnFrameDone(bool published);
++  // Does what the pacer says is next.
++  void Continue();
++  void OnTimeToContinue(TimerBase*) { Continue(); }
++  void Send();
++
++  // Lets go of the canvas and of the other processes.
++  void Release();
++  void End(V8CanvasOutputEndReason::Enum reason);
++
++  Member<OffscreenCanvas> canvas_;
++  // Set until the output is on or refused.
++  Member<ScriptPromiseResolver<CanvasOutput>> resolver_;
++  String name_;
++  std::optional<V8CanvasOutputEndReason> end_reason_;
++
++  CanvasOutputPacer pacer_;
++  bool draw_task_posted_ = false;
++  // Kept until the GPU process has read it, or the canvas would draw the next
++  // picture into the same memory.
++  scoped_refptr<ExportedCanvasResource> sent_frame_;
++  scoped_refptr<ExportedCanvasResource> waiting_frame_;
++  HeapTaskRunnerTimer<CanvasOutput> next_frame_timer_;
++
++  HeapMojoRemote<mojom::blink::CanvasOutputService> service_;
++  HeapMojoRemote<viz::mojom::blink::CanvasOutputSink> sink_;
++  HeapMojoReceiver<mojom::blink::CanvasOutputClient, CanvasOutput> client_;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_OFFSCREENCANVAS_IGNIS_CANVAS_OUTPUT_H_
+diff --git a/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.idl b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.idl
+new file mode 100644
+index 0000000000000000000000000000000000000000..9856a331b6177003f8ac3d018afb99e11e7cedeb
+--- /dev/null
++++ b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.idl
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Ignis Authors
++
++enum CanvasOutputState { "active", "ended" };
++
++enum CanvasOutputEndReason {
++    // By stop().
++    "stopped",
++    // The user took the permission back.
++    "permission-removed",
++    // The graphics process or device was lost. startOutput() works again as
++    // soon as the canvas does.
++    "graphics-lost",
++    // The page went away for now, by the back button for example.
++    "page-inactive",
++    // Content of another origin got into the canvas.
++    "canvas-tainted",
++    // The canvas grew past 4096 pixels.
++    "canvas-too-large"
++};
++
++// A worker's canvas as a picture source for other programs (Spout on Windows).
++[
++    Exposed=DedicatedWorker,
++    RuntimeEnabled=IgnisCanvasOutput
++] interface CanvasOutput : EventTarget {
++    // The name that other programs see: "<app name> - <wanted name>", with a
++    // number at the end if that was taken.
++    readonly attribute DOMString name;
++    readonly attribute CanvasOutputState state;
++    readonly attribute CanvasOutputEndReason? endReason;
++
++    void stop();
++
++    // Fired once, whatever the reason.
++    attribute EventHandler onended;
++};
+diff --git a/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_options.idl b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_options.idl
+new file mode 100644
+index 0000000000000000000000000000000000000000..131af8a4dfcd6857f5bad0366b980856bf2c88b2
+--- /dev/null
++++ b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_options.idl
+@@ -0,0 +1,7 @@
++// Copyright 2026 The Ignis Authors
++
++dictionary CanvasOutputOptions {
++    // Other programs see it behind the app's name. Letters, digits, spaces and
++    // "-_." only.
++    required DOMString name;
++};
+diff --git a/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer.cc b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..93d6defbbf899e0efff01ea7ab508cc53733786f
+--- /dev/null
++++ b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer.cc
+@@ -0,0 +1,47 @@
++// Copyright 2026 The Ignis Authors
++
++#include "third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer.h"
++
++namespace blink {
++
++void CanvasOutputPacer::OnReady() {
++  busy_ = false;
++}
++
++void CanvasOutputPacer::OnDraw() {
++  has_drawing_ = true;
++}
++
++void CanvasOutputPacer::OnFrame() {
++  // Everything drawn so far is in it.
++  has_drawing_ = false;
++  has_frame_ = true;
++}
++
++bool CanvasOutputPacer::OnDone(bool published) {
++  busy_ = false;
++  if (published || has_frame_) {
++    return false;
++  }
++  has_frame_ = true;
++  return true;
++}
++
++CanvasOutputPacer::Next CanvasOutputPacer::GetNext(base::TimeTicks now) {
++  if (busy_ || (!has_drawing_ && !has_frame_)) {
++    return Next::kNothing;
++  }
++  if (now < next_send_time_) {
++    return Next::kWait;
++  }
++  if (has_drawing_) {
++    has_drawing_ = false;
++    return Next::kTakeFromCanvas;
++  }
++  has_frame_ = false;
++  busy_ = true;
++  next_send_time_ = now + kMinInterval;
++  return Next::kSend;
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer.h b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb35893f926f2938820a137ab2b3195acf4d0131
+--- /dev/null
++++ b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer.h
+@@ -0,0 +1,64 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_OFFSCREENCANVAS_IGNIS_CANVAS_OUTPUT_PACER_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_OFFSCREENCANVAS_IGNIS_CANVAS_OUTPUT_PACER_H_
++
++#include "base/time/time.h"
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
++
++namespace blink {
++
++// Decides when an output takes a picture from its canvas. One picture is on its
++// way at a time, and the newest one follows it; there is no queue. The pace is
++// that of the GPU process up to 120 pictures a second, never that of the
++// screen: a minimised window gets no frames to draw into.
++class CORE_EXPORT CanvasOutputPacer {
++  DISALLOW_NEW();
++
++ public:
++  static constexpr base::TimeDelta kMinInterval = base::Seconds(1) / 120;
++
++  enum class Next {
++    // Until one of the functions below is called.
++    kNothing,
++    // Ask again at next_send_time().
++    kWait,
++    // The canvas has something newer than any picture so far: have it finish
++    // that and hand it over, then ask again.
++    kTakeFromCanvas,
++    // Send the picture that is kept.
++    kSend,
++  };
++
++  // The output is on. Pictures from before are kept until then.
++  void OnReady();
++
++  // The canvas was drawn on outside of an animation frame, so nobody else is
++  // about to finish the picture.
++  void OnDraw();
++
++  // The canvas finished a picture. Keep it in place of the one kept so far.
++  void OnFrame();
++
++  // The picture on its way has arrived. Returns whether to keep it to send it
++  // again: other programs did not get it, and there is no newer one. The last
++  // picture of a canvas that stands still would be missing otherwise.
++  bool OnDone(bool published);
++
++  // What to do now. The caller does it at once.
++  Next GetNext(base::TimeTicks now);
++
++  base::TimeTicks next_send_time() const { return next_send_time_; }
++
++ private:
++  // Until the output is on, too.
++  bool busy_ = true;
++  bool has_frame_ = false;
++  bool has_drawing_ = false;
++  base::TimeTicks next_send_time_;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_OFFSCREENCANVAS_IGNIS_CANVAS_OUTPUT_PACER_H_
+diff --git a/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer_test.cc b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef13d29a6a5cc90f7a8a12170be64432c082f132
+--- /dev/null
++++ b/third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer_test.cc
+@@ -0,0 +1,120 @@
++// Copyright 2026 The Ignis Authors
++
++#include "third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output_pacer.h"
++
++#include "base/time/time.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace blink {
++namespace {
++
++using Next = CanvasOutputPacer::Next;
++
++class IgnisCanvasOutputPacerTest : public testing::Test {
++ protected:
++  // Long enough after the last call for the next picture.
++  Next GetNextLater() {
++    now_ += CanvasOutputPacer::kMinInterval;
++    return pacer_.GetNext(now_);
++  }
++
++  base::TimeTicks now_ = base::TimeTicks() + base::Seconds(1);
++  CanvasOutputPacer pacer_;
++};
++
++TEST_F(IgnisCanvasOutputPacerTest, SendsOneAtATimeAndTheNewestNext) {
++  pacer_.OnReady();
++  EXPECT_EQ(Next::kNothing, GetNextLater());
++  pacer_.OnFrame();
++  EXPECT_EQ(Next::kSend, GetNextLater());
++  // Two more while the first is on its way: the second replaces the first.
++  pacer_.OnFrame();
++  EXPECT_EQ(Next::kNothing, GetNextLater());
++  pacer_.OnFrame();
++  EXPECT_EQ(Next::kNothing, GetNextLater());
++  EXPECT_FALSE(pacer_.OnDone(true));
++  EXPECT_EQ(Next::kSend, GetNextLater());
++  EXPECT_FALSE(pacer_.OnDone(true));
++  EXPECT_EQ(Next::kNothing, GetNextLater());
++}
++
++TEST_F(IgnisCanvasOutputPacerTest, KeepsAPictureUntilTheOutputIsOn) {
++  pacer_.OnFrame();
++  EXPECT_EQ(Next::kNothing, GetNextLater());
++  pacer_.OnReady();
++  EXPECT_EQ(Next::kSend, GetNextLater());
++}
++
++TEST_F(IgnisCanvasOutputPacerTest, TakesDrawingsWithoutAnimationFrames) {
++  pacer_.OnReady();
++  pacer_.OnDraw();
++  EXPECT_EQ(Next::kTakeFromCanvas, GetNextLater());
++  pacer_.OnFrame();
++  EXPECT_EQ(Next::kSend, GetNextLater());
++  pacer_.OnDraw();
++  EXPECT_EQ(Next::kNothing, GetNextLater());
++  EXPECT_FALSE(pacer_.OnDone(true));
++  EXPECT_EQ(Next::kTakeFromCanvas, GetNextLater());
++}
++
++TEST_F(IgnisCanvasOutputPacerTest, DrawingBeatsTheOlderPicture) {
++  pacer_.OnReady();
++  pacer_.OnFrame();
++  pacer_.OnDraw();
++  EXPECT_EQ(Next::kTakeFromCanvas, GetNextLater());
++  // The canvas had nothing after all.
++  EXPECT_EQ(Next::kSend, GetNextLater());
++  EXPECT_FALSE(pacer_.OnDone(true));
++  EXPECT_EQ(Next::kNothing, GetNextLater());
++}
++
++TEST_F(IgnisCanvasOutputPacerTest, SendsAtMost120PicturesASecond) {
++  pacer_.OnReady();
++  int sent = 0;
++  // A canvas that finishes a picture every millisecond.
++  for (int ms = 0; ms < 1000; ++ms) {
++    now_ += base::Milliseconds(1);
++    pacer_.OnFrame();
++    if (pacer_.GetNext(now_) == Next::kSend) {
++      ++sent;
++      EXPECT_FALSE(pacer_.OnDone(true));
++    }
++  }
++  EXPECT_LE(sent, 120);
++  EXPECT_GE(sent, 100);
++}
++
++TEST_F(IgnisCanvasOutputPacerTest, SaysWhenToAskAgain) {
++  pacer_.OnReady();
++  pacer_.OnFrame();
++  EXPECT_EQ(Next::kSend, pacer_.GetNext(now_));
++  EXPECT_FALSE(pacer_.OnDone(true));
++  pacer_.OnFrame();
++  EXPECT_EQ(Next::kWait, pacer_.GetNext(now_));
++  EXPECT_EQ(now_ + CanvasOutputPacer::kMinInterval, pacer_.next_send_time());
++  EXPECT_EQ(Next::kSend, pacer_.GetNext(pacer_.next_send_time()));
++}
++
++TEST_F(IgnisCanvasOutputPacerTest, SendsTheLastPictureUntilItGetsThrough) {
++  pacer_.OnReady();
++  pacer_.OnFrame();
++  EXPECT_EQ(Next::kSend, GetNextLater());
++  EXPECT_TRUE(pacer_.OnDone(false));
++  EXPECT_EQ(Next::kSend, GetNextLater());
++  EXPECT_TRUE(pacer_.OnDone(false));
++  EXPECT_EQ(Next::kSend, GetNextLater());
++  EXPECT_FALSE(pacer_.OnDone(true));
++  EXPECT_EQ(Next::kNothing, GetNextLater());
++}
++
++TEST_F(IgnisCanvasOutputPacerTest, DoesNotSendAPictureAgainWhenThereIsANewer) {
++  pacer_.OnReady();
++  pacer_.OnFrame();
++  EXPECT_EQ(Next::kSend, GetNextLater());
++  pacer_.OnFrame();
++  EXPECT_FALSE(pacer_.OnDone(false));
++  EXPECT_EQ(Next::kSend, GetNextLater());
++}
++
++}  // namespace
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
+index 5f1c6f5ed337a6bd39b1481689e6de9c37227d55..e2c6d1735787ceb52741f208db2cb16fb605f580 100644
+--- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
++++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
+@@ -45,6 +45,7 @@
+ #include "third_party/blink/renderer/core/html/canvas/unique_font_selector.h"
+ #include "third_party/blink/renderer/core/imagebitmap/image_bitmap.h"
+ #include "third_party/blink/renderer/core/inspector/console_message.h"
++#include "third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+ #include "third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+@@ -621,6 +622,13 @@ ScriptPromise<Blob> OffscreenCanvas::convertToBlob(
+   return EmptyPromise();
+ }
+ 
++ScriptPromise<CanvasOutput> OffscreenCanvas::startOutput(
++    ScriptState* script_state,
++    const CanvasOutputOptions* options,
++    ExceptionState& exception_state) {
++  return CanvasOutput::Start(script_state, this, options, exception_state);
++}
++
+ bool OffscreenCanvas::IsOpaque() const {
+   return RenderingContext() && RenderingContext()->IsOpaque();
+ }
+@@ -799,6 +807,9 @@ void OffscreenCanvas::DidDraw(const gfx::Rect& rect) {
+       }
+ 
+       GetOrCreateResourceDispatcher()->SetNeedsBeginFrame(true);
++      if (ignis_output_) {
++        ignis_output_->DidDraw();
++      }
+     }
+   }
+ }
+@@ -840,6 +851,10 @@ bool OffscreenCanvas::PushFrame(
+     return false;
+   }
+ 
++  if (ignis_output_) {
++    ignis_output_->SubmitFrame(exported_resource);
++  }
++
+   auto* dispatcher = GetOrCreateResourceDispatcher();
+   if (placeholder_client_) {
+     placeholder_client_->DispatchFrame(exported_resource);
+@@ -1095,6 +1110,7 @@ void OffscreenCanvas::ProcessPendingElementGeometryUpdates() {
+ }
+ 
+ void OffscreenCanvas::Trace(Visitor* visitor) const {
++  visitor->Trace(ignis_output_);
+   visitor->Trace(context_);
+   visitor->Trace(execution_context_);
+   CanvasRenderingContextHost::Trace(visitor);
+diff --git a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h
+index 9f37df31b60965828f0398a39e288af43de65e48..77ec52f28a7a31a3427f9da09ccc4f7f582c23da 100644
+--- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h
++++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h
+@@ -31,6 +31,8 @@
+ namespace blink {
+ 
+ class CanvasContextCreationAttributesCore;
++class CanvasOutput;
++class CanvasOutputOptions;
+ class ElementImageDefaultSize;
+ class UpdateElementGeometryOptions;
+ class ImageBitmap;
+@@ -93,6 +95,13 @@ class CORE_EXPORT OffscreenCanvas final
+   void clearElementGeometry(const V8UnionElementOrElementImage*,
+                             ExceptionState&);
+ 
++  // Ignis: see ignis/canvas_output.h.
++  ScriptPromise<CanvasOutput> startOutput(ScriptState*,
++                                          const CanvasOutputOptions*,
++                                          ExceptionState&);
++  CanvasOutput* GetIgnisOutput() const { return ignis_output_.Get(); }
++  void SetIgnisOutput(CanvasOutput* output) { ignis_output_ = output; }
++
+   void SetSize(gfx::Size);
+   void RecordTransfer();
+ 
+@@ -254,8 +263,10 @@ class CORE_EXPORT OffscreenCanvas final
+       DCHECK(!abort_raf_);
+       DCHECK(!canvas->inside_worker_raf_);
+       if (canvas->GetOrCreateResourceDispatcher()) {
+-        // If we are blocked with too many frames, we must stop.
+-        if (canvas->GetOrCreateResourceDispatcher()
++        // If we are blocked with too many frames, we must stop. Not for an
++        // output, though: it goes on when nobody looks at the window.
++        if (!canvas->GetIgnisOutput() &&
++            canvas->GetOrCreateResourceDispatcher()
+                 ->HasTooManyPendingFrames()) {
+           abort_raf_ = true;
+           return false;
+@@ -345,6 +356,8 @@ class CORE_EXPORT OffscreenCanvas final
+   bool should_capture_rendered_text_ = false;
+ 
+   Vector<ElementGeometryUpdate> pending_element_geometry_updates_;
++
++  Member<CanvasOutput> ignis_output_;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.idl b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.idl
+index 9691d28273980544bb973e0a9567a5aef046c64c..1d1f291573de28b246aa518d6fc0f01351853975 100644
+--- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.idl
++++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.idl
+@@ -20,6 +20,9 @@
+     [RuntimeEnabled=CanvasDrawElement, RaisesException] void updateElementGeometry((Element or ElementImage) element, optional UpdateElementGeometryOptions options = {});
+     [RuntimeEnabled=CanvasDrawElement, RaisesException] void clearElementGeometry((Element or ElementImage) element);
+ 
++    // Ignis: shows the canvas to other programs on this computer.
++    [Exposed=DedicatedWorker, RuntimeEnabled=IgnisCanvasOutput, CallWith=ScriptState, RaisesException] Promise<CanvasOutput> startOutput(CanvasOutputOptions options);
++
+     attribute EventHandler oncontextlost;
+     attribute EventHandler oncontextrestored;
+ };
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker.cc b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+index e7ecef61da77a1afc9fece9498053031a2999c10..0c8e1c754746b9bda39ae29bbfc1c2211e1cba60 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+@@ -43,6 +43,7 @@
+ #include "third_party/blink/renderer/core/loader/frame_loader.h"
+ #include "third_party/blink/renderer/core/loader/resource_initiator_helper.h"
+ #include "third_party/blink/renderer/core/loader/worker_fetch_context.h"
++#include "third_party/blink/renderer/core/offscreencanvas/ignis/canvas_output.h"
+ #include "third_party/blink/renderer/core/origin_trials/origin_trial_context.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+@@ -587,6 +588,9 @@ DedicatedWorker::CreateGlobalScopeCreationParams(
+   params->ignis_game_tier_in_parent =
+       execution_context->GetRuntimeFeatureStateOverrideContext()
+           ->IsWebGPUExperimentalFeaturesForceEnabled();
++  CanvasOutput::ShowToWorker(*execution_context, origin_.get(),
++                             script_request_url_,
++                             params->inherited_trial_features);
+ 
+   // Store the creator's document policy for inheritance by local-scheme
+   // workers.
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 56228f254f8847619feddd606f9e0fa1509ed489..38ade4bd737d7dda979163a9cc6f99fb602ab8db 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -3913,6 +3913,13 @@
+       name: "IcuSearchLengthLimit",
+       status: "stable",
+     },
++    {
++      // OffscreenCanvas.startOutput() in workers of installed apps. There are no
++      // tokens for the trial: it lets CanvasOutput::ShowToWorker() turn the name
++      // on per worker. The browser process decides about every use.
++      name: "IgnisCanvasOutput",
++      origin_trial_feature_name: "IgnisCanvasOutput",
++    },
+     {
+       name: "IgnoreLetterSpacingInCursiveScripts",
+       status: "stable",
+diff --git a/tools/metrics/histograms/metadata/blink/enums.xml b/tools/metrics/histograms/metadata/blink/enums.xml
+index 86ab62ffbcad78df9adf214fc58410bc89a9e903..834695a4b106ac14891b1ee7c90ceb7877e9ee1b 100644
+--- a/tools/metrics/histograms/metadata/blink/enums.xml
++++ b/tools/metrics/histograms/metadata/blink/enums.xml
+@@ -7094,6 +7094,7 @@ Called by update_permissions_policy_enum.py.-->
+   <int value="149" label="PublicKeyCredentialsRemoteClientDataJson"/>
+   <int value="150" label="UnboundedElement"/>
+   <int value="151" label="SemanticEmbedder"/>
++  <int value="152" label="IgnisOutput"/>
+ </enum>
+ 
+ <!-- LINT.IfChange(FedCmAccountChooserResult) -->

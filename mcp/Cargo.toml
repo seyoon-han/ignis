@@ -1,0 +1,24 @@
+[package]
+name = "ignis-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Lets an agent use a Chromium browser and the web games in it, over MCP"
+
+[dependencies]
+serde_json = "1"      # both protocols are JSON
+httparse = "1"        # request heads come from unknown local programs; a tested parser reads them
+getrandom = "0.4"     # tokens, session names and the marks around page text must not be guessable
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"          # put the two DevTools pipes on descriptors 3 and 4 of the browser
+
+[features]
+# For the proof only, never for a program that somebody uses: a dialog of the operating system is answered by the program that
+# IGNIS_MCP_OS_ASK names. Without this feature the variable means nothing.
+test-ask = []
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

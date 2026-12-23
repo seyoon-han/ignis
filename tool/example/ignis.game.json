@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "id": "com.example.first-light",
+  "name": "First Light",
+  "version": 1,
+  "display_version": "1.0.0",
+  "icon": "icon.png",
+  "start": "index.html",
+  "runtime": "159.0.8154.113",
+  "window": { "width": 1280, "height": 800, "mode": "windowed", "resizable": true },
+  "servers": ["https://match.example.com", "wss://play.example.com:8443"],
+  "graphics": "game",
+  "guard": "signed",
+  "steam": { "app_id": 480, "depots": { "windows": 481, "macos": 482 } }
+}

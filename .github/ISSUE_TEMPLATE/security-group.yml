@@ -1,0 +1,39 @@
+name: Join the security group
+description: Say hello if you have experience in defending software. This form is public and shows who applies.
+title: "Hello: "
+labels: [security-group]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Everybody can read this, and everybody can see that you apply.** If you would rather not show that, just say hello in any issue instead; after the first contact we give you a private way to talk. Please write nothing sensitive: no holes, no tools, nothing that belongs to an employer or a customer, no telephone number or address. How it goes from here is in [CONTRIBUTING](../blob/HEAD/CONTRIBUTING.md#the-private-security-work).
+  - type: checkboxes
+    id: field
+    attributes:
+      label: Where is your experience?
+      options:
+        - label: How Windows works inside
+        - label: How macOS works inside
+        - label: Reverse engineering for defence
+        - label: Exploit mitigation
+        - label: Security of protocols
+        - label: Something else (say so below)
+  - type: textarea
+    id: work
+    attributes:
+      label: Public work we can read
+      description: Links to code, talks, articles or reports that are already public. None yet? Take a first task here, that counts too.
+    validations: { required: true }
+  - type: textarea
+    id: like
+    attributes:
+      label: What would you like to work on, and how much time do you have?
+  - type: checkboxes
+    id: clean
+    attributes:
+      label: Before you send
+      options:
+        - label: Nothing in this form is secret or belongs to somebody else.
+          required: true
+        - label: I have read how the group works, and that it only does defence.
+          required: true

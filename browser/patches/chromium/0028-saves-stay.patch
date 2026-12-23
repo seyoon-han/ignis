@@ -1,0 +1,4180 @@
+The saves of a game stay. No part of the browser deletes them unless the person or the game asks for it.
+A file that another program holds is waited for (5 s); then the game plays on without the disk, nothing on the disk changes, and one message tells the player.
+Damaged data: LevelDB repairs it; if that does not help, the folder is kept as "<name>.damaged" (one copy) and a new one is made.
+Never deleted any more: saves not used for 400 days, saves when the disk is full, storage folders of games that the list of apps lost.
+"Game" is every isolated-app://… origin and its folder <profile>/Storage/ext/i…; for web pages only the first rule (held files) is new.
+Shared part: third_party/leveldatabase/ignis_keep_data.{h,cc}.
+
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+index 1ed36c6403460d1c9cceace5313b3f9efcd512c4..ed0bac481039f5cfd59e409e3de020df98cff06b 100644
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -1850,6 +1850,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+ 
+   // Ignis.ask: the window in which the browser asks the person.
+   ignis::InstallAskUi();
++  ignis::WatchSavesThatAreNotKept();
+ 
+ #if BUILDFLAG(IS_WIN)
+   // If the command line specifies 'uninstall' then we need to work here
+diff --git a/chrome/browser/extensions/extension_special_storage_policy.cc b/chrome/browser/extensions/extension_special_storage_policy.cc
+index eb0fbde378c896b1df91e1037bfc466822f3c606..a2e678d31a8fe17d1d201db92664a40e407f23fc 100644
+--- a/chrome/browser/extensions/extension_special_storage_policy.cc
++++ b/chrome/browser/extensions/extension_special_storage_policy.cc
+@@ -29,6 +29,7 @@
+ #include "components/content_settings/core/browser/cookie_settings.h"
+ #include "components/content_settings/core/common/content_settings.h"
+ #include "components/content_settings/core/common/content_settings_types.h"
++#include "components/webapps/isolated_web_apps/scheme.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -159,7 +160,8 @@ bool ExtensionSpecialStoragePolicy::IsStorageUnlimited(const GURL& origin) {
+ }
+ 
+ bool ExtensionSpecialStoragePolicy::IsStorageSessionOnly(const GURL& origin) {
+-  if (!cookie_settings_) {
++  // The saves of a game are not the traces of a web site.
++  if (!cookie_settings_ || origin.SchemeIs(webapps::kIsolatedAppScheme)) {
+     return false;
+   }
+   return cookie_settings_->IsCookieSessionOnly(origin);
+@@ -188,7 +190,8 @@ bool ExtensionSpecialStoragePolicy::HasIsolatedStorage(const GURL& origin) {
+ }
+ 
+ bool ExtensionSpecialStoragePolicy::IsStoragePersistent(const GURL& origin) {
+-  return cookie_settings_->IsStoragePersistent(origin);
++  return origin.SchemeIs(webapps::kIsolatedAppScheme) ||
++         cookie_settings_->IsStoragePersistent(origin);
+ }
+ 
+ bool ExtensionSpecialStoragePolicy::NeedsProtection(
+diff --git a/chrome/browser/storage/BUILD.gn b/chrome/browser/storage/BUILD.gn
+index 4d43e226f9a53ca0480f7e7f0160c750f6f64470..2e8af366ece86ee4658eb6a99732af33df47a97a 100644
+--- a/chrome/browser/storage/BUILD.gn
++++ b/chrome/browser/storage/BUILD.gn
+@@ -40,6 +40,7 @@ source_set("impl") {
+     "//chrome/common:non_code_constants",
+     "//components/content_settings/core/browser",
+     "//components/content_settings/core/browser:cookie_settings",
++    "//components/webapps/isolated_web_apps:scheme",
+     "//extensions/buildflags",
+     "//storage/browser",
+     "//third_party/blink/public/common:headers",
+diff --git a/chrome/browser/storage/persistent_storage_permission_context.cc b/chrome/browser/storage/persistent_storage_permission_context.cc
+index e9b9de5304bc58a7b222496b1f8956a163b95dcf..c7ae88b735a1b89bc16c8d71cc2c537ff790959b 100644
+--- a/chrome/browser/storage/persistent_storage_permission_context.cc
++++ b/chrome/browser/storage/persistent_storage_permission_context.cc
+@@ -23,6 +23,7 @@
+ #include "components/permissions/permission_request_data.h"
+ #include "components/permissions/permission_request_id.h"
+ #include "components/permissions/resolvers/permission_resolver.h"
++#include "components/webapps/isolated_web_apps/scheme.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/child_process_security_policy.h"
+ #include "content/public/browser/render_frame_host.h"
+@@ -119,7 +120,9 @@ void PersistentStoragePermissionContext::DecidePermission(
+   std::set<std::string> installed_registerable_domains =
+       site_engagement::ImportantSitesUtil::GetInstalledRegisterableDomains(
+           Profile::FromBrowserContext(browser_context()));
+-  if (installed_registerable_domains.contains(registerable_domain)) {
++  // ExtensionSpecialStoragePolicy::IsStoragePersistent() is true for a game.
++  if (installed_registerable_domains.contains(registerable_domain) ||
++      request_data->requesting_origin.SchemeIs(webapps::kIsolatedAppScheme)) {
+     NotifyPermissionSet(*request_data, std::move(callback),
+                         /*persist=*/true,
+                         /*permission_result=*/nullptr,
+diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
+index bc9f0e6c6840241e81e90323c9d0236145837e86..34c8500eed5495e1c96eef06c065e3dce2fe843b 100644
+--- a/chrome/browser/ui/ignis/BUILD.gn
++++ b/chrome/browser/ui/ignis/BUILD.gn
+@@ -33,12 +33,14 @@ source_set("ignis") {
+     "//chrome/browser/web_applications",
+     "//components/ignis/lockdown:browser_start",
+     "//components/keep_alive_registry",
++    "//components/tabs:public",
+     "//components/web_package",
+     "//components/web_package/ignis:bundle_block_table",
+     "//components/webapps/isolated_web_apps",
+     "//content/public/browser",
+     "//gpu/config",
+     "//services/network/public/mojom",
++    "//third_party/leveldatabase",
+     "//ui/base",
+     "//ui/gfx",
+     "//ui/views",
+diff --git a/chrome/browser/ui/ignis/standalone_launch.cc b/chrome/browser/ui/ignis/standalone_launch.cc
+index e8b2b19cca725d7fdc7081181f0b4fb4026bfdce..a2221e938485962a7e29e47e1baaad635beaa8d7 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.cc
++++ b/chrome/browser/ui/ignis/standalone_launch.cc
+@@ -64,18 +64,24 @@
+ #include "components/ignis/lockdown/browser_start.h"
+ #include "components/keep_alive_registry/keep_alive_types.h"
+ #include "components/keep_alive_registry/scoped_keep_alive.h"
++#include "components/tabs/public/tab_interface.h"
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_integrity_block.h"
+ #include "components/webapps/isolated_web_apps/reading/ignis/claimed_integrity_block.h"
+ #include "components/webapps/isolated_web_apps/reading/response_reader_registry.h"
+ #include "components/webapps/isolated_web_apps/reading/response_reader_registry_factory.h"
+ #include "components/webapps/isolated_web_apps/types/source.h"
+ #include "components/webapps/isolated_web_apps/types/storage_location.h"
++#include "content/public/browser/browser_task_traits.h"
++#include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/dom_storage_context.h"
++#include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/storage_usage_info.h"
++#include "content/public/browser/web_contents.h"
+ #include "gpu/config/gpu_finch_features.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "services/network/public/mojom/cookie_manager.mojom.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "ui/base/base_window.h"
+ #include "url/gurl.h"
+ 
+@@ -106,6 +112,50 @@ constexpr char16_t kDamagedStoreCopyText[] =
+     u"This game cannot start because the files that the store installed are "
+     u"damaged. Let the store check the game's files, or install it again.";
+ 
++constexpr char16_t kNotKeptText[] =
++    u"This game cannot save right now. Another program may be using the files "
++    u"of its saved games, or the disk is full. Nothing was deleted, but what "
++    u"you play now may be lost. Close the game, and start it again later.";
++
++// The window of the game that has its saves below `path`.
++gfx::NativeWindow FindWindowOfGame(const base::FilePath& path) {
++  gfx::NativeWindow window = gfx::NativeWindow();
++  GlobalBrowserCollection::GetInstance()->ForEach(
++      [&](BrowserWindowInterface* browser) {
++        tabs::TabInterface* const tab = browser->GetActiveTabInterface();
++        if (!tab || !tab->GetContents()) {
++          return true;
++        }
++        const base::FilePath& folder = tab->GetContents()
++                                           ->GetPrimaryMainFrame()
++                                           ->GetStoragePartition()
++                                           ->GetPath();
++        if (folder == path || folder.IsParent(path)) {
++          window = browser->GetWindow()->GetNativeWindow();
++        }
++        return !window;
++      });
++  return window;
++}
++
++// Over the window of the game, which plays on: a message without a window stops
++// the whole browser until somebody presses the button.
++void TellNotKept(int tries, const base::FilePath& path) {
++  static bool told = false;
++  if (told || !leveldb_env::IsGameData(path.AsUTF8Unsafe())) {
++    return;
++  }
++  if (gfx::NativeWindow window = FindWindowOfGame(path)) {
++    told = true;
++    LOG(ERROR) << "The saves of a game cannot be kept: " << path;
++    chrome::ShowWarningMessageBoxAsync(window, std::u16string(), kNotKeptText);
++  } else if (tries > 0) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE, base::BindOnce(&TellNotKept, tries - 1, path),
++        base::Seconds(1));
++  }
++}
++
+ // What a game stores goes to the disk when its window closes, before the rest
+ // of the browser ends: an end that takes long on a busy computer, or one that
+ // is forced, then loses no save.
+@@ -596,6 +646,12 @@ void FlushStandaloneAppStorage(base::OnceClosure done) {
+   }
+ }
+ 
++void WatchSavesThatAreNotKept() {
++  leveldb_env::SetNotKeptCallback(
++      base::BindPostTask(content::GetUIThreadTaskRunner({}),
++                         base::BindRepeating(&TellNotKept, /*tries=*/60)));
++}
++
+ bool MaybeLaunchStandaloneApp(Profile* profile) {
+   if (!IsStandaloneApp()) {
+     return false;
+diff --git a/chrome/browser/ui/ignis/standalone_launch.h b/chrome/browser/ui/ignis/standalone_launch.h
+index 204fc3b6b78c91ad4e9ce5ef16d28fbf8fced2d8..a23d7dbd2c1e6ea4ac3316cadcde8a5c082dda0f 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.h
++++ b/chrome/browser/ui/ignis/standalone_launch.h
+@@ -41,6 +41,10 @@ void ShowDamagedGameMessage(const webapps::AppId& app_id);
+ // Then shows the message.
+ void OnGameDamaged(Profile* profile, const webapps::AppId& app_id);
+ 
++// From now on: tells the player, once, when the saves of a game cannot be read
++// from the disk or written to it. The game plays on.
++void WatchSavesThatAreNotKept();
++
+ // Before the session of the computer ends: writes what a stand-alone game has
+ // stored to the disk, then runs `done`, after 3 seconds at the latest. In a
+ // normal browser it runs `done` at once.
+diff --git a/chrome/browser/web_applications/BUILD.gn b/chrome/browser/web_applications/BUILD.gn
+index 3da9bdf345b4c52d2f684cf78cf7be8c2a81892a..fb7f56ee7e34182aefc56d17a3911fd494edd917 100644
+--- a/chrome/browser/web_applications/BUILD.gn
++++ b/chrome/browser/web_applications/BUILD.gn
+@@ -1011,6 +1011,7 @@ source_set("web_applications_unit_tests") {
+     "isolated_web_apps/install/isolated_web_app_dev_install_manager_unittest.cc",
+     "isolated_web_apps/install/isolated_web_app_install_source_unittest.cc",
+     "isolated_web_apps/install/non_installed_bundle_inspection_context_unittest.cc",
++    "isolated_web_apps/ignis_saves_unittest.cc",
+     "isolated_web_apps/ignis_strong_gpu_unittest.cc",
+     "isolated_web_apps/isolated_web_app_features_unittest.cc",
+     "isolated_web_apps/isolated_web_app_metrics_helper_unittest.cc",
+diff --git a/chrome/browser/web_applications/isolated_web_apps/BUILD.gn b/chrome/browser/web_applications/isolated_web_apps/BUILD.gn
+index f664586e7ec9a2764ac5b12f7c297491cff1d14d..d5739671f90296b4f065b1fd259b60c6f7a19b9f 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/BUILD.gn
++++ b/chrome/browser/web_applications/isolated_web_apps/BUILD.gn
+@@ -133,6 +133,7 @@ source_set("isolated_web_apps") {
+     "//components/webapps/isolated_web_apps",
+     "//net",
+     "//services/network/public/cpp",
++    "//third_party/leveldatabase",
+     "//ui/base",
+   ]
+ 
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_saves_unittest.cc b/chrome/browser/web_applications/isolated_web_apps/ignis_saves_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae9da821554b3a71ab4da4fd0a5ff7ef005bfa3f
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_saves_unittest.cc
+@@ -0,0 +1,78 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Saves of games, in what only //chrome decides: which storage may be cleaned
++// up when the disk is full or the browser closes, and what goes with a game
++// that the person removes.
++
++#include "base/files/file_util.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/test/run_until.h"
++#include "base/test/scoped_feature_list.h"
++#include "chrome/browser/content_settings/cookie_settings_factory.h"
++#include "chrome/browser/extensions/extension_special_storage_policy.h"
++#include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
++#include "chrome/browser/web_applications/isolated_web_apps/test/isolated_web_app_builder.h"
++#include "chrome/browser/web_applications/test/web_app_install_test_utils.h"
++#include "chrome/browser/web_applications/test/web_app_test.h"
++#include "components/content_settings/core/browser/cookie_settings.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/common/content_features.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
++#include "url/gurl.h"
++
++namespace web_app {
++namespace {
++
++class IgnisSavesTest : public WebAppTest {
++ public:
++  void SetUp() override {
++    WebAppTest::SetUp();
++    test::AwaitStartWebAppProviderAndSubsystems(profile());
++  }
++
++ private:
++  base::test::ScopedFeatureList features_{features::kIsolatedWebApps};
++};
++
++TEST_F(IgnisSavesTest, FullDiskAndSessionCookies) {
++  auto cookies = CookieSettingsFactory::GetForProfile(profile());
++  cookies->SetDefaultCookieSetting(CONTENT_SETTING_SESSION_ONLY);
++  auto policy =
++      base::MakeRefCounted<ExtensionSpecialStoragePolicy>(cookies.get());
++  const GURL game(
++      "isolated-app://"
++      "aerugqztij5biqquuk3mfwpsaibuegaqcitgfchwuosuofdjabzqaaic");
++  const GURL page("https://web.page");
++  EXPECT_TRUE(policy->IsStoragePersistent(game));
++  EXPECT_FALSE(policy->IsStorageSessionOnly(game));
++  EXPECT_FALSE(policy->IsStoragePersistent(page));
++  EXPECT_TRUE(policy->IsStorageSessionOnly(page));
++}
++
++TEST_F(IgnisSavesTest, OnlyThePersonRemovesThem) {
++  auto bundle = IsolatedWebAppBuilder(ManifestBuilder()).BuildBundle();
++  bundle->TrustSigningKey();
++  bundle->FakeInstallPageState(profile());
++  const IsolatedWebAppUrlInfo game = bundle->InstallChecked(profile());
++  base::FilePath folder =
++      profile()
++          ->GetStoragePartition(game.storage_partition_config(profile()))
++          ->GetPath();
++  while (folder.DirName().BaseName().MaybeAsASCII() != "ext") {
++    folder = folder.DirName();
++  }
++  ASSERT_TRUE(base::CreateDirectory(folder));
++  EXPECT_FALSE(
++      leveldb_env::MayDeleteStorageFolder(folder, /*is_active=*/false));
++  test::UninstallWebApp(profile(), game.app_id());
++  EXPECT_TRUE(base::test::RunUntil([&] {
++    return leveldb_env::MayDeleteStorageFolder(folder, /*is_active=*/false);
++  }));
++  task_environment()->RunUntilIdle();  // Closes the databases of the game.
++}
++
++}  // namespace
++}  // namespace web_app
+diff --git a/chrome/browser/web_applications/isolated_web_apps/web_app_isolation_delegate_impl.cc b/chrome/browser/web_applications/isolated_web_apps/web_app_isolation_delegate_impl.cc
+index 69e8d37697ebb539fa0e11f1106ecc5339e118a6..c9f3a07f8a28d02b0abfff5b82d54e637897c483 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/web_app_isolation_delegate_impl.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/web_app_isolation_delegate_impl.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "base/barrier_closure.h"
+ #include "base/memory/ptr_util.h"
++#include "base/task/thread_pool.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
+@@ -25,6 +26,7 @@
+ #include "components/prefs/pref_service.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/storage_partition_config.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "url/origin.h"
+ 
+ namespace web_app {
+@@ -55,6 +57,18 @@ void WebAppIsolationDelegateImpl::ClearAppResourcesOnUninstall(
+       prefs::kShouldGarbageCollectStoragePartitions, true);
+ 
+   ForgetIgnisGameApp(&profile_.get(), app_id);
++  if (auto url_info = IsolatedWebAppUrlInfo::Create(app->scope());
++      url_info.has_value()) {
++    base::ThreadPool::PostTask(
++        FROM_HERE,
++        {base::MayBlock(), base::TaskShutdownBehavior::BLOCK_SHUTDOWN},
++        base::BindOnce(&leveldb_env::MarkGameAsRemoved,
++                       profile_
++                           ->GetStoragePartition(
++                               url_info->storage_partition_config(
++                                   &profile_.get()))
++                           ->GetPath()));
++  }
+ 
+   url::Origin iwa_origin = url::Origin::Create(app->scope());
+   auto location = app->isolation_data()->location();
+diff --git a/components/services/storage/BUILD.gn b/components/services/storage/BUILD.gn
+index ee6e3c4329e99430c4510b4665b5320ddd3c8d3a..e45a1f18d43e3605e87eec3470711a80e77f53f5 100644
+--- a/components/services/storage/BUILD.gn
++++ b/components/services/storage/BUILD.gn
+@@ -176,6 +176,7 @@ source_set("tests") {
+   sources = [
+     "dom_storage/async_dom_storage_database_unittest.cc",
+     "dom_storage/dom_storage_database_unittest.cc",
++    "dom_storage/ignis_saves_unittest.cc",
+     "dom_storage/leveldb/dom_storage_database_leveldb_unittest.cc",
+     "dom_storage/leveldb/local_storage_leveldb_unittest.cc",
+     "dom_storage/leveldb/session_storage_leveldb_unittest.cc",
+diff --git a/components/services/storage/dom_storage/ignis_saves_unittest.cc b/components/services/storage/dom_storage/ignis_saves_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3cb6dd270fa4558db1b9e623bb60b0e660f2886
+--- /dev/null
++++ b/components/services/storage/dom_storage/ignis_saves_unittest.cc
+@@ -0,0 +1,297 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The saves that a game makes with localStorage, in both formats that Chromium
++// has for them. The file work of the LevelDB format is tested in
++// //third_party/leveldatabase/ignis_keep_data_unittest.cc.
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/run_loop.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/test/bind.h"
++#include "base/test/metrics/histogram_tester.h"
++#include "base/test/run_until.h"
++#include "base/test/scoped_feature_list.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/services/storage/dom_storage/async_dom_storage_database.h"
++#include "components/services/storage/dom_storage/dom_storage_constants.h"
++#include "components/services/storage/dom_storage/dom_storage_database.h"
++#include "components/services/storage/dom_storage/features.h"
++#include "components/services/storage/dom_storage/local_storage_impl.h"
++#include "components/services/storage/dom_storage/test_support/dom_storage_database_testing.h"
++#include "components/services/storage/dom_storage/test_support/storage_area_test_util.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "third_party/blink/public/mojom/dom_storage/storage_area.mojom.h"
++#include "third_party/leveldatabase/ignis_held_file_for_testing.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
++#include "url/url_util.h"
++
++#define FPL FILE_PATH_LITERAL
++
++namespace storage {
++namespace {
++
++std::vector<uint8_t> Bytes(const std::string& text) {
++  return std::vector<uint8_t>(text.begin(), text.end());
++}
++
++class IgnisLocalStorageSavesTest : public testing::TestWithParam<bool> {
++ public:
++  IgnisLocalStorageSavesTest() {
++    if (GetParam()) {
++      features_.InitWithFeatures({kDomStorageSqlite, kDomStorageSqliteInMemory},
++                                 {});
++    } else {
++      features_.InitWithFeatures({},
++                                 {kDomStorageSqlite, kDomStorageSqliteInMemory});
++    }
++    task_environment_ = std::make_unique<base::test::TaskEnvironment>();
++    url::AddStandardScheme("isolated-app", url::SCHEME_WITH_HOST);
++    EXPECT_TRUE(temp_.CreateUniqueTempDir());
++    folder_ = temp_.GetPath()
++                  .AppendASCII("Storage")
++                  .AppendASCII("ext")
++                  .AppendASCII("iTestGameAbcdefg")
++                  .AppendASCII("def");
++    EXPECT_TRUE(base::CreateDirectory(folder_));
++    leveldb_env::SetNotKeptCallback(base::BindLambdaForTesting(
++        [this](const base::FilePath&) { not_kept_ = true; }));
++    Start();
++  }
++  ~IgnisLocalStorageSavesTest() override {
++    Stop();
++    leveldb_env::SetNotKeptCallback({});
++  }
++
++ protected:
++  void Start() {
++    storage_ = std::make_unique<LocalStorageImpl>(
++        folder_, base::NullCallback(), /*receiver=*/mojo::NullReceiver());
++  }
++  // Waits until the files are closed.
++  void Stop() {
++    if (!storage_) {
++      return;
++    }
++    scoped_refptr<base::SequencedTaskRunner> runner;
++    if (storage_->GetDatabaseForTesting()) {
++      base::RunLoop loop;
++      storage_->GetDatabaseForTesting()->database().PostTaskWithThisObject(
++          base::BindLambdaForTesting([&](DomStorageDatabase*) {
++            runner = base::SequencedTaskRunner::GetCurrentDefault();
++            loop.Quit();
++          }));
++      loop.Run();
++    }
++    storage_.reset();
++    if (runner) {
++      base::RunLoop loop;
++      runner->PostTask(FROM_HERE, loop.QuitClosure());
++      loop.Run();
++    }
++  }
++  mojo::Remote<blink::mojom::StorageArea> Area(
++      const std::string& origin = "isolated-app://game") {
++    mojo::Remote<blink::mojom::StorageArea> area;
++    storage_->BindStorageArea(
++        blink::StorageKey::CreateFromStringForTesting(origin),
++        area.BindNewPipeAndPassReceiver());
++    return area;
++  }
++  void Save(const std::string& value,
++            const std::string& origin = "isolated-app://game") {
++    base::test::TestFuture<bool> done;
++    auto area = Area(origin);
++    area->Put(Bytes("level"), Bytes(value), std::nullopt,
++              test::MakeStorageAreaSource(), done.GetCallback());
++    EXPECT_TRUE(done.Get());
++  }
++  std::string Load(const std::string& origin = "isolated-app://game") {
++    auto area = Area(origin);
++    const auto value = test::GetSync(area.get(), Bytes("level"));
++    return value ? std::string(value->begin(), value->end()) : "(none)";
++  }
++  // The file of the database that is held or damaged.
++  base::FilePath File() const {
++    return GetParam() ? leveldb_env::FindFile(folder_, FPL("LocalStorage"))
++                      : leveldb_env::FindFile(folder_, FPL("*.log"));
++  }
++  base::FilePath DatabasePath() const {
++    return GetParam() ? DomStorageDatabase::GetSqlitePath(
++                            StorageType::kLocalStorage, folder_)
++                      : DomStorageDatabase::GetLevelDbPath(
++                            StorageType::kLocalStorage, folder_);
++  }
++  base::FilePath Aside() const {
++    return leveldb_env::AsidePath(DatabasePath());
++  }
++
++  base::test::ScopedFeatureList features_;
++  std::unique_ptr<base::test::TaskEnvironment> task_environment_;
++  url::ScopedSchemeRegistryForTests schemes_;
++  base::ScopedTempDir temp_;
++  base::FilePath folder_;
++  bool not_kept_ = false;
++  std::unique_ptr<LocalStorageImpl> storage_;
++};
++
++INSTANTIATE_TEST_SUITE_P(,
++                         IgnisLocalStorageSavesTest,
++                         testing::Bool(),
++                         [](const testing::TestParamInfo<bool>& info) {
++                           return info.param ? "SQLite" : "LevelDB";
++                         });
++
++// Nothing repairs a SQLite file here. If a new version of Chromium makes SQLite
++// the format of new saves: first that, then this line.
++TEST(IgnisSavesFormatTest, NewSavesAreLevelDB) {
++  EXPECT_EQ(GetSqliteRolloutStage(/*in_memory=*/false),
++            DomStorageSqliteRolloutStage::kUseLevelDbForNewDatabases);
++}
++
++TEST_P(IgnisLocalStorageSavesTest, WaitsForHeldFile) {
++  Save("7");
++  Stop();
++  leveldb_env::HeldFile held(File());
++  held.ReleaseAfter(base::Milliseconds(700));
++  Start();
++  EXPECT_EQ(Load(), "7");
++  EXPECT_FALSE(not_kept_);
++  Save("8");
++  Stop();
++  Start();
++  EXPECT_EQ(Load(), "8");
++}
++
++TEST_P(IgnisLocalStorageSavesTest, LeavesHeldFileAlone) {
++  const auto timeout =
++      leveldb_env::HeldFileWait::SetTimeoutForTesting(base::Milliseconds(300));
++  Save("7");
++  Stop();
++  const auto before = leveldb_env::ReadFolder(folder_);
++  {
++    leveldb_env::HeldFile held(File());
++    Start();
++    EXPECT_EQ(Load(), "(none)");
++    EXPECT_TRUE(not_kept_);
++    Save("0");
++    EXPECT_EQ(Load(), "0");
++    Stop();
++  }
++  EXPECT_EQ(leveldb_env::ReadFolder(folder_), before);
++  Start();
++  EXPECT_EQ(Load(), "7");
++}
++
++TEST_P(IgnisLocalStorageSavesTest, KeepsDamagedData) {
++  Save("7");
++  Stop();
++  const base::FilePath file = File();
++  leveldb_env::DamageFile(file);
++  std::string damaged, kept;
++  ASSERT_TRUE(base::ReadFileToString(file, &damaged));
++  Start();
++  EXPECT_EQ(Load(), "(none)");
++  Save("8");
++  Stop();
++  // LevelDB repairs, and puts what it replaced into the folder "lost".
++  EXPECT_TRUE(base::ReadFileToString(
++      GetParam() ? Aside()
++                 : leveldb_env::AsidePath(
++                       DatabasePath().AppendASCII("lost").Append(
++                           file.BaseName())),
++      &kept));
++  EXPECT_EQ(kept, damaged);
++  Start();
++  EXPECT_EQ(Load(), "8");
++}
++
++// Saves of a newer browser, or of one that is not finished.
++TEST_P(IgnisLocalStorageSavesTest, KeepsUnknownVersion) {
++  Save("7");
++  PutVersionForTesting(*storage_->GetDatabaseForTesting(), 987897897);
++  Stop();
++  EXPECT_FALSE(base::PathExists(Aside()));
++  Start();
++  EXPECT_EQ(Load(), "(none)");
++  EXPECT_TRUE(base::PathExists(Aside()));
++  Save("8");
++  Stop();
++  Start();
++  EXPECT_EQ(Load(), "8");
++}
++
++TEST_P(IgnisLocalStorageSavesTest, FailedWritesDeleteNothing) {
++  Save("7");
++  Stop();
++  Start();
++  auto area = Area();
++  EXPECT_EQ(Load(), "7");
++  storage_->GetDatabaseForTesting()->database().PostTaskWithThisObject(
++      base::BindOnce([](DomStorageDatabase* database) {
++        database->MakeAllCommitsFailForTesting();
++      }));
++  for (int i = 0; i < 2 * kCommitErrorThreshold; ++i) {
++    base::test::TestFuture<bool> done;
++    area->Put(Bytes("level"), Bytes("new" + base::NumberToString(i)),
++              std::nullopt, test::MakeStorageAreaSource(), done.GetCallback());
++    EXPECT_TRUE(done.Get());
++    storage_->FlushStorageKeyForTesting(
++        blink::StorageKey::CreateFromStringForTesting("isolated-app://game"));
++  }
++  area.reset();
++  Stop();
++  EXPECT_TRUE(not_kept_);
++  EXPECT_FALSE(base::PathExists(Aside()));
++  Start();
++  EXPECT_EQ(Load(), "7");
++}
++
++TEST_P(IgnisLocalStorageSavesTest, StaysForYears) {
++  const std::vector<std::string> origins = {"isolated-app://game",
++                                            "https://web.page"};
++  for (const std::string& origin : origins) {
++    Save("7", origin);
++  }
++  Stop();  // Writes the times of today.
++  Start();
++  EXPECT_EQ(Load("https://another.page"), "(none)");  // Opens.
++  for (const std::string& origin : origins) {
++    DomStorageDatabase::Metadata metadata;
++    const base::Time then = base::Time::Now() - base::Days(4000);
++    metadata.map_metadata.push_back(
++        {.map_locator{blink::StorageKey::CreateFromStringForTesting(origin)},
++         .last_accessed{then},
++         .last_modified{then},
++         .total_size{1}});
++    PutMetadataSync(*storage_->GetDatabaseForTesting(), std::move(metadata));
++  }
++  Stop();
++  Start();
++  storage_->OverrideDeleteStaleStorageAreasDelayForTesting(base::Days(0));
++  base::HistogramTester histograms;
++  base::RunLoop opened;
++  storage_->SetDatabaseOpenCallbackForTesting(opened.QuitClosure());
++  storage_->GetUsage(base::DoNothing());  // Opens.
++  opened.Run();
++  EXPECT_TRUE(base::test::RunUntil([&] {
++    return histograms.GetBucketCount(
++               "LocalStorage.StaleStorageAreasDeletedOnStartupCount", 1) == 1;
++  }));
++  EXPECT_EQ(Load("https://web.page"), "(none)");
++  EXPECT_EQ(Load(), "7");
++}
++
++}  // namespace
++}  // namespace storage
+diff --git a/components/services/storage/dom_storage/leveldb/dom_storage_database_leveldb.cc b/components/services/storage/dom_storage/leveldb/dom_storage_database_leveldb.cc
+index 8a24cbca907e422e8899a06146af9c34b17f3931..cca730911e1e7ae5dbf74c21c47f9512e56b72d5 100644
+--- a/components/services/storage/dom_storage/leveldb/dom_storage_database_leveldb.cc
++++ b/components/services/storage/dom_storage/leveldb/dom_storage_database_leveldb.cc
+@@ -37,6 +37,7 @@
+ #include "components/services/storage/dom_storage/leveldb_status_helper.h"
+ #include "components/services/storage/filesystem_proxy_factory.h"
+ #include "third_party/leveldatabase/env_chromium.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "third_party/leveldatabase/leveldb_chrome.h"
+ #include "third_party/leveldatabase/src/include/leveldb/db.h"
+ #include "third_party/leveldatabase/src/include/leveldb/env.h"
+@@ -118,7 +119,11 @@ DomStorageDatabaseLevelDB::DomStorageDatabaseLevelDB(
+ }
+ 
+ DbStatus DomStorageDatabaseLevelDB::InitializeLevelDB() {
+-  leveldb::Status status = leveldb_env::OpenDB(options_, name_, &db_);
++  leveldb::Status status =
++      name_.empty()
++          ? leveldb_env::OpenDB(options_, name_, &db_)
++          : leveldb_env::KeptDB::Open(options_, name_,
++                                      leveldb_env::KeepData::kOpen, &db_);
+   return FromLevelDBStatus(status);
+ }
+ 
+@@ -173,6 +178,10 @@ DomStorageDatabaseLevelDB::Open(
+ // static
+ DbStatus DomStorageDatabaseLevelDB::Destroy(const base::FilePath& directory) {
+   leveldb_env::Options options = MakeOnDiskOptions();
++  if (leveldb_env::IsGameData(directory.AsUTF8Unsafe())) {
++    return FromLevelDBStatus(
++        leveldb_env::MoveAside(options.env, directory.AsUTF8Unsafe()));
++  }
+ 
+   // Remove the experimental tag file if one exists so `DestroyDB()` can clear
+   // the folder after removing LevelDB related files. The storage service is
+@@ -267,11 +276,11 @@ DbStatus DomStorageDatabaseLevelDB::RewriteDB() {
+   if (!db_) {
+     return DbStatus::IOError(kInvalidDatabaseMessage);
+   }
+-  leveldb::Status status = leveldb_env::RewriteDB(options_, name_, &db_);
+-  if (!status.ok()) {
+-    db_.reset();
++  if (name_.empty()) {
++    return DbStatus::OK();
+   }
+-  return FromLevelDBStatus(status);
++  return FromLevelDBStatus(
++      static_cast<leveldb_env::KeptDB*>(db_.get())->Rewrite());
+ }
+ 
+ bool DomStorageDatabaseLevelDB::ShouldFailAllCommitsForTesting() {
+@@ -327,7 +336,10 @@ DbStatus DomStorageDatabaseLevelDB::EnsureVersion(
+ bool DomStorageDatabaseLevelDB::OnMemoryDump(
+     const base::trace_event::MemoryDumpArgs&,
+     base::trace_event::ProcessMemoryDump* pmd) {
+-  auto* dump = leveldb_env::DBTracker::GetOrCreateAllocatorDump(pmd, db_.get());
++  auto* dump = leveldb_env::DBTracker::GetOrCreateAllocatorDump(
++      pmd, name_.empty() || !db_
++               ? db_.get()
++               : static_cast<leveldb_env::KeptDB*>(db_.get())->inner());
+   if (!dump) {
+     return true;
+   }
+diff --git a/components/services/storage/dom_storage/local_storage_impl.cc b/components/services/storage/dom_storage/local_storage_impl.cc
+index 84eb428ecb46587e09c3169053bbb266cd56af22..6202fedcb3eb9969ad7d9b1f05fc22f851ece810 100644
+--- a/components/services/storage/dom_storage/local_storage_impl.cc
++++ b/components/services/storage/dom_storage/local_storage_impl.cc
+@@ -34,6 +34,7 @@
+ #include "components/services/storage/dom_storage/storage_area_impl.h"
+ #include "storage/common/database/database_identifier.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ 
+ namespace storage {
+ namespace {
+@@ -718,6 +719,13 @@ void LocalStorageImpl::OnCommitResult(DbStatus status) {
+     return;
+   }
+ 
++  if (leveldb_env::IsGameData(storage_partition_directory_.AsUTF8Unsafe())) {
++    // The saves on the disk are not the reason why the disk takes no new ones.
++    // Only SQLite comes here, see leveldb_env::KeptDB.
++    leveldb_env::ReportNotKept(storage_partition_directory_);
++    return;
++  }
++
+   commit_error_count_++;
+   if (commit_error_count_ > kCommitErrorThreshold) {
+     if (tried_to_recover_from_commit_errors_) {
+@@ -778,6 +786,10 @@ void LocalStorageImpl::OnGotMetaDataToDeleteStaleStorageAreas(
+       continue;
+     }
+ 
++    if (storage_key.origin().scheme() == "isolated-app") {
++      continue;  // A save stays, however long the game was not played.
++    }
++
+     // Use the most recent last accessed time or last modified time.
+     base::Time accessed_or_modified_time;
+     if (usage_metadata.last_accessed && usage_metadata.last_modified) {
+diff --git a/components/services/storage/dom_storage/sqlite/sqlite_database_utils.cc b/components/services/storage/dom_storage/sqlite/sqlite_database_utils.cc
+index a99c75ee0b9f18dfff58133a517e5da1ac0c8e22..2ce0c1b3dc48cc63b5d6d4b21aec956591b62668 100644
+--- a/components/services/storage/dom_storage/sqlite/sqlite_database_utils.cc
++++ b/components/services/storage/dom_storage/sqlite/sqlite_database_utils.cc
+@@ -4,9 +4,14 @@
+ 
+ #include "components/services/storage/dom_storage/sqlite/sqlite_database_utils.h"
+ 
++#include "base/files/file.h"
++#include "components/services/storage/filesystem_proxy_factory.h"
++#include "components/services/storage/public/cpp/filesystem/filesystem_proxy.h"
+ #include "sql/database.h"
+ #include "sql/meta_table.h"
++#include "sql/sqlite_result_code_values.h"
+ #include "sql/transaction.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ 
+ namespace storage::sqlite {
+ namespace {
+@@ -19,6 +24,51 @@ sql::DatabaseOptions GetDatabaseOptions() {
+       .set_mmap_enabled(false);
+ }
+ 
++// Another program holds the file, or there is no right to it. That says nothing
++// about its contents.
++bool IsOnlyHeld(int sqlite_error_code) {
++  switch (static_cast<sql::SqliteResultCode>(sqlite_error_code & 0xff)) {
++    case sql::SqliteResultCode::kPermission:
++    case sql::SqliteResultCode::kBusy:
++    case sql::SqliteResultCode::kReadOnly:
++    case sql::SqliteResultCode::kIo:
++    case sql::SqliteResultCode::kFullDisk:
++    case sql::SqliteResultCode::kCantOpen:
++      return true;
++    default:
++      return false;
++  }
++}
++
++// Waits for a file that another program holds. If it stays held, the page goes
++// on with an empty database in memory, and the file is left as it is.
++bool OpenUnlessHeld(sql::Database& database,
++                    const base::FilePath& path,
++                    const sql::Database::ErrorCallback& error_callback) {
++  leveldb_env::HeldFileWait wait(path);
++  int error = 0;  // sql::Database forgets it when the file cannot be opened.
++  bool is_opened = false;
++  database.reset_error_callback();
++  database.set_error_callback(
++      base::BindRepeating([](int* error, int code, sql::Statement*) { *error = code; },
++                          base::Unretained(&error)));
++  while (!(is_opened = database.Open(path)) && IsOnlyHeld(error)) {
++    database.Close();
++    if (!wait.TryAgain()) {
++      is_opened = database.OpenInMemory();
++      break;
++    }
++  }
++  database.reset_error_callback();
++  if (error_callback) {
++    if (error) {
++      error_callback.Run(error, nullptr);
++    }
++    database.set_error_callback(error_callback);
++  }
++  return is_opened;
++}
++
+ }  // namespace
+ 
+ StatusOr<
+@@ -33,7 +83,7 @@ OpenDatabase(const base::FilePath& database_path,
+       GetDatabaseOptions(), std::move(database_tag));
+ 
+   if (!error_callback.is_null()) {
+-    database->set_error_callback(std::move(error_callback));
++    database->set_error_callback(error_callback);
+   }
+   // Open the database.
+   bool is_opened = false;
+@@ -42,7 +92,7 @@ OpenDatabase(const base::FilePath& database_path,
+     is_opened = database->OpenInMemory();
+   } else {
+     CHECK(database_path.IsAbsolute());
+-    is_opened = database->Open(database_path);
++    is_opened = OpenUnlessHeld(*database, database_path, error_callback);
+   }
+ 
+   if (!is_opened) {
+@@ -85,6 +135,19 @@ DbStatus DestroyDatabase(const base::FilePath& database_path) {
+   CHECK(!database_path.empty());
+   CHECK(database_path.IsAbsolute());
+ 
++  if (leveldb_env::IsGameData(database_path.AsUTF8Unsafe())) {
++    std::unique_ptr<FilesystemProxy> files = CreateFilesystemProxy();
++    for (const base::FilePath& path :
++         {database_path, sql::Database::WriteAheadLogPath(database_path)}) {
++      if (files->PathExists(path) &&
++          files->RenameFile(path, leveldb_env::AsidePath(path)) !=
++              base::File::FILE_OK) {
++        return DbStatus::IOError("rename failed");
++      }
++    }
++    return DbStatus::OK();
++  }
++
+   if (!sql::Database::Delete(database_path)) {
+     return DbStatus::IOError("delete failed");
+   }
+diff --git a/components/services/storage/public/mojom/storage_service.mojom b/components/services/storage/public/mojom/storage_service.mojom
+index c647f34f3e8862d9ffa8fe54561fd36dbb97ca2f..97862f266cc6aa77f1724c189a8b793b754bfc2c 100644
+--- a/components/services/storage/public/mojom/storage_service.mojom
++++ b/components/services/storage/public/mojom/storage_service.mojom
+@@ -18,6 +18,11 @@ const sandbox.mojom.Sandbox kStorageSandbox = sandbox.mojom.Sandbox.kUtility;
+ [EnableIfNot=is_chromeos|is_linux]
+ const sandbox.mojom.Sandbox kStorageSandbox = sandbox.mojom.Sandbox.kService;
+ 
++// Told when the saves of a game below `path` cannot be kept on the disk now.
++interface NotKeptObserver {
++  OnNotKept(mojo_base.mojom.FilePath path);
++};
++
+ // The main interface into the Storage Service. The browser maintains a single
+ // global connection to this interface.
+ [ServiceSandbox=kStorageSandbox]
+@@ -41,6 +46,8 @@ interface StorageService {
+   SetDataDirectory(
+       mojo_base.mojom.FilePath path, pending_remote<Directory> directory);
+ 
++  SetNotKeptObserver(pending_remote<NotKeptObserver> observer);
++
+   // Binds the main control interface for Session Storage associated with the
+   // given `path`.
+   //
+diff --git a/components/services/storage/storage_service_impl.cc b/components/services/storage/storage_service_impl.cc
+index ffe1ae56a976cc2f090dd1d4df4849b639e5f047..247504d664846cbad41ccb08032d7bb5f58bbdb9 100644
+--- a/components/services/storage/storage_service_impl.cc
++++ b/components/services/storage/storage_service_impl.cc
+@@ -17,9 +17,11 @@
+ #include "components/services/storage/sandboxed_vfs_delegate.h"
+ #include "components/services/storage/test_api_stubs.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/shared_remote.h"
+ #include "sql/database.h"
+ #include "sql/sandboxed_vfs.h"
+ #include "third_party/leveldatabase/env_chromium.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ 
+ namespace storage {
+ 
+@@ -108,6 +110,14 @@ void StorageServiceImpl::SetDataDirectory(
+ }
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
++void StorageServiceImpl::SetNotKeptObserver(
++    mojo::PendingRemote<mojom::NotKeptObserver> observer) {
++  leveldb_env::SetNotKeptCallback(base::BindRepeating(
++      [](const mojo::SharedRemote<mojom::NotKeptObserver>& observer,
++         const base::FilePath& path) { observer->OnNotKept(path); },
++      mojo::SharedRemote<mojom::NotKeptObserver>(std::move(observer))));
++}
++
+ void StorageServiceImpl::BindLocalStorageControl(
+     const std::optional<base::FilePath>& path,
+     mojo::PendingReceiver<mojom::LocalStorageControl> receiver) {
+diff --git a/components/services/storage/storage_service_impl.h b/components/services/storage/storage_service_impl.h
+index 3e64507a2a09a1b7865e3b2edcec2ca64ae9baa6..2b9baa5a2628ffafc206da6995717a4c8c65612a 100644
+--- a/components/services/storage/storage_service_impl.h
++++ b/components/services/storage/storage_service_impl.h
+@@ -48,6 +48,8 @@ class StorageServiceImpl : public mojom::StorageService {
+       const base::FilePath& path,
+       mojo::PendingRemote<mojom::Directory> directory) override;
+ #endif
++  void SetNotKeptObserver(
++      mojo::PendingRemote<mojom::NotKeptObserver> observer) override;
+   void BindLocalStorageControl(
+       const std::optional<base::FilePath>& path,
+       mojo::PendingReceiver<mojom::LocalStorageControl> receiver) override;
+diff --git a/content/browser/cache_storage/cache_storage.cc b/content/browser/cache_storage/cache_storage.cc
+index 02b0b0e789c1d0f52aef163f78e1d3f7693c43b3..88869f4f07b316a604bf368564dc43f419335f93 100644
+--- a/content/browser/cache_storage/cache_storage.cc
++++ b/content/browser/cache_storage/cache_storage.cc
+@@ -56,6 +56,8 @@
+ #include "storage/browser/quota/quota_manager_proxy.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+ #include "third_party/blink/public/mojom/quota/quota_types.mojom.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
++#include "third_party/leveldatabase/src/include/leveldb/env.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track_event_args.h"
+ 
+ using blink::mojom::CacheStorageError;
+@@ -361,6 +363,12 @@ class CacheStorage::SimpleCacheLoader : public CacheStorage::CacheLoader {
+                   BoolCallback callback) override {
+     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
++    if (index_is_unreadable_) {
++      // The caches that it names must not be forgotten.
++      std::move(callback).Run(false);
++      return;
++    }
++
+     // 1. Create the index file as a string. (WriteIndex)
+     // 2. Write the file to disk. (WriteIndexWriteToFileInPool)
+ 
+@@ -508,6 +516,12 @@ class CacheStorage::SimpleCacheLoader : public CacheStorage::CacheLoader {
+       cache_dirs->insert(cache.cache_dir());
+     }
+ 
++    if (protobuf_index.origin() == kUnreadableIndex) {
++      index_is_unreadable_ = true;
++      std::move(callback).Run(std::move(index));
++      return;
++    }
++
+     cache_task_runner_->PostTask(
+         FROM_HERE, base::BindOnce(&DeleteUnreferencedCachesInPool,
+                                   directory_path_, std::move(cache_dirs)));
+@@ -547,6 +561,24 @@ class CacheStorage::SimpleCacheLoader : public CacheStorage::CacheLoader {
+     }
+   }
+ 
++  // In place of an origin.
++  static constexpr char kUnreadableIndex[] = "unreadable";
++
++  // Without an index all caches count as unreferenced. Returns an empty one.
++  static proto::CacheStorageIndex PutCachesOfGameAside(
++      const base::FilePath& directory_path) {
++    proto::CacheStorageIndex index;
++    if (leveldb_env::IsGameData(directory_path.AsUTF8Unsafe()) &&
++        !base::IsDirectoryEmpty(directory_path) &&
++        (!leveldb_env::MoveAside(leveldb::Env::Default(),
++                                 directory_path.AsUTF8Unsafe())
++              .ok() ||
++         !base::CreateDirectory(directory_path))) {
++      index.set_origin(kUnreadableIndex);
++    }
++    return index;
++  }
++
+   // Runs on cache_task_runner_
+   static proto::CacheStorageIndex ReadAndMigrateIndexInPool(
+       const base::FilePath& directory_path,
+@@ -557,9 +589,17 @@ class CacheStorage::SimpleCacheLoader : public CacheStorage::CacheLoader {
+ 
+     proto::CacheStorageIndex index;
+     std::string body;
+-    if (!base::ReadFileToString(index_path, &body) ||
+-        !index.ParseFromString(body)) {
+-      return proto::CacheStorageIndex();
++    leveldb_env::HeldFileWait wait(index_path);
++    while (!base::ReadFileToString(index_path, &body) &&
++           base::PathExists(index_path)) {
++      // Another program holds it: not a reason to delete the caches.
++      if (!wait.TryAgain()) {
++        index.set_origin(kUnreadableIndex);
++        return index;
++      }
++    }
++    if (body.empty() || !index.ParseFromString(body)) {
++      return PutCachesOfGameAside(directory_path);
+     }
+     body.clear();
+ 
+@@ -583,7 +623,7 @@ class CacheStorage::SimpleCacheLoader : public CacheStorage::CacheLoader {
+         // in a bad state. Return an empty index so that the `CacheStorage` can
+         // start fresh. The unreferenced caches will be discarded later in
+         // initialization.
+-        return proto::CacheStorageIndex();
++        return PutCachesOfGameAside(directory_path);
+       }
+       if (cache.has_size()) {
+         base::FilePath cache_dir =
+@@ -622,6 +662,7 @@ class CacheStorage::SimpleCacheLoader : public CacheStorage::CacheLoader {
+   }
+ 
+   const base::FilePath directory_path_;
++  bool index_is_unreadable_ = false;
+   std::map<std::u16string, std::string> cache_name_to_cache_dir_;
+   std::map<CacheStorageCache*, std::string> doomed_cache_to_path_;
+ 
+diff --git a/content/browser/ignis_saves_unittest.cc b/content/browser/ignis_saves_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..922993fddc7c14a228d758a2cfac59e570aad140
+--- /dev/null
++++ b/content/browser/ignis_saves_unittest.cc
+@@ -0,0 +1,313 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The saves that a game makes with IndexedDB, and the clean-up of the storage
++// folders at the start of the browser.
++
++#include <memory>
++#include <string>
++#include <unordered_set>
++#include <utility>
++
++#include "base/files/file_util.h"
++#include "base/run_loop.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/test/bind.h"
++#include "base/test/gmock_callback_support.h"
++#include "content/browser/indexed_db/indexed_db_context_impl.h"
++#include "content/browser/indexed_db/indexed_db_data_format_version.h"
++#include "content/browser/indexed_db/indexed_db_test_base.h"
++#include "content/browser/indexed_db/instance/bucket_context.h"
++#include "content/browser/indexed_db/mock_mojo_indexed_db_database_callbacks.h"
++#include "content/browser/indexed_db/mock_mojo_indexed_db_factory_client.h"
++#include "content/browser/indexed_db/status.h"
++#include "content/browser/storage_partition_impl_map.h"
++#include "content/public/browser/browsing_data_filter_builder.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/storage_partition_config.h"
++#include "content/public/test/browser_task_environment.h"
++#include "content/public/test/test_browser_context.h"
++#include "mojo/public/cpp/bindings/associated_remote.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "third_party/leveldatabase/ignis_held_file_for_testing.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
++
++#define FPL FILE_PATH_LITERAL
++
++namespace content::indexed_db {
++namespace {
++
++using leveldb_env::FindFile;
++using leveldb_env::HeldFile;
++using leveldb_env::ReadFolder;
++using testing::_;
++
++class IgnisIndexedDBSavesTest : public IndexedDBTestBase {
++ public:
++  explicit IgnisIndexedDBSavesTest(bool use_default_buckets = true)
++      : IndexedDBTestBase(use_default_buckets, /*use_sqlite=*/false) {}
++
++  void SetUp() override {
++    IndexedDBTestBase::SetUp();
++    folder_ = temp_dir_.GetPath()
++                  .AppendASCII("Storage")
++                  .AppendASCII("ext")
++                  .AppendASCII("iTestGameAbcdefg")
++                  .AppendASCII("def")
++                  .AppendASCII("IndexedDB");
++    ASSERT_TRUE(base::CreateDirectory(folder_));
++    mojo::PendingRemote<storage::mojom::BlobStorageContext> blobs;
++    blob_storage_context_.Clone(blobs.InitWithNewPipeAndPassReceiver());
++    mojo::PendingRemote<storage::mojom::FileSystemAccessContext> files;
++    file_system_access_context_.Clone(files.InitWithNewPipeAndPassReceiver());
++    context_ = std::make_unique<IndexedDBContextImpl>(
++        folder_, quota_manager_proxy_.get(), std::move(blobs), std::move(files),
++        base::SequencedTaskRunner::GetCurrentDefault(),
++        CreateAlwaysActiveClientStateCheckerForTesting());
++    RunPostedTasks();
++    bucket_ = GetOrCreateBucket(GetTestStorageKey());
++    leveldb_env::SetNotKeptCallback(base::BindLambdaForTesting(
++        [this](const base::FilePath&) { not_kept_ = true; }));
++  }
++  void TearDown() override {
++    Close();
++    leveldb_env::SetNotKeptCallback({});
++    IndexedDBTestBase::TearDown();
++  }
++
++ protected:
++  enum Result { kOpened, kCreated, kFailed };
++
++  // Opens version 1 of the database `name`; makes it if it is not there.
++  Result Open(const std::u16string& name) {
++    mojo::Remote<blink::mojom::IDBFactory> factory;
++    BindFactory(factory.BindNewPipeAndPassReceiver(), bucket_);
++    testing::NiceMock<MockMojoFactoryClient> client;
++    testing::NiceMock<MockMojoDatabaseCallbacks> callbacks;
++    mojo::AssociatedRemote<blink::mojom::IDBTransaction> transaction;
++    Result result = kOpened;
++    base::RunLoop loop;
++    ON_CALL(client, MockedUpgradeNeeded)
++        .WillByDefault(
++            [&](mojo::PendingAssociatedRemote<blink::mojom::IDBDatabase>* made,
++                auto&&...) {
++              result = kCreated;
++              database_.Bind(std::move(*made));
++              transaction->Commit(0);
++            });
++    ON_CALL(client, MockedOpenSuccess)
++        .WillByDefault(
++            [&](mojo::PendingAssociatedRemote<blink::mojom::IDBDatabase>* opened,
++                auto&&...) {
++              if (opened->is_valid()) {
++                database_.Bind(std::move(*opened));
++              }
++              loop.Quit();
++            });
++    ON_CALL(client, Error).WillByDefault([&](auto&&...) {
++      result = kFailed;
++      loop.Quit();
++    });
++    factory->Open(client.CreateInterfacePtrAndBind(),
++                  callbacks.CreateInterfacePtrAndBind(), name, /*version=*/1,
++                  transaction.BindNewEndpointAndPassReceiver(),
++                  /*transaction_id=*/++transaction_id_, /*priority=*/0,
++                  /*shared_connection_id=*/std::nullopt);
++    loop.Run();
++    return result;
++  }
++  // Closes the files.
++  void Close() {
++    if (database_) {
++      GetBucketContext(bucket_.id)->ForceClose(/*doom=*/false);
++      database_.reset();
++    }
++    RunPostedTasks();
++  }
++  base::FilePath Folder() {
++    return GetFilePathForTesting(bucket_.ToBucketLocator());
++  }
++
++  // Keeps the bucket open.
++  mojo::AssociatedRemote<blink::mojom::IDBDatabase> database_;
++  base::FilePath folder_;
++  storage::BucketInfo bucket_;
++  int64_t transaction_id_ = 0;
++  bool not_kept_ = false;
++};
++
++TEST_F(IgnisIndexedDBSavesTest, WaitsForHeldFile) {
++  ASSERT_EQ(Open(u"saves"), kCreated);
++  Close();
++  for (const auto* pattern : {FPL("CURRENT"), FPL("MANIFEST-*"), FPL("*.log")}) {
++    SCOPED_TRACE(base::FilePath(pattern));
++    HeldFile held(FindFile(Folder(), pattern));
++    held.ReleaseAfter(base::Milliseconds(400));
++    EXPECT_EQ(Open(u"saves"), kOpened);
++    Close();
++  }
++  EXPECT_FALSE(not_kept_);
++}
++
++TEST_F(IgnisIndexedDBSavesTest, LeavesHeldFileAlone) {
++  const auto timeout =
++      leveldb_env::HeldFileWait::SetTimeoutForTesting(base::Milliseconds(200));
++  ASSERT_EQ(Open(u"saves"), kCreated);
++  Close();
++  const auto before = ReadFolder(folder_);
++  for (const auto* pattern : {FPL("CURRENT"), FPL("MANIFEST-*"), FPL("*.log")}) {
++    SCOPED_TRACE(base::FilePath(pattern));
++    not_kept_ = false;
++    {
++      HeldFile held(FindFile(Folder(), pattern));
++      // The game gets an error, not an empty database.
++      EXPECT_EQ(Open(u"saves"), kFailed);
++      EXPECT_EQ(Open(u"saves"), kFailed);
++    }
++    EXPECT_TRUE(not_kept_);
++    EXPECT_EQ(ReadFolder(folder_), before);
++  }
++  EXPECT_EQ(Open(u"saves"), kOpened);
++}
++
++TEST_F(IgnisIndexedDBSavesTest, RepairsDamage) {
++  ASSERT_EQ(Open(u"saves"), kCreated);
++  Close();
++  for (const auto* pattern : {FPL("CURRENT"), FPL("MANIFEST-*")}) {
++    SCOPED_TRACE(base::FilePath(pattern));
++    ASSERT_TRUE(base::DeleteFile(FindFile(Folder(), pattern)));
++    EXPECT_EQ(Open(u"saves"), kOpened);
++    Close();
++  }
++  EXPECT_FALSE(base::PathExists(leveldb_env::AsidePath(Folder())));
++}
++
++// Found while the game plays: repaired at the next opening. Found again at
++// once: put aside.
++TEST_F(IgnisIndexedDBSavesTest, DamageWhilePlaying) {
++  const base::FilePath aside = leveldb_env::AsidePath(Folder());
++  ASSERT_EQ(Open(u"saves"), kCreated);
++  GetBucketContext(bucket_.id)
++      ->OnDatabaseError(nullptr, Status::Corruption("testing"), {});
++  database_.reset();
++  RunPostedTasks();
++  EXPECT_EQ(Open(u"saves"), kOpened);
++  EXPECT_FALSE(base::PathExists(aside));
++  GetBucketContext(bucket_.id)
++      ->OnDatabaseError(nullptr, Status::Corruption("testing"), {});
++  database_.reset();
++  RunPostedTasks();
++  EXPECT_EQ(Open(u"saves"), kCreated);
++  EXPECT_TRUE(base::PathExists(aside));
++  // The game deletes its saves: no copy stays.
++  base::RunLoop loop;
++  context_->DeleteBucketData(
++      bucket_.ToBucketLocator(),
++      base::IgnoreArgs<blink::mojom::QuotaStatusCode>(loop.QuitClosure()));
++  loop.Run();
++  database_.reset();
++  EXPECT_FALSE(base::PathExists(Folder()));
++  EXPECT_FALSE(base::PathExists(aside));
++}
++
++TEST_F(IgnisIndexedDBSavesTest, KeepsUnknownVersion) {
++  {
++    base::AutoReset<IndexedDBDataFormatVersion> version(
++        &IndexedDBDataFormatVersion::GetMutableCurrentForTesting(),
++        IndexedDBDataFormatVersion(99, 99));
++    ASSERT_EQ(Open(u"saves"), kCreated);
++    Close();
++  }
++  EXPECT_EQ(Open(u"saves"), kCreated);
++  EXPECT_TRUE(base::PathExists(leveldb_env::AsidePath(Folder())));
++}
++
++// What lies beside the database in the folder of a bucket is deleted at each
++// opening.
++class IgnisIndexedDBBucketSavesTest : public IgnisIndexedDBSavesTest {
++ public:
++  IgnisIndexedDBBucketSavesTest()
++      : IgnisIndexedDBSavesTest(/*use_default_buckets=*/false) {}
++};
++
++TEST_F(IgnisIndexedDBBucketSavesTest, KeepsCopy) {
++  const base::FilePath aside = leveldb_env::AsidePath(Folder());
++  ASSERT_EQ(Open(u"saves"), kCreated);
++  Close();
++  ASSERT_TRUE(base::Move(Folder(), aside));
++  EXPECT_EQ(Open(u"saves"), kCreated);
++  Close();
++  EXPECT_EQ(Open(u"saves"), kOpened);
++  EXPECT_TRUE(base::PathExists(aside.AppendASCII("CURRENT")));
++}
++
++}  // namespace
++}  // namespace content::indexed_db
++
++namespace content {
++namespace {
++
++// The list of apps can be lost; then no folder of a game is active.
++TEST(IgnisStorageFolderTest, OnlyRemovedGamesAreCleanedUp) {
++  BrowserTaskEnvironment task_environment;
++  TestBrowserContext browser_context;
++  StoragePartitionImplMap map(&browser_context);
++  const auto folder = [&](const std::string& domain) {
++    const base::FilePath path = browser_context.GetPath()
++                                    .AppendASCII("Storage")
++                                    .AppendASCII("ext")
++                                    .AppendASCII(domain)
++                                    .AppendASCII("def");
++    EXPECT_TRUE(base::CreateDirectory(path));
++    return path;
++  };
++  const base::FilePath game = folder("iTestGameAbcdefg");
++  const base::FilePath removed = folder("iRemovedGameAbcd");
++  const base::FilePath extension = folder("abcdefghijklmnopabcdefghijklmnop");
++  leveldb_env::MarkGameAsRemoved(removed);
++  base::RunLoop loop;
++  map.GarbageCollect(std::unordered_set<base::FilePath>(), loop.QuitClosure());
++  loop.Run();
++  task_environment.RunUntilIdle();
++  EXPECT_TRUE(base::PathExists(game));
++  EXPECT_FALSE(base::PathExists(removed));
++  EXPECT_FALSE(base::PathExists(extension));
++}
++
++// "Clear browsing data" and the removal of a game take the copies along; the
++// data of the last hour, or of one origin, does not say which copy is meant.
++TEST(IgnisStorageFolderTest, ClearingEverythingClearsCopies) {
++  BrowserTaskEnvironment task_environment;
++  TestBrowserContext browser_context;
++  StoragePartition* const partition =
++      browser_context.GetStoragePartition(StoragePartitionConfig::Create(
++          &browser_context, "iTestGameAbcdefg", "", /*in_memory=*/false));
++  const base::FilePath copy = partition->GetPath()
++                                  .AppendASCII("Local Storage")
++                                  .AppendASCII("leveldb.damaged");
++  ASSERT_TRUE(base::CreateDirectory(copy));
++  const auto clear = [&](base::Time begin) {
++    base::RunLoop loop;
++    auto everything = BrowsingDataFilterBuilder::Create(
++        BrowsingDataFilterBuilder::Mode::kPreserve);
++    partition->ClearData(StoragePartition::REMOVE_DATA_MASK_LOCAL_STORAGE,
++                         everything.get(),
++                         StoragePartition::StorageKeyPolicyMatcherFunction(),
++                         /*cookie_deletion_filter=*/nullptr,
++                         /*perform_storage_cleanup=*/false, begin,
++                         base::Time::Max(), loop.QuitClosure());
++    loop.Run();
++    task_environment.RunUntilIdle();
++  };
++  clear(base::Time::Now() - base::Hours(1));
++  EXPECT_TRUE(base::PathExists(copy));
++  clear(base::Time());
++  EXPECT_FALSE(base::PathExists(copy));
++}
++
++}  // namespace
++}  // namespace content
+diff --git a/content/browser/indexed_db/indexed_db_context_impl.cc b/content/browser/indexed_db/indexed_db_context_impl.cc
+index 6061985b5fe1fec7cdf4b4f636fc5d12f4a818f9..974cf4d24e78e220b089dfa8539156066d6e6c31 100644
+--- a/content/browser/indexed_db/indexed_db_context_impl.cc
++++ b/content/browser/indexed_db/indexed_db_context_impl.cc
+@@ -70,6 +70,7 @@
+ #include "storage/common/database/database_identifier.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+ #include "third_party/blink/public/mojom/indexeddb/indexeddb.mojom.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "third_party/zlib/google/zip.h"
+ #include "url/origin.h"
+ 
+@@ -829,7 +830,10 @@ std::vector<base::FilePath> IndexedDBContextImpl::GetStoragePaths(
+   if (ShouldUseLegacyFilePath(bucket_locator)) {
+     return {GetLevelDBPath(data_path, bucket_locator),
+             GetBlobStorePath(data_path, bucket_locator),
+-            GetSqlitePath(data_path, bucket_locator)};
++            GetSqlitePath(data_path, bucket_locator),
++            leveldb_env::AsidePath(GetLevelDBPath(data_path, bucket_locator)),
++            leveldb_env::AsidePath(
++                GetBlobStorePath(data_path, bucket_locator))};
+   }
+   return {data_path};
+ }
+diff --git a/content/browser/indexed_db/instance/bucket_context.cc b/content/browser/indexed_db/instance/bucket_context.cc
+index c66317433a09d3739b12d112226fbf3de5303b31..b71a78cc2b616bd11a0982eae6e4adba41dd9d4a 100644
+--- a/content/browser/indexed_db/instance/bucket_context.cc
++++ b/content/browser/indexed_db/instance/bucket_context.cc
+@@ -74,6 +74,7 @@
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "storage/browser/quota/quota_manager_proxy.h"
+ #include "third_party/abseil-cpp/absl/strings/str_format.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "url/origin.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -444,6 +445,10 @@ void BucketContext::DoForceClose(bool doom, const std::string& message) {
+           data_path_.Append(GetLevelDBFileName(bucket_locator())));
+       delete_success &= base::DeletePathRecursively(
+           data_path_.Append(GetBlobStoreFileName(bucket_locator())));
++      delete_success &= base::DeletePathRecursively(leveldb_env::AsidePath(
++          data_path_.Append(GetLevelDBFileName(bucket_locator()))));
++      delete_success &= base::DeletePathRecursively(leveldb_env::AsidePath(
++          data_path_.Append(GetBlobStoreFileName(bucket_locator()))));
+     }
+   } else {
+     delete_success = base::DeletePathRecursively(data_path_);
+@@ -1235,7 +1240,9 @@ BucketContext::InitBackingStore(bool create_if_missing) {
+                                         /*recursive=*/false,
+                                         base::FileEnumerator::NAMES_ONLY);
+         enumerator.ForEach([&](const base::FilePath& path) {
+-          if (path != leveldb_database_path && path != leveldb_blob_path) {
++          if (path != leveldb_database_path && path != leveldb_blob_path &&
++              path != leveldb_env::AsidePath(leveldb_database_path) &&
++              path != leveldb_env::AsidePath(leveldb_blob_path)) {
+             base::DeletePathRecursively(path);
+           }
+         });
+@@ -1314,11 +1321,15 @@ BucketContext::InitBackingStore(bool create_if_missing) {
+     std::unique_ptr<BackingStore> backing_store;
+     bool disk_full = false;
+     Status status, first_try_status;
++    const bool is_game = leveldb_env::IsGameData(data_path_.AsUTF8Unsafe());
+     const bool skip_create_on_data_loss =
+-        sqlite_rollout_stage_ == SqliteRolloutStage::kUseLevelDbAsControl ||
+-        sqlite_rollout_stage_ == SqliteRolloutStage::kUseSqliteForNewStores ||
+-        sqlite_rollout_stage_ == SqliteRolloutStage::kMigrateDataToSqliteGentle;
+-    constexpr static const int kNumOpenTries = 2;
++        !is_game &&
++        (sqlite_rollout_stage_ == SqliteRolloutStage::kUseLevelDbAsControl ||
++         sqlite_rollout_stage_ == SqliteRolloutStage::kUseSqliteForNewStores ||
++         sqlite_rollout_stage_ ==
++             SqliteRolloutStage::kMigrateDataToSqliteGentle);
++    // For a game: open, repair, put aside.
++    const int kNumOpenTries = is_game ? 3 : 2;
+     for (int i = 0; i < kNumOpenTries; ++i) {
+       const bool is_first_attempt = i == 0;
+       std::tie(backing_store, status, data_loss_info, disk_full) =
+diff --git a/content/browser/indexed_db/instance/leveldb/backing_store.cc b/content/browser/indexed_db/instance/leveldb/backing_store.cc
+index e3a6e738469fbc54b7948910688058bd88631ac9..2627d338e426d281c471e6504b1a07e734a1fa74 100644
+--- a/content/browser/indexed_db/instance/leveldb/backing_store.cc
++++ b/content/browser/indexed_db/instance/leveldb/backing_store.cc
+@@ -88,6 +88,7 @@
+ #include "third_party/blink/public/mojom/blob/blob.mojom.h"
+ #include "third_party/blink/public/mojom/indexeddb/indexeddb.mojom-shared.h"
+ #include "third_party/leveldatabase/env_chromium.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "third_party/leveldatabase/leveldb_chrome.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
+ 
+@@ -185,7 +186,8 @@ std::tuple<scoped_refptr<LevelDBState>,
+            /* is_disk_full= */ bool>
+ CreateLevelDBState(const base::FilePath& file_name,
+                    bool create_if_missing,
+-                   const std::string& in_memory_name) {
++                   const std::string& in_memory_name,
++                   leveldb_env::KeepData first_step) {
+   leveldb_env::Options options = GetLevelDBOptions();
+   if (file_name.empty()) {
+     if (!create_if_missing) {
+@@ -217,8 +219,8 @@ CreateLevelDBState(const base::FilePath& file_name,
+       base::SysInfo::AmountOfTotalDiskSpace(file_name).value_or(-1));
+   options.create_if_missing = create_if_missing;
+   std::unique_ptr<leveldb::DB> db;
+-  leveldb::Status ldb_status =
+-      leveldb_env::OpenDB(options, file_name.AsUTF8Unsafe(), &db);
++  leveldb::Status ldb_status = leveldb_env::OpenDBKeepingData(
++      options, file_name.AsUTF8Unsafe(), &db, first_step);
+   if (!ldb_status.ok()) [[unlikely]] {
+     if (!create_if_missing && ldb_status.IsInvalidArgument()) {
+       return {nullptr, leveldb::Status::NotFound("", ""), false};
+@@ -309,6 +311,16 @@ Status GetDBSizeFromEnv(leveldb::Env* env,
+   return s;
+ }
+ 
++// The database of a game, after a damage that was found when it was open.
++leveldb_env::KeepData FirstStepAfterCorruption(const base::FilePath& path) {
++  // A repair moves files to "lost". If there was one just now, it did not help.
++  base::File::Info lost;
++  return base::GetFileInfo(path.AppendASCII("lost"), &lost) &&
++                 base::Time::Now() - lost.last_modified < base::Hours(1)
++             ? leveldb_env::KeepData::kReplace
++             : leveldb_env::KeepData::kRepair;
++}
++
+ Status DestroyDatabase(const base::FilePath file_path) {
+   return Status(
+       leveldb::DestroyDB(file_path.AsUTF8Unsafe(), GetLevelDBOptions()));
+@@ -1184,7 +1196,9 @@ Status BackingStore::Initialize(bool clean_active_journal) {
+         PutInt(write_batch.get(), data_version_key, db_data_version.Encode());
+     // If a blob directory already exists for this database, blow it away.  It's
+     // leftover from a partially-purged previous generation of data.
+-    if (!in_memory() && !base::DeletePathRecursively(blob_path_)) {
++    if (!in_memory() && !leveldb_env::MoveAside(GetLevelDBOptions().env,
++                                                blob_path_.AsUTF8Unsafe())
++                             .ok()) {
+       INTERNAL_WRITE_ERROR(SET_UP_METADATA);
+       return Status::IOError("Failed to remove blob directory.");
+     }
+@@ -1495,6 +1509,7 @@ BackingStore::DoOpenAndVerify(BucketContext& bucket_context,
+   bool in_memory = data_directory.empty();
+   Status status;
+   IndexedDBDataLossInfo data_loss_info;
++  leveldb_env::KeepData first_step = leveldb_env::KeepData::kOpen;
+   if (!in_memory && create_if_missing) {
+     // Check for previous corruption, and if found then try to delete the
+     // database.
+@@ -1516,7 +1531,11 @@ BackingStore::DoOpenAndVerify(BucketContext& bucket_context,
+       }
+       // This is a special case where we want to make sure the database is
+       // deleted, so we try to delete again.
+-      status = DestroyDatabase(database_path);
++      if (leveldb_env::IsGameData(database_path.AsUTF8Unsafe())) {
++        first_step = FirstStepAfterCorruption(database_path);
++      } else {
++        status = DestroyDatabase(database_path);
++      }
+       if (!status.ok()) [[unlikely]] {
+         LOG(ERROR) << "Unable to delete backing store: " << status.ToString();
+         return {nullptr, status, data_loss_info, /*is_disk_full=*/false};
+@@ -1533,7 +1552,8 @@ BackingStore::DoOpenAndVerify(BucketContext& bucket_context,
+     std::tie(database_state, ldb_status, is_disk_full) = CreateLevelDBState(
+         database_path, create_if_missing,
+         base::StringPrintf("indexedDB-bucket-%" PRId64,
+-                           bucket_context.bucket_info().id.GetUnsafeValue()));
++                           bucket_context.bucket_info().id.GetUnsafeValue()),
++        first_step);
+     if (!ldb_status.ok()) [[unlikely]] {
+       if (!ldb_status.IsNotFound()) {
+         ReportLevelDBError("WebCore.IndexedDB.LevelDBOpenErrors", ldb_status);
+@@ -1684,6 +1704,9 @@ void BackingStore::HandleCorruption(
+     const storage::BucketLocator& bucket_locator,
+     const std::string& message) {
+   RecordCorruptionInfo(path_base, bucket_locator, message);
++  if (leveldb_env::IsGameData(path_base.AsUTF8Unsafe())) {
++    return;  // DoOpenAndVerify() repairs it, or puts it aside.
++  }
+   // Note: DestroyDatabase only deletes LevelDB files, leaving all others,
+   //       so our corruption info file will remain.
+   //       The blob directory will be deleted when the database is recreated
+diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
+index 3255bca5c0626bc795315c780f2a5ef089ebcb63..ebc51deadfc7ed6726ddcfd0d97241903e20f2a7 100644
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -168,6 +168,7 @@
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+ #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom-shared.h"
+ #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "url/scheme_host_port.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -233,6 +234,16 @@ void BindStorageServiceFilesystemImpl(
+ }
+ #endif
+ 
++#if !BUILDFLAG(IS_ANDROID)
++// The databases of localStorage lie in the storage service.
++class NotKeptObserverImpl : public storage::mojom::NotKeptObserver {
++ public:
++  void OnNotKept(const base::FilePath& path) override {
++    leveldb_env::ReportNotKept(path);
++  }
++};
++#endif
++
+ mojo::Remote<storage::mojom::StorageService>& GetStorageServiceRemote() {
+   mojo::Remote<storage::mojom::StorageService>& remote =
+       GetStorageServiceRemoteStorage();
+@@ -268,6 +279,11 @@ mojo::Remote<storage::mojom::StorageService>& GetStorageServiceRemote() {
+                          &BindStorageServiceFilesystemImpl, sandboxed_data_dir,
+                          directory.InitWithNewPipeAndPassReceiver()));
+       remote->SetDataDirectory(sandboxed_data_dir, std::move(directory));
++
++      mojo::PendingRemote<storage::mojom::NotKeptObserver> not_kept;
++      mojo::MakeSelfOwnedReceiver(std::make_unique<NotKeptObserverImpl>(),
++                                  not_kept.InitWithNewPipeAndPassReceiver());
++      remote->SetNotKeptObserver(std::move(not_kept));
+     } else
+ #endif  // !BUILDFLAG(IS_ANDROID)
+     {
+@@ -1439,8 +1455,12 @@ void StoragePartitionImpl::Initialize(
+     // the callback in the case that the storage notification service is already
+     // destructed.
+     quota_manager_->SetStoragePressureCallback(
+-        storage_notification_service
+-            ->CreateThreadSafePressureNotificationCallback());
++        leveldb_env::IsGameData(partition_path_.AsUTF8Unsafe())
++            // "Choose sites to clear" would lead to the saves of the game.
++            ? base::IgnoreArgs<const blink::StorageKey&>(base::BindRepeating(
++                  &leveldb_env::ReportNotKept, partition_path_))
++            : storage_notification_service
++                  ->CreateThreadSafePressureNotificationCallback());
+   }
+ 
+   // Each consumer is responsible for registering its QuotaClient during
+@@ -2916,6 +2936,14 @@ void StoragePartitionImpl::ClearDataImpl(
+       filter_builder ? filter_builder->BuildStorageKeyFilter()
+                      : StorageKeyMatcherFunction();
+ 
++  if ((remove_mask & REMOVE_DATA_MASK_LOCAL_STORAGE) && begin.is_null() &&
++      filter_builder && filter_builder->MatchesAllOriginsAndDomains()) {
++    // The damaged saves of a game that were put aside go with the others.
++    base::ThreadPool::PostTask(
++        FROM_HERE, {base::MayBlock()},
++        base::BindOnce(&leveldb_env::DeleteAsides, GetPath()));
++  }
++
+   for (auto& observer : data_removal_observers_) {
+     auto filter = CreateGenericStorageKeyMatcher(
+         storage_key, storage_key_matcher, storage_key_policy_matcher,
+diff --git a/content/browser/storage_partition_impl_map.cc b/content/browser/storage_partition_impl_map.cc
+index 4f88253a23dcb017c1487e30ce46ac2f9c66d525..a59918e55f26e4f3a85909a807ddf749df12781d 100644
+--- a/content/browser/storage_partition_impl_map.cc
++++ b/content/browser/storage_partition_impl_map.cc
+@@ -48,6 +48,7 @@
+ #include "services/network/public/cpp/features.h"
+ #include "storage/browser/blob/blob_storage_context.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ 
+ namespace content {
+ 
+@@ -295,7 +296,9 @@ void BlockingGarbageCollect(
+   }
+   for (base::FilePath path = enumerator.Next(); !path.empty();
+        path = enumerator.Next()) {
+-    if (!active_paths.contains(path) && path != trash_directory) {
++    if (path != trash_directory &&
++        leveldb_env::MayDeleteStorageFolder(path,
++                                            active_paths.contains(path))) {
+       // Since |trash_directory| is unique for each run of this function there
+       // can be no colllisions on the move.
+       base::Move(path, trash_directory.Append(path.BaseName()));
+diff --git a/content/browser/storage_partition_impl_map_unittest.cc b/content/browser/storage_partition_impl_map_unittest.cc
+index e393b5aa7f79aca74c3ce6db32c2b50b51d5c99f..5fc65623edbdb7fe1b792359f7711e205582e2af 100644
+--- a/content/browser/storage_partition_impl_map_unittest.cc
++++ b/content/browser/storage_partition_impl_map_unittest.cc
+@@ -38,7 +38,7 @@ TEST(StoragePartitionImplMapTest, GarbageCollect) {
+ 
+   base::FilePath inactive_path = browser_context.GetPath().Append(
+       StoragePartitionImplMap::GetStoragePartitionPath(
+-          "inactive", std::string()));
++          "unused", std::string()));  // "i…" would be a game.
+   ASSERT_TRUE(base::CreateDirectory(inactive_path));
+ 
+   base::RunLoop run_loop;
+diff --git a/content/test/BUILD.gn b/content/test/BUILD.gn
+index 3348c6e2aab557d6464af3d77ccd45f278c34655..d04fd6612a3905d6b7556bf5a627638d497eedbf 100644
+--- a/content/test/BUILD.gn
++++ b/content/test/BUILD.gn
+@@ -2972,6 +2972,7 @@ test("content_unittests") {
+     "../browser/speech/tts_controller_unittest.cc",
+     "../browser/startup_task_runner_unittest.cc",
+     "../browser/storage_partition_config_unittest.cc",
++    "../browser/ignis_saves_unittest.cc",
+     "../browser/storage_partition_impl_map_unittest.cc",
+     "../browser/storage_partition_impl_unittest.cc",
+     "../browser/tracing/traces_internals/traces_internals_handler_unittest.cc",
+diff --git a/storage/browser/BUILD.gn b/storage/browser/BUILD.gn
+index ee111c474edad1209d2f5f74cebb64cc3d04f280..8c23f8966793442c322c9652ce931ba2d52b07de 100644
+--- a/storage/browser/BUILD.gn
++++ b/storage/browser/BUILD.gn
+@@ -309,6 +309,7 @@ source_set("unittests") {
+     "file_system/sandbox_file_system_backend_delegate_unittest.cc",
+     "file_system/sandbox_file_system_backend_unittest.cc",
+     "file_system/sandbox_origin_database_unittest.cc",
++    "ignis_saves_unittest.cc",
+     "quota/quota_database_migrations_unittest.cc",
+     "quota/quota_database_unittest.cc",
+     "quota/quota_manager_proxy_unittest.cc",
+diff --git a/storage/browser/file_system/obfuscated_file_util.cc b/storage/browser/file_system/obfuscated_file_util.cc
+index 1bc9829e6495b963f4c82095f087b14092e1a484..9326d6cc794cc7d8f4519385948276dbac651ceb 100644
+--- a/storage/browser/file_system/obfuscated_file_util.cc
++++ b/storage/browser/file_system/obfuscated_file_util.cc
+@@ -40,6 +40,7 @@
+ #include "storage/common/file_system/file_system_types.h"
+ #include "storage/common/file_system/file_system_util.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "third_party/leveldatabase/leveldb_chrome.h"
+ #include "url/gurl.h"
+ 
+@@ -497,8 +498,12 @@ base::File::Error ObfuscatedFileUtil::GetFileInfo(
+   if (!db)
+     return base::File::FILE_ERROR_NOT_FOUND;
+   FileId file_id;
+-  if (!db->GetFileWithPath(url.path(), &file_id))
+-    return base::File::FILE_ERROR_NOT_FOUND;
++  if (!db->GetFileWithPath(url.path(), &file_id)) {
++    // A game that hears "not found" starts anew, and writes over its saves as
++    // soon as the directory can be read again.
++    return db->is_open() ? base::File::FILE_ERROR_NOT_FOUND
++                         : base::File::FILE_ERROR_IO;
++  }
+   FileInfo local_info;
+   return GetFileInfoInternal(db, context, url, file_id, &local_info, file_info,
+                              platform_file_path);
+@@ -1229,6 +1234,13 @@ base::File::Error ObfuscatedFileUtil::CreateFile(
+   if (error != base::File::FILE_OK)
+     return error;
+ 
++  // A file that the directory of a game lost: the new one must not replace it.
++  if (leveldb_env::IsGameData(root.AsUTF8Unsafe()) &&
++      delegate_->PathExists(dest_local_path) &&
++      !leveldb_env::MoveToLost(root, dest_local_path)) {
++    return base::File::FILE_ERROR_FAILED;
++  }
++
+   bool created = false;
+   if (src_file_path.empty()) {
+     if (delegate_->PathExists(dest_local_path)) {
+@@ -1372,7 +1384,9 @@ base::FileErrorOr<base::FilePath> ObfuscatedFileUtil::GetDirectoryForStorageKey(
+ 
+   base::FilePath path = file_system_directory_.Append(directory_name);
+   bool exists_in_fs = delegate_->DirectoryExists(path);
+-  if (!exists_in_db && exists_in_fs) {
++  // A game has one origin: a folder that the database lost is its own.
++  if (!exists_in_db && exists_in_fs &&
++      !leveldb_env::IsGameData(path.AsUTF8Unsafe())) {
+     if (!delegate_->DeleteFileOrDirectory(path, true)) {
+       return base::unexpected(base::File::FILE_ERROR_FAILED);
+     }
+diff --git a/storage/browser/file_system/sandbox_directory_database.cc b/storage/browser/file_system/sandbox_directory_database.cc
+index ca440d1e33658bfe6408552cb49689760f940fcf..f375c25ba722bc4d95c8852d8f4df02c47835422 100644
+--- a/storage/browser/file_system/sandbox_directory_database.cc
++++ b/storage/browser/file_system/sandbox_directory_database.cc
+@@ -29,6 +29,7 @@
+ #include "storage/browser/file_system/file_system_usage_cache.h"
+ #include "storage/common/file_system/file_system_util.h"
+ #include "third_party/leveldatabase/env_chromium.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "third_party/leveldatabase/leveldb_chrome.h"
+ #include "third_party/leveldatabase/src/include/leveldb/db.h"
+ #include "third_party/leveldatabase/src/include/leveldb/write_batch.h"
+@@ -306,11 +307,14 @@ bool DatabaseCheckHelper::ScanDatabase() {
+ }
+ 
+ bool DatabaseCheckHelper::ScanDirectory() {
++  static constexpr base::FilePath::CharType kLostFiles[] =
++      FILE_PATH_LITERAL("lost");
+   // TODO(kinuko): Scans all local file system entries to verify each of them
+   // has a database entry.
+   const base::FilePath kExcludes[] = {
+       base::FilePath(kDirectoryDatabaseName),
+       base::FilePath(FileSystemUsageCache::kUsageFileName),
++      base::FilePath(kLostFiles),
+   };
+ 
+   // Any path in |pending_directories| is relative to |path_|.
+@@ -345,8 +349,14 @@ bool DatabaseCheckHelper::ScanDirectory() {
+       // Check if the file has a database entry.
+       auto itr = files_in_db_.find(relative_file_path);
+       if (itr == files_in_db_.end()) {
+-        if (!base::DeleteFile(absolute_file_path))
++        if (leveldb_env::IsGameData(FilePathToString(path_))) {
++          // It stays, but not where a new file could get the same name.
++          if (!leveldb_env::MoveToLost(path_, absolute_file_path)) {
++            return false;
++          }
++        } else if (!base::DeleteFile(absolute_file_path)) {
+           return false;
++        }
+       } else {
+         files_in_db_.erase(itr);
+       }
+@@ -745,7 +755,9 @@ bool SandboxDirectoryDatabase::Init(RecoveryOption recovery_option) {
+   options.create_if_missing = true;
+   if (env_override_)
+     options.env = env_override_;
+-  leveldb::Status status = leveldb_env::OpenDB(options, path, &db_);
++  leveldb::Status status = leveldb_env::OpenDBKeepingData(
++      options, path, &db_, leveldb_env::KeepData::kOpen,
++      /*last=*/leveldb_env::KeepData::kOpen);
+   ReportInitStatus(status);
+   if (status.ok()) {
+     return true;
+@@ -772,8 +784,14 @@ bool SandboxDirectoryDatabase::Init(RecoveryOption recovery_option) {
+       [[fallthrough]];
+     case DELETE_ON_CORRUPTION:
+       LOG(WARNING) << "Clearing SandboxDirectoryDatabase.";
+-      if (!leveldb_chrome::DeleteDB(filesystem_data_directory_, options).ok())
++      if (leveldb_env::IsGameData(path)
++              ? !leveldb_env::MoveAside(
++                     options.env, FilePathToString(filesystem_data_directory_))
++                     .ok()
++              : !leveldb_chrome::DeleteDB(filesystem_data_directory_, options)
++                     .ok()) {
+         return false;
++      }
+       if (!base::CreateDirectory(filesystem_data_directory_))
+         return false;
+       return Init(FAIL_ON_CORRUPTION);
+@@ -789,7 +807,7 @@ bool SandboxDirectoryDatabase::RepairDatabase(const std::string& db_path) {
+   options.max_open_files = 0;  // Use minimum.
+   if (env_override_)
+     options.env = env_override_;
+-  if (!leveldb::RepairDB(db_path, options).ok())
++  if (!leveldb_env::RepairKeepingOrder(options, db_path).ok())
+     return false;
+   if (!Init(FAIL_ON_CORRUPTION))
+     return false;
+diff --git a/storage/browser/file_system/sandbox_directory_database.h b/storage/browser/file_system/sandbox_directory_database.h
+index 39f26ae8bd061c2fb95bef8129bdc81173077dae..7288cba1c7051f649e0194a593f234c15f8d4682 100644
+--- a/storage/browser/file_system/sandbox_directory_database.h
++++ b/storage/browser/file_system/sandbox_directory_database.h
+@@ -71,6 +71,8 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) SandboxDirectoryDatabase {
+                         const base::FilePath::StringType& name,
+                         FileId* child_id);
+   bool GetFileWithPath(const base::FilePath& path, FileId* file_id);
++  // Whether the last call could read the database.
++  bool is_open() const { return !!db_; }
+   // ListChildren will succeed, returning 0 children, if parent_id doesn't
+   // exist.
+   bool ListChildren(FileId parent_id, std::vector<FileId>* children);
+diff --git a/storage/browser/file_system/sandbox_origin_database.cc b/storage/browser/file_system/sandbox_origin_database.cc
+index 6e4f27445b4720e41acca994c0a05855ba18d136..b7985e3eaf8ea1e00926e0cf6c59133c1380bfd4 100644
+--- a/storage/browser/file_system/sandbox_origin_database.cc
++++ b/storage/browser/file_system/sandbox_origin_database.cc
+@@ -23,6 +23,7 @@
+ #include "base/strings/stringprintf.h"
+ #include "storage/common/file_system/file_system_util.h"
+ #include "third_party/leveldatabase/env_chromium.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "third_party/leveldatabase/src/include/leveldb/db.h"
+ #include "third_party/leveldatabase/src/include/leveldb/write_batch.h"
+ 
+@@ -105,7 +106,9 @@ bool SandboxOriginDatabase::Init(InitOption init_option,
+   options.create_if_missing = true;
+   if (env_override_)
+     options.env = env_override_;
+-  leveldb::Status status = leveldb_env::OpenDB(options, path, &db_);
++  leveldb::Status status = leveldb_env::OpenDBKeepingData(
++      options, path, &db_, leveldb_env::KeepData::kOpen,
++      /*last=*/leveldb_env::KeepData::kOpen);
+   ReportInitStatus(status);
+   if (status.ok()) {
+     return true;
+@@ -139,8 +142,11 @@ bool SandboxOriginDatabase::Init(InitOption init_option,
+                                 SandboxOriginRepairResult::DB_REPAIR_MAX);
+       [[fallthrough]];
+     case DELETE_ON_CORRUPTION:
+-      if (!base::DeletePathRecursively(file_system_directory_))
++      if (leveldb_env::IsGameData(path)
++              ? !leveldb_env::MoveAside(options.env, path).ok()
++              : !base::DeletePathRecursively(file_system_directory_)) {
+         return false;
++      }
+       if (!base::CreateDirectory(file_system_directory_))
+         return false;
+       return Init(init_option, FAIL_ON_CORRUPTION);
+@@ -155,7 +161,7 @@ bool SandboxOriginDatabase::RepairDatabase(const std::string& db_path) {
+   options.max_open_files = 0;  // Use minimum.
+   if (env_override_)
+     options.env = env_override_;
+-  if (!leveldb::RepairDB(db_path, options).ok() ||
++  if (!leveldb_env::RepairKeepingOrder(options, db_path).ok() ||
+       !Init(FAIL_IF_NONEXISTENT, FAIL_ON_CORRUPTION)) {
+     LOG(WARNING) << "Failed to repair SandboxOriginDatabase.";
+     return false;
+@@ -201,6 +207,10 @@ bool SandboxOriginDatabase::RepairDatabase(const std::string& db_path) {
+     }
+   }
+ 
++  if (leveldb_env::IsGameData(db_path)) {
++    return true;  // GetDirectoryForStorageKey() finds them again.
++  }
++
+   // Delete any directories not listed in the origins database.
+   for (const base::FilePath& dir : directories) {
+     if (!base::DeletePathRecursively(file_system_directory_.Append(dir))) {
+diff --git a/storage/browser/ignis_saves_unittest.cc b/storage/browser/ignis_saves_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..44faef2606bc72c77d18aaea7d0f75d3f02911ee
+--- /dev/null
++++ b/storage/browser/ignis_saves_unittest.cc
+@@ -0,0 +1,482 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// What a game keeps in files (the origin private file system) and in the list
++// of its storage buckets.
++
++#include <memory>
++#include <set>
++#include <string>
++#include <utility>
++
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "components/services/storage/public/cpp/buckets/bucket_init_params.h"
++#include "storage/browser/file_system/file_system_url.h"
++#include "storage/browser/file_system/sandbox_directory_database.h"
++#include "storage/browser/file_system/sandbox_file_system_backend_delegate.h"
++#include "storage/browser/file_system/sandbox_origin_database.h"
++#include "storage/browser/quota/quota_database.h"
++#include "storage/browser/test/async_file_test_helper.h"
++#include "storage/browser/test/mock_special_storage_policy.h"
++#include "storage/browser/test/test_file_system_context.h"
++#include "storage/browser/test/test_file_system_options.h"
++#include "storage/common/file_system/file_system_types.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "third_party/leveldatabase/ignis_held_file_for_testing.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
++#include "url/url_util.h"
++
++#define FPL FILE_PATH_LITERAL
++
++namespace storage {
++namespace {
++
++using leveldb_env::AsidePath;
++using leveldb_env::FindFile;
++using leveldb_env::HeldFile;
++using leveldb_env::ReadFolder;
++
++class IgnisFileSavesTest : public testing::Test {
++ public:
++  IgnisFileSavesTest() {
++    url::AddStandardScheme("isolated-app", url::SCHEME_WITH_HOST);
++    EXPECT_TRUE(temp_.CreateUniqueTempDir());
++    folder_ = temp_.GetPath()
++                  .AppendASCII("Storage")
++                  .AppendASCII("ext")
++                  .AppendASCII("iTestGameAbcdefg")
++                  .AppendASCII("def");
++    EXPECT_TRUE(base::CreateDirectory(folder_));
++    leveldb_env::SetNotKeptCallback(base::BindLambdaForTesting(
++        [this](const base::FilePath&) { not_kept_ = true; }));
++  }
++  ~IgnisFileSavesTest() override { leveldb_env::SetNotKeptCallback({}); }
++
++ protected:
++  using Files = SandboxDirectoryDatabase;
++
++  // The file "save" with the data file 00/00000000.
++  void MakeFile(const base::FilePath& folder) {
++    ASSERT_TRUE(base::CreateDirectory(folder.AppendASCII("00")));
++    Files files(folder, nullptr);
++    Files::FileInfo info;
++    info.name = FPL("save");
++    info.data_path = base::FilePath(FPL("00")).Append(FPL("00000000"));
++    Files::FileId id;
++    ASSERT_EQ(base::File::FILE_OK, files.AddFileInfo(info, &id));
++    ASSERT_TRUE(base::WriteFile(folder.Append(info.data_path), "level 7"));
++  }
++  bool HasFile(const base::FilePath& folder) {
++    Files files(folder, nullptr);
++    Files::FileId id;
++    return files.GetFileWithPath(base::FilePath(FPL("save")), &id);
++  }
++
++  base::test::TaskEnvironment task_environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  url::ScopedSchemeRegistryForTests schemes_;
++  base::ScopedTempDir temp_;
++  base::FilePath folder_;
++  bool not_kept_ = false;
++};
++
++TEST_F(IgnisFileSavesTest, WaitsForHeldDirectory) {
++  MakeFile(folder_);
++  for (const auto* pattern : {FPL("CURRENT"), FPL("MANIFEST-*"), FPL("*.log")}) {
++    HeldFile held(FindFile(folder_, pattern));
++    held.ReleaseAfter(base::Milliseconds(400));
++    EXPECT_TRUE(HasFile(folder_)) << base::FilePath(pattern);
++  }
++  EXPECT_FALSE(not_kept_);
++}
++
++TEST_F(IgnisFileSavesTest, LeavesHeldDirectoryAlone) {
++  const auto timeout =
++      leveldb_env::HeldFileWait::SetTimeoutForTesting(base::Milliseconds(300));
++  MakeFile(folder_);
++  const auto before = ReadFolder(folder_);
++  for (const auto* pattern : {FPL("CURRENT"), FPL("MANIFEST-*"), FPL("*.log")}) {
++    SCOPED_TRACE(base::FilePath(pattern));
++    not_kept_ = false;
++    {
++      HeldFile held(FindFile(folder_, pattern));
++      EXPECT_FALSE(HasFile(folder_));
++    }
++    EXPECT_TRUE(not_kept_);
++    EXPECT_EQ(ReadFolder(folder_), before);
++  }
++  EXPECT_TRUE(HasFile(folder_));
++}
++
++// "Not found" is the answer that lets a game write a new save over the old one.
++TEST_F(IgnisFileSavesTest, HeldDirectoryIsNotAnEmptyOne) {
++  const auto timeout =
++      leveldb_env::HeldFileWait::SetTimeoutForTesting(base::Milliseconds(300));
++  FileSystemURL url = FileSystemURL::CreateForTest(
++      blink::StorageKey::CreateFromStringForTesting("https://the.path.says.game"),
++      kFileSystemTypeTemporary, base::FilePath(FPL("save")));
++  url.SetBucket(BucketLocator::ForDefaultBucket(url.storage_key()));
++  auto files = CreateFileSystemContextForTesting(nullptr, folder_);
++  ASSERT_EQ(AsyncFileTestHelper::CreateFileWithData(files.get(), url, "7"),
++            base::File::FILE_OK);
++  files.reset();
++  task_environment_.RunUntilIdle();
++  const base::FilePath paths =
++      base::FileEnumerator(folder_, true, base::FileEnumerator::DIRECTORIES,
++                           FPL("Paths"),
++                           base::FileEnumerator::FolderSearchPolicy::ALL)
++          .Next();
++  base::File::Info info;
++  {
++    HeldFile held(FindFile(paths, FPL("*.log")));
++    files = CreateFileSystemContextForTesting(nullptr, folder_);
++    EXPECT_EQ(AsyncFileTestHelper::GetMetadata(files.get(), url, &info),
++              base::File::FILE_ERROR_IO);
++  }
++  EXPECT_EQ(AsyncFileTestHelper::GetMetadata(files.get(), url, &info),
++            base::File::FILE_OK);
++  url = FileSystemURL::CreateForTest(url.storage_key(), kFileSystemTypeTemporary,
++                                     base::FilePath(FPL("other")));
++  url.SetBucket(BucketLocator::ForDefaultBucket(url.storage_key()));
++  EXPECT_EQ(AsyncFileTestHelper::GetMetadata(files.get(), url, &info),
++            base::File::FILE_ERROR_NOT_FOUND);
++}
++
++TEST_F(IgnisFileSavesTest, KeepsFilesOfDamagedDirectory) {
++  const base::FilePath folder = folder_.AppendASCII("t");
++  MakeFile(folder);
++  ASSERT_TRUE(base::DeleteFile(FindFile(folder, FPL("MANIFEST-*"))));
++  EXPECT_TRUE(HasFile(folder));  // Repaired.
++
++  // Nothing left to repair with: the list is lost, the files are not.
++  leveldb_env::DamageFile(FindFile(folder, FPL("MANIFEST-*")));
++  const base::FilePath paths = folder.AppendASCII("Paths");
++  for (const auto* pattern : {FPL("*.log"), FPL("*.ldb")}) {
++    base::FileEnumerator(paths, false, base::FileEnumerator::FILES, pattern)
++        .ForEach([](const base::FilePath& path) { base::DeleteFile(path); });
++  }
++  EXPECT_FALSE(HasFile(folder));
++  bool found = false;
++  for (const auto& [path, data] : ReadFolder(folder_)) {
++    found |= data == "level 7";
++  }
++  EXPECT_TRUE(found);
++}
++
++// Its entry was in the damaged part of the list.
++TEST_F(IgnisFileSavesTest, RepairKeepsFileWithoutEntry) {
++  MakeFile(folder_);
++  const base::FilePath file = folder_.AppendASCII("00").AppendASCII("00000007");
++  ASSERT_TRUE(base::WriteFile(file, "level 8"));
++  for (int i = 0; i < 2; ++i) {
++    ASSERT_TRUE(base::DeleteFile(FindFile(folder_, FPL("MANIFEST-*"))));
++    EXPECT_TRUE(HasFile(folder_));
++    EXPECT_FALSE(base::PathExists(file));
++    std::string kept;
++    EXPECT_TRUE(base::ReadFileToString(
++        folder_.AppendASCII("lost").Append(file.BaseName()), &kept));
++    EXPECT_EQ(kept, "level 8");
++  }
++}
++
++TEST_F(IgnisFileSavesTest, NoRepairWithoutRoom) {
++  const base::FilePath folder = folder_.AppendASCII("t");
++  MakeFile(folder);
++  base::FilePath path;
++  ASSERT_TRUE(
++      SandboxOriginDatabase(folder_, nullptr).GetPathForOrigin("game", &path));
++  ASSERT_TRUE(base::CreateDirectory(folder_.Append(path)));
++  for (const auto* list : {FPL("t"), FPL("Origins")}) {
++    ASSERT_TRUE(base::DeleteFile(
++        FindFile(folder_.Append(list), FPL("MANIFEST-*"))));
++  }
++  const auto before = ReadFolder(folder_);
++  leveldb_env::DiskThatFills disk;
++  {
++    disk.room = 5000;
++    Files files(folder, &disk);
++    Files::FileId id;
++    EXPECT_FALSE(files.GetFileWithPath(base::FilePath(FPL("save")), &id));
++    EXPECT_TRUE(std::exchange(not_kept_, false));
++    disk.room = 5000;
++    SandboxOriginDatabase origins(folder_, &disk);
++    base::FilePath again;
++    EXPECT_FALSE(origins.GetPathForOrigin("game", &again));
++    EXPECT_TRUE(not_kept_);
++  }
++  EXPECT_EQ(ReadFolder(folder_), before);
++  EXPECT_TRUE(HasFile(folder));
++  EXPECT_TRUE(SandboxOriginDatabase(folder_, nullptr).HasOriginPath("game"));
++}
++
++TEST_F(IgnisFileSavesTest, PutsAsideWhatContradictsItself) {
++  const base::FilePath folder = folder_.AppendASCII("t");
++  MakeFile(folder);
++  {
++    std::unique_ptr<leveldb::DB> list;
++    ASSERT_TRUE(leveldb_env::OpenDB(leveldb_env::Options(),
++                                    folder.AppendASCII("Paths").AsUTF8Unsafe(),
++                                    &list)
++                    .ok());
++    ASSERT_TRUE(list->Delete(leveldb::WriteOptions(), "LAST_FILE_ID").ok());
++  }
++  ASSERT_TRUE(base::DeleteFile(FindFile(folder, FPL("MANIFEST-*"))));
++  EXPECT_FALSE(HasFile(folder));
++  std::string kept;
++  EXPECT_TRUE(base::ReadFileToString(leveldb_env::AsidePath(folder)
++                                         .AppendASCII("00")
++                                         .AppendASCII("00000000"),
++                                     &kept));
++  EXPECT_EQ(kept, "level 7");
++}
++
++// The newest entries of the directory are lost, and nothing shows it.
++TEST_F(IgnisFileSavesTest, NewFileDoesNotReplaceForgottenOne) {
++  FileSystemURL url = FileSystemURL::CreateForTest(
++      blink::StorageKey::CreateFromStringForTesting("https://the.path.says.game"),
++      kFileSystemTypeTemporary, base::FilePath(FPL("save")));
++  url.SetBucket(BucketLocator::ForDefaultBucket(url.storage_key()));
++  for (const std::string data : {"level 7", "level 0"}) {
++    auto files = CreateFileSystemContextForTesting(nullptr, folder_);
++    EXPECT_EQ(AsyncFileTestHelper::CreateFileWithData(files.get(), url, data),
++              base::File::FILE_OK);
++    files.reset();
++    task_environment_.RunUntilIdle();
++    base::FileEnumerator(folder_, true, base::FileEnumerator::DIRECTORIES,
++                         FPL("Paths"), base::FileEnumerator::FolderSearchPolicy::ALL)
++        .ForEach([](const base::FilePath& path) {
++          EXPECT_TRUE(base::DeletePathRecursively(path));
++        });
++  }
++  std::set<std::string> kept;
++  for (const auto& [path, data] : ReadFolder(folder_)) {
++    kept.insert(data);
++  }
++  EXPECT_TRUE(kept.contains("level 7"));
++  EXPECT_TRUE(kept.contains("level 0"));
++}
++
++// The list that names the folder of each origin.
++TEST_F(IgnisFileSavesTest, KeepsFolderWithoutOrigin) {
++  const std::string origin = "isolated-app_game_0";
++  base::FilePath path;
++  {
++    SandboxOriginDatabase origins(folder_, nullptr);
++    ASSERT_TRUE(origins.GetPathForOrigin(origin, &path));
++    ASSERT_TRUE(base::CreateDirectory(folder_.Append(path)));
++    ASSERT_TRUE(base::WriteFile(folder_.Append(path).AppendASCII("f"), "7"));
++  }
++  const base::FilePath list = folder_.AppendASCII("Origins");
++  for (const bool repairable : {true, false}) {
++    SCOPED_TRACE(repairable);
++    leveldb_env::DamageFile(FindFile(list, FPL("MANIFEST-*")));
++    ASSERT_TRUE(base::WriteFile(FindFile(list, FPL("*.log")),
++                                std::string(40000, 'x')));
++    if (!repairable) {  // No room for what the repair takes out.
++      ASSERT_TRUE(base::DeletePathRecursively(list.AppendASCII("lost")));
++      ASSERT_TRUE(base::WriteFile(list.AppendASCII("lost"), ""));
++    }
++    {
++      SandboxOriginDatabase origins(folder_, nullptr);
++      base::FilePath again;
++      EXPECT_TRUE(origins.GetPathForOrigin(origin, &again));
++      EXPECT_EQ(again, path);  // The numbers start anew.
++    }
++    EXPECT_EQ(base::PathExists(AsidePath(list)), !repairable);
++    EXPECT_TRUE(base::PathExists(folder_.Append(path).AppendASCII("f")));
++  }
++}
++
++TEST_F(IgnisFileSavesTest, HeldListOfOrigins) {
++  const auto timeout =
++      leveldb_env::HeldFileWait::SetTimeoutForTesting(base::Milliseconds(300));
++  base::FilePath path;
++  {
++    SandboxOriginDatabase origins(folder_, nullptr);
++    ASSERT_TRUE(origins.GetPathForOrigin("game", &path));
++    ASSERT_TRUE(base::CreateDirectory(folder_.Append(path)));
++  }
++  const auto before = ReadFolder(folder_);
++  {
++    HeldFile held(FindFile(folder_, FPL("*.log")));
++    SandboxOriginDatabase origins(folder_, nullptr);
++    base::FilePath again;
++    EXPECT_FALSE(origins.GetPathForOrigin("game", &again));
++  }
++  EXPECT_TRUE(not_kept_);
++  EXPECT_EQ(ReadFolder(folder_), before);
++}
++
++TEST_F(IgnisFileSavesTest, AdoptsFolderThatTheListLost) {
++  const BucketLocator bucket = BucketLocator::ForDefaultBucket(
++      blink::StorageKey::CreateFromStringForTesting("isolated-app://game"));
++  const auto open = [&] {
++    SandboxFileSystemBackendDelegate files(
++        nullptr, base::SingleThreadTaskRunner::GetCurrentDefault(), folder_,
++        base::MakeRefCounted<MockSpecialStoragePolicy>(),
++        CreateAllowFileAccessOptions(), nullptr);
++    return files.GetBaseDirectoryForBucketAndType(
++        bucket, kFileSystemTypeTemporary, /*create=*/true);
++  };
++  const base::FilePath path = open();
++  ASSERT_FALSE(path.empty());
++  ASSERT_TRUE(base::WriteFile(path.AppendASCII("f"), "7"));
++  ASSERT_TRUE(base::DeletePathRecursively(
++      folder_.AppendASCII("File System").AppendASCII("Origins")));
++  EXPECT_EQ(open(), path);
++  EXPECT_TRUE(base::PathExists(path.AppendASCII("f")));
++}
++
++class IgnisBucketSavesTest : public IgnisFileSavesTest {
++ protected:
++  BucketId Add(QuotaDatabase& database,
++               const std::string& origin,
++               const std::string& name,
++               base::Time expiration = base::Time()) {
++    BucketInitParams params(
++        blink::StorageKey::CreateFromStringForTesting(origin), name);
++    params.expiration = expiration;
++    const auto bucket = database.UpdateOrCreateBucket(params, 0);
++    EXPECT_TRUE(bucket.has_value());
++    return bucket.has_value() ? bucket->id : BucketId();
++  }
++  bool Has(QuotaDatabase& database, const std::string& name) {
++    return database
++        .GetBucket(blink::StorageKey::CreateFromStringForTesting(
++                       "isolated-app://game"),
++                   name)
++        .has_value();
++  }
++  base::FilePath Folder() const { return folder_.AppendASCII("WebStorage"); }
++};
++
++TEST_F(IgnisBucketSavesTest, WaitsForHeldList) {
++  {
++    QuotaDatabase database(folder_);
++    Add(database, "isolated-app://game", "saves");
++  }
++  HeldFile held(Folder().AppendASCII("QuotaManager"));
++  held.ReleaseAfter(base::Milliseconds(400));
++  QuotaDatabase database(folder_);
++  EXPECT_TRUE(Has(database, "saves"));
++  EXPECT_FALSE(not_kept_);
++}
++
++TEST_F(IgnisBucketSavesTest, LeavesHeldListAlone) {
++  const auto timeout =
++      leveldb_env::HeldFileWait::SetTimeoutForTesting(base::Milliseconds(300));
++  {
++    QuotaDatabase database(folder_);
++    Add(database, "isolated-app://game", "saves");
++  }
++  ASSERT_TRUE(base::CreateDirectory(Folder().AppendASCII("1")));
++  ASSERT_TRUE(
++      base::WriteFile(Folder().AppendASCII("1").AppendASCII("save"), "7"));
++  const auto before = ReadFolder(folder_);
++  {
++    HeldFile held(Folder().AppendASCII("QuotaManager"));
++    QuotaDatabase database(folder_);
++    EXPECT_FALSE(Has(database, "saves"));
++    EXPECT_FALSE(Has(database, "saves"));  // Not tried again and again.
++  }
++  EXPECT_TRUE(not_kept_);
++  EXPECT_EQ(ReadFolder(folder_), before);
++  QuotaDatabase database(folder_);
++  EXPECT_TRUE(Has(database, "saves"));
++}
++
++TEST_F(IgnisBucketSavesTest, KeepsBucketsOfDamagedList) {
++  {
++    QuotaDatabase database(folder_);
++    Add(database, "isolated-app://game", "saves");
++  }
++  const base::FilePath save = Folder().AppendASCII("1").AppendASCII("save");
++  ASSERT_TRUE(base::CreateDirectory(save.DirName()));
++  ASSERT_TRUE(base::WriteFile(save, "7"));
++  ASSERT_TRUE(base::WriteFile(Folder().AppendASCII("QuotaManager"),
++                              std::string(5000, 'x')));
++  {
++    QuotaDatabase database(folder_);
++    EXPECT_FALSE(Has(database, "saves"));
++    Add(database, "isolated-app://game", "new");
++    EXPECT_TRUE(Has(database, "new"));
++  }
++  std::string kept;
++  EXPECT_TRUE(base::ReadFileToString(AsidePath(Folder())
++                                         .AppendASCII("1")
++                                         .AppendASCII("save"),
++                                     &kept));
++  EXPECT_EQ(kept, "7");
++}
++
++// New buckets would get the same numbers, and with them the saves of others.
++TEST_F(IgnisBucketSavesTest, NoFoldersWithoutList) {
++  for (const bool empty : {false, true}) {
++    SCOPED_TRACE(empty);
++    ASSERT_TRUE(base::DeletePathRecursively(Folder()));
++    ASSERT_TRUE(base::DeletePathRecursively(AsidePath(Folder())));
++    {
++      QuotaDatabase database(folder_);
++      Add(database, "isolated-app://game", "saves");
++    }
++    ASSERT_TRUE(base::CreateDirectory(Folder().AppendASCII("1")));
++    const base::FilePath list = Folder().AppendASCII("QuotaManager");
++    ASSERT_TRUE(empty ? base::WriteFile(list, "") : base::DeleteFile(list));
++    QuotaDatabase database(folder_);
++    Add(database, "isolated-app://game", "other");
++    EXPECT_TRUE(Has(database, "other"));
++    EXPECT_FALSE(base::PathExists(Folder().AppendASCII("1")));
++    EXPECT_TRUE(base::PathExists(AsidePath(Folder()).AppendASCII("1")));
++  }
++}
++
++TEST_F(IgnisBucketSavesTest, NothingGoesWhenTheDiskFillsUp) {
++  QuotaDatabase database(folder_);
++  Add(database, "isolated-app://game", kDefaultBucketName);
++  Add(database, "isolated-app://game", "saves");
++  const BucketId web = Add(database, "https://web.page", "saves");
++  auto policy = base::MakeRefCounted<MockSpecialStoragePolicy>();
++  // As ExtensionSpecialStoragePolicy says for every game.
++  policy->AddPersistent(GURL("isolated-app://game"));
++  const auto buckets = database.GetBucketsForEviction(100, {}, {}, policy.get());
++  ASSERT_TRUE(buckets.has_value());
++  ASSERT_EQ(buckets->size(), 1u);
++  EXPECT_EQ(buckets->begin()->id, web);
++}
++
++TEST_F(IgnisBucketSavesTest, NothingGoesWithTime) {
++  QuotaDatabase database(folder_);
++  const base::Time then = base::Time::Now() - base::Days(4000);
++  Add(database, "isolated-app://game", kDefaultBucketName);
++  const BucketId kept = Add(database, "isolated-app://game", "saves");
++  const BucketId web = Add(database, "https://web.page", "saves");
++  // The game itself said when this one ends.
++  const BucketId ended = Add(database, "isolated-app://game", "ended",
++                             base::Time::Now() + base::Seconds(1));
++  for (const BucketId id : {kept, web, ended}) {
++    EXPECT_EQ(database.SetBucketLastAccessTime(id, then), QuotaError::kNone);
++    EXPECT_EQ(database.SetBucketLastModifiedTime(id, then), QuotaError::kNone);
++  }
++  auto policy = base::MakeRefCounted<MockSpecialStoragePolicy>();
++  policy->AddPersistent(GURL("isolated-app://game"));
++  database.SetAlreadyEvictedStaleStorageForTesting(false);
++  task_environment_.AdvanceClock(base::Minutes(2));
++  const auto buckets = database.GetExpiredBuckets(policy.get());
++  ASSERT_TRUE(buckets.has_value());
++  std::set<BucketId> ids;
++  for (const BucketInfo& bucket : *buckets) {
++    ids.insert(bucket.id);
++  }
++  EXPECT_FALSE(ids.contains(kept));
++  EXPECT_TRUE(ids.contains(ended));
++  EXPECT_TRUE(ids.contains(web));
++}
++
++}  // namespace
++}  // namespace storage
+diff --git a/storage/browser/quota/quota_database.cc b/storage/browser/quota/quota_database.cc
+index 8e1e05274c1190323d9c24b1468983501039d064..977587a5557bfec18e28717d6b1ca7a2bea18ab2 100644
+--- a/storage/browser/quota/quota_database.cc
++++ b/storage/browser/quota/quota_database.cc
+@@ -13,6 +13,7 @@
+ 
+ #include "base/auto_reset.h"
+ #include "base/dcheck_is_on.h"
++#include "base/files/file_enumerator.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+@@ -24,12 +25,15 @@
+ #include "sql/error_delegate_util.h"
+ #include "sql/meta_table.h"
+ #include "sql/recovery.h"
++#include "sql/sqlite_result_code_values.h"
+ #include "sql/statement.h"
+ #include "sql/transaction.h"
+ #include "storage/browser/quota/quota_database_migrations.h"
+ #include "storage/browser/quota/quota_features.h"
+ #include "storage/browser/quota/quota_internals.mojom.h"
+ #include "storage/browser/quota/special_storage_policy.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
++#include "third_party/leveldatabase/src/include/leveldb/env.h"
+ #include "url/gurl.h"
+ 
+ using ::blink::StorageKey;
+@@ -154,6 +158,32 @@ std::set<BucketInfo> BucketInfosFromSqlStatement(sql::Statement& statement) {
+   return result;
+ }
+ 
++// Another program holds the file, there is no right to it, or the disk is full.
++// That says nothing about its contents.
++bool IsOnlyHeld(int sqlite_error_code) {
++  switch (static_cast<sql::SqliteResultCode>(sqlite_error_code & 0xff)) {
++    case sql::SqliteResultCode::kPermission:
++    case sql::SqliteResultCode::kBusy:
++    case sql::SqliteResultCode::kReadOnly:
++    case sql::SqliteResultCode::kIo:
++    case sql::SqliteResultCode::kFullDisk:
++    case sql::SqliteResultCode::kCantOpen:
++      return true;
++    default:
++      return false;
++  }
++}
++
++// The list of buckets of a game is gone, their folders are not. Nobody can tell
++// which is which, and new buckets would get the same numbers.
++bool HasFoldersOfGame(const base::FilePath& database) {
++  return leveldb_env::IsGameData(database.AsUTF8Unsafe()) &&
++         !base::FileEnumerator(database.DirName(), /*recursive=*/false,
++                               base::FileEnumerator::DIRECTORIES)
++              .Next()
++              .empty();
++}
++
+ }  // anonymous namespace
+ 
+ const QuotaDatabase::TableSchema QuotaDatabase::kTables[] = {
+@@ -658,9 +688,11 @@ QuotaErrorOr<std::set<BucketLocator>> QuotaDatabase::GetBucketsForEviction(
+     }
+ 
+     // Only the default bucket is persisted by `navigator.storage.persist()`.
++    // Every one of a game is.
+     const bool is_default = statement.ColumnStringView(2) == kDefaultBucketName;
+     const GURL read_gurl = read_storage_key->origin().GetURL();
+-    if (is_default && special_storage_policy &&
++    if ((is_default || read_gurl.SchemeIs("isolated-app")) &&
++        special_storage_policy &&
+         (special_storage_policy->IsStoragePersistent(read_gurl) ||
+          special_storage_policy->IsStorageUnlimited(read_gurl))) {
+       continue;
+@@ -792,8 +824,11 @@ QuotaErrorOr<std::set<BucketInfo>> QuotaDatabase::GetExpiredBuckets(
+   uint64_t orphan_buckets_found = 0;
+   while ((bucket = BucketInfoFromSqlStatement(statement)).has_value()) {
+     // Only the default bucket is persisted by `navigator.storage.persist()`.
++    // Every one of a game is, unless the game gave it an end.
+     const GURL read_gurl = bucket->storage_key.origin().GetURL();
+-    if (bucket->is_default() && special_storage_policy &&
++    if ((bucket->is_default() || (read_gurl.SchemeIs("isolated-app") &&
++                                  bucket->expiration.is_null())) &&
++        special_storage_policy &&
+         (special_storage_policy->IsStoragePersistent(read_gurl) ||
+          special_storage_policy->IsStorageUnlimited(read_gurl))) {
+       continue;
+@@ -971,7 +1006,21 @@ QuotaError QuotaDatabase::EnsureOpened() {
+   db_->set_error_callback(base::BindRepeating(&QuotaDatabase::OnSqliteError,
+                                               base::Unretained(this)));
+ 
++  sqlite_error_code_ = 0;
+   if (!OpenDatabase() || !EnsureDatabaseVersion()) {
++    if (IsOnlyHeld(sqlite_error_code_)) {
++      db_.reset();
++      meta_table_.reset();
++      if (!held_file_wait_) {
++        held_file_wait_.emplace(db_file_path_);
++      }
++      if (held_file_wait_->TryAgain()) {
++        return EnsureOpened();
++      }
++      LOG(ERROR) << "The quota database cannot be read now.";
++      is_disabled_ = true;
++      return QuotaError::kDatabaseError;
++    }
+     LOG(ERROR) << "Could not open the quota database, resetting.";
+     if (!db_file_path_.empty() && ResetStorage()) {
+       // ResetStorage() has succeeded and database is already open.
+@@ -1028,6 +1077,9 @@ bool QuotaDatabase::OpenDatabase() {
+ bool QuotaDatabase::EnsureDatabaseVersion() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   if (!sql::MetaTable::DoesTableExist(db_.get())) {
++    if (HasFoldersOfGame(db_file_path_)) {
++      return false;
++    }
+     return CreateSchema();
+   }
+ 
+@@ -1130,6 +1182,13 @@ bool QuotaDatabase::ResetStorage() {
+   meta_table_.reset();
+   db_.reset();
+ 
++  if (leveldb_env::IsGameData(db_file_path_.AsUTF8Unsafe())) {
++    if (!leveldb_env::MoveAside(leveldb::Env::Default(),
++                                storage_directory_->path().AsUTF8Unsafe())
++             .ok()) {
++      return false;
++    }
++  }
+   sql::Database::Delete(db_file_path_);
+ 
+   // Explicit file deletion to try and get consistent deletion across platforms.
+diff --git a/storage/browser/quota/quota_database.h b/storage/browser/quota/quota_database.h
+index 8e590960affe8ce74bc851153cf11c16818d904c..2df2009671c6c558867bb4e4d355216ad1606cc3 100644
+--- a/storage/browser/quota/quota_database.h
++++ b/storage/browser/quota/quota_database.h
+@@ -32,6 +32,7 @@
+ #include "storage/browser/quota/storage_directory.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+ #include "third_party/blink/public/mojom/quota/quota_types.mojom-shared.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ 
+ namespace sql {
+ class Database;
+@@ -278,6 +279,7 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) QuotaDatabase {
+   bool is_disabled_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
+ 
+   int sqlite_error_code_ = 0;
++  std::optional<leveldb_env::HeldFileWait> held_file_wait_;
+ 
+   base::OneShotTimer timer_ GUARDED_BY_CONTEXT(sequence_checker_);
+ 
+diff --git a/third_party/leveldatabase/BUILD.gn b/third_party/leveldatabase/BUILD.gn
+index 6d2ab42b7ea02bc7d507b47d79531a7cc9baaddd..3ce274dbd469bc393a15daa82dbf3af8e82de61c 100644
+--- a/third_party/leveldatabase/BUILD.gn
++++ b/third_party/leveldatabase/BUILD.gn
+@@ -18,6 +18,8 @@ config("leveldb_config") {
+ leveldb_sources = [
+   "env_chromium.cc",
+   "env_chromium.h",
++  "ignis_keep_data.cc",
++  "ignis_keep_data.h",
+   "leveldb_chrome.cc",
+   "leveldb_chrome.h",
+   "port/port_chromium.cc",
+@@ -186,6 +188,8 @@ static_library("leveldb_static") {
+ test("env_chromium_unittests") {
+   sources = [
+     "env_chromium_unittest.cc",
++    "ignis_held_file_for_testing.h",
++    "ignis_keep_data_unittest.cc",
+     "shared_block_caches_unittest.cc",
+   ]
+   deps = [
+diff --git a/third_party/leveldatabase/env_chromium.cc b/third_party/leveldatabase/env_chromium.cc
+index 083b11b80eadafbd5580fc7de40d840a4d8339d9..b296c95e96ac54f9e69579764ee92deafed37e68 100644
+--- a/third_party/leveldatabase/env_chromium.cc
++++ b/third_party/leveldatabase/env_chromium.cc
+@@ -45,6 +45,7 @@
+ #include "build/chromeos_buildflags.h"
+ #include "components/services/storage/public/cpp/filesystem/filesystem_proxy.h"
+ #include "third_party/leveldatabase/chromium_logger.h"
++#include "third_party/leveldatabase/ignis_keep_data.h"
+ #include "third_party/leveldatabase/leveldb_chrome.h"
+ #include "third_party/leveldatabase/src/include/leveldb/options.h"
+ #include "third_party/re2/src/re2/re2.h"
+@@ -1402,7 +1403,8 @@ leveldb::Status OpenDB(const leveldb_env::Options& options,
+     s = DBTracker::GetInstance()->OpenDatabase(options, name, &tracked_db);
+     // It is possible that the database was partially deleted during a
+     // rewrite and can't be opened anymore.
+-    if (!s.ok() && options.env->FileExists(tmp_name)) {
++    // Not when a file is only held by another program: `tmp_name` may be half.
++    if (IsDamaged(s) && options.env->FileExists(tmp_name)) {
+       s = leveldb::DestroyDB(name, options);
+       if (!s.ok())
+         return s;
+@@ -1412,7 +1414,7 @@ leveldb::Status OpenDB(const leveldb_env::Options& options,
+       s = DBTracker::GetInstance()->OpenDatabase(options, name, &tracked_db);
+     }
+     // There might be a temporary database that needs to be cleaned up.
+-    if (options.env->FileExists(tmp_name)) {
++    if (s.ok() && options.env->FileExists(tmp_name)) {
+       leveldb::DestroyDB(tmp_name, options);
+     }
+   }
+@@ -1451,6 +1453,9 @@ leveldb::Status RewriteDB(const leveldb_env::Options& options,
+     if (!s.ok())
+       break;
+   }
++  if (s.ok()) {
++    s = it->status();  // A table that cannot be read ends the loop as well.
++  }
+   it.reset();
+   tmp_db.reset();
+   if (!s.ok()) {
+diff --git a/third_party/leveldatabase/ignis_held_file_for_testing.h b/third_party/leveldatabase/ignis_held_file_for_testing.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e582a67e00f6ab743b2d46ef818bfc9bec07dc62
+--- /dev/null
++++ b/third_party/leveldatabase/ignis_held_file_for_testing.h
+@@ -0,0 +1,176 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_LEVELDATABASE_IGNIS_HELD_FILE_FOR_TESTING_H_
++#define THIRD_PARTY_LEVELDATABASE_IGNIS_HELD_FILE_FOR_TESTING_H_
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/files/file.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/memory/ptr_util.h"
++#include "base/memory/raw_ptr.h"
++#include "base/threading/thread.h"
++#include "base/time/time.h"
++#include "build/build_config.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/leveldatabase/env_chromium.h"
++#include "third_party/leveldatabase/src/include/leveldb/env.h"
++
++namespace leveldb_env {
++
++// Holds a file as a virus scanner, a backup or a sync folder does: nobody else
++// can open it. On POSIX, where no program can do that, the right to read and to
++// write is taken away instead.
++class HeldFile {
++ public:
++  explicit HeldFile(const base::FilePath& path) : path_(path) {
++#if BUILDFLAG(IS_WIN)
++    file_.Initialize(path, base::File::FLAG_OPEN | base::File::FLAG_READ |
++                               base::File::FLAG_WIN_EXCLUSIVE_READ |
++                               base::File::FLAG_WIN_EXCLUSIVE_WRITE);
++    EXPECT_TRUE(file_.IsValid()) << path;
++#else
++    EXPECT_TRUE(base::GetPosixFilePermissions(path, &mode_)) << path;
++    EXPECT_TRUE(base::SetPosixFilePermissions(path, 0));
++#endif
++  }
++  ~HeldFile() {
++    if (thread_) {
++      thread_->Stop();  // Runs ReleaseAfter() to its end.
++    } else {
++      Release();
++    }
++  }
++
++  void ReleaseAfter(base::TimeDelta delay) {
++    thread_ = std::make_unique<base::Thread>("HeldFile");
++    ASSERT_TRUE(thread_->Start());
++    thread_->task_runner()->PostTask(
++        FROM_HERE, base::BindOnce(
++                       [](HeldFile* file, base::TimeDelta delay) {
++                         base::PlatformThread::Sleep(delay);
++                         file->Release();
++                       },
++                       base::Unretained(this), delay));
++  }
++
++ private:
++  void Release() {
++#if BUILDFLAG(IS_WIN)
++    file_.Close();
++#else
++    base::SetPosixFilePermissions(path_, mode_);
++#endif
++  }
++
++  const base::FilePath path_;
++#if BUILDFLAG(IS_WIN)
++  base::File file_;
++#else
++  int mode_ = 0;
++#endif
++  std::unique_ptr<base::Thread> thread_;
++};
++
++// A disk that takes only `room` more bytes, if there is a number.
++class DiskThatFills : public leveldb::EnvWrapper {
++ public:
++  DiskThatFills() : leveldb::EnvWrapper(leveldb::Env::Default()) {}
++
++  leveldb::Status NewWritableFile(const std::string& name,
++                                  leveldb::WritableFile** result) override {
++    if (room == 0) {
++      return Full(name);
++    }
++    leveldb::WritableFile* file = nullptr;
++    leveldb::Status status = target()->NewWritableFile(name, &file);
++    if (status.ok()) {
++      *result = new File(this, base::WrapUnique(file));
++    }
++    return status;
++  }
++
++  static leveldb::Status Full(const std::string& name) {
++    return MakeIOError(name, "disk full", kWritableFileAppend,
++                       base::File::FILE_ERROR_NO_SPACE);
++  }
++
++  std::optional<size_t> room;
++
++ private:
++  class File : public leveldb::WritableFile {
++   public:
++    File(DiskThatFills* disk, std::unique_ptr<leveldb::WritableFile> file)
++        : disk_(disk), file_(std::move(file)) {}
++    leveldb::Status Append(const leveldb::Slice& data) override {
++      if (disk_->room && *disk_->room < data.size()) {
++        // What still fits is written.
++        file_->Append(leveldb::Slice(
++            data.data(), std::max(disk_->room.value(), data.size() / 2)));
++        disk_->room = 0;
++        return Full("");
++      }
++      if (disk_->room) {
++        *disk_->room -= data.size();
++      }
++      return file_->Append(data);
++    }
++    leveldb::Status Close() override { return file_->Close(); }
++    leveldb::Status Flush() override { return file_->Flush(); }
++    leveldb::Status Sync() override { return file_->Sync(); }
++
++   private:
++    raw_ptr<DiskThatFills> disk_;
++    std::unique_ptr<leveldb::WritableFile> file_;
++  };
++};
++
++// All files below `folder` and what is in them. Not the lock files, and not
++// LevelDB's text logs: they hold no data and change with every open.
++inline std::map<base::FilePath, std::string> ReadFolder(
++    const base::FilePath& folder) {
++  std::map<base::FilePath, std::string> files;
++  base::FileEnumerator(folder, /*recursive=*/true, base::FileEnumerator::FILES)
++      .ForEach([&](const base::FilePath& path) {
++        const std::string name = path.BaseName().AsUTF8Unsafe();
++        if (name != "LOCK" && name != "LOG" && name != "LOG.old") {
++          EXPECT_TRUE(base::ReadFileToString(path, &files[path])) << path;
++        }
++      });
++  return files;
++}
++
++// The one file below `folder` whose name matches `pattern`.
++inline base::FilePath FindFile(const base::FilePath& folder,
++                               const base::FilePath::StringType& pattern) {
++  const base::FilePath path =
++      base::FileEnumerator(folder, /*recursive=*/true,
++                           base::FileEnumerator::FILES, pattern,
++                           base::FileEnumerator::FolderSearchPolicy::ALL)
++          .Next();
++  EXPECT_FALSE(path.empty()) << folder << " has no " << pattern.c_str();
++  return path;
++}
++
++// Changes bytes in the middle of the file.
++inline void DamageFile(const base::FilePath& path) {
++  std::string data;
++  ASSERT_TRUE(base::ReadFileToString(path, &data)) << path;
++  for (size_t i = data.size() / 4; i < data.size() * 3 / 4; ++i) {
++    data[i] = static_cast<char>(data[i] ^ 0x5a);
++  }
++  ASSERT_TRUE(base::WriteFile(path, data));
++}
++
++}  // namespace leveldb_env
++
++#endif  // THIRD_PARTY_LEVELDATABASE_IGNIS_HELD_FILE_FOR_TESTING_H_
+diff --git a/third_party/leveldatabase/ignis_keep_data.cc b/third_party/leveldatabase/ignis_keep_data.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cbb5d0ce615c21eb4ea8508e6a976b6e8626627
+--- /dev/null
++++ b/third_party/leveldatabase/ignis_keep_data.cc
+@@ -0,0 +1,697 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/leveldatabase/ignis_keep_data.h"
++
++#include <algorithm>
++#include <map>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/files/file.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/functional/callback.h"
++#include "base/logging.h"
++#include "base/memory/ptr_util.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "base/threading/platform_thread.h"
++#include "base/time/time_override.h"
++#include "third_party/leveldatabase/leveldb_chrome.h"
++#include "third_party/leveldatabase/src/db/log_reader.h"
++#include "third_party/leveldatabase/src/db/log_writer.h"
++#include "third_party/leveldatabase/src/include/leveldb/env.h"
++#include "third_party/leveldatabase/src/include/leveldb/iterator.h"
++#include "third_party/leveldatabase/src/include/leveldb/write_batch.h"
++
++namespace leveldb_env {
++namespace {
++
++using leveldb::Status;
++
++base::TimeDelta g_held_file_timeout = base::Seconds(5);
++
++// Tests stop the other clock.
++base::TimeTicks Now() {
++  return base::subtle::TimeTicksNowIgnoringOverride();
++}
++
++constexpr base::FilePath::CharType kRemovedMark[] =
++    FILE_PATH_LITERAL("Ignis Removed Game");
++
++// The files of the database that hold data.
++std::vector<std::string> DataFiles(leveldb::Env* env, const std::string& name) {
++  std::vector<std::string> children, files;
++  env->GetChildren(name, &children);
++  for (const std::string& child : children) {
++    uint64_t number;
++    leveldb::FileType type;
++    if (leveldb_chrome::ParseFileName(child, &number, &type) &&
++        (type == leveldb::kLogFile || type == leveldb::kTableFile ||
++         type == leveldb::kDescriptorFile || type == leveldb::kCurrentFile)) {
++      files.push_back(name + "/" + child);
++    }
++  }
++  return files;
++}
++
++Status CheckReadable(leveldb::Env* env, const std::string& name) {
++  for (const std::string& path : DataFiles(env, name)) {
++    leveldb::SequentialFile* file = nullptr;
++    Status status = env->NewSequentialFile(path, &file);
++    if (!status.ok()) {
++      return status;
++    }
++    delete file;
++  }
++  return Status::OK();
++}
++
++// Whether a copy of the database, and 1 MB more, fits on the disk. RepairDB()
++// passes over a log that it cannot write into a table for want of room, and what
++// is put aside on a full disk is only followed by a database that fails too.
++Status CheckRoom(leveldb::Env* env, const std::string& name) {
++  uint64_t size = 1 << 20;
++  for (const std::string& path : DataFiles(env, name)) {
++    uint64_t file_size = 0;
++    env->GetFileSize(path, &file_size);
++    size += file_size;
++  }
++  const std::string path = name + ".room";
++  leveldb::WritableFile* file = nullptr;
++  Status status = env->NewWritableFile(path, &file);
++  if (status.ok()) {
++    const std::string block(1 << 20, 'x');
++    for (; status.ok() && size > 0; size -= std::min(size, uint64_t{1 << 20})) {
++      status = file->Append(leveldb::Slice(
++          block.data(), std::min(size, uint64_t{1 << 20})));
++    }
++    delete file;
++    env->RemoveFile(path);
++  }
++  if (!status.ok()) {
++    ReportNotKept(base::FilePath::FromUTF8Unsafe(name));
++  }
++  return status;
++}
++
++Status ReadAll(leveldb::DB& db) {
++  leveldb::ReadOptions options;
++  options.verify_checksums = true;
++  options.fill_cache = false;
++  std::unique_ptr<leveldb::Iterator> it(db.NewIterator(options));
++  for (it->SeekToFirst(); it->Valid(); it->Next()) {
++  }
++  return it->status();
++}
++
++// Whether CURRENT can be read, but does not name a MANIFEST that is there.
++bool NamesNoManifest(leveldb::Env* env, const std::string& name) {
++  std::string current;
++  uint64_t number;
++  leveldb::FileType type;
++  if (!leveldb::ReadFileToString(env, name + "/CURRENT", &current).ok()) {
++    return false;
++  }
++  if (current.ends_with('\n')) {
++    current.pop_back();
++  }
++  return !leveldb_chrome::ParseFileName(current, &number, &type) ||
++         type != leveldb::kDescriptorFile ||
++         !env->FileExists(name + "/" + current);
++}
++
++struct DamageReporter : public leveldb::log::Reader::Reporter {
++  void Corruption(size_t bytes, const Status& status) override {
++    damaged = true;
++  }
++  bool damaged = false;
++};
++
++// RepairDB() leaves out the damaged part of a log and reads on behind it. Here
++// the log ends at the damage. The whole log goes to "lost", where RepairDB()
++// puts what it replaces.
++Status EndLogsAtDamage(leveldb::Env* env, const std::string& name) {
++  std::map<uint64_t, std::string> logs;
++  for (const std::string& path : DataFiles(env, name)) {
++    uint64_t number;
++    leveldb::FileType type;
++    const std::string file = path.substr(name.size() + 1);
++    if (leveldb_chrome::ParseFileName(file, &number, &type) &&
++        type == leveldb::kLogFile) {
++      logs[number] = file;
++    }
++  }
++  DamageReporter reporter;
++  for (const auto& [number, file] : logs) {
++    const std::string path = name + "/" + file;
++    const std::string good_path = path + ".good";
++    leveldb::SequentialFile* source = nullptr;
++    Status status = env->NewSequentialFile(path, &source);
++    if (!status.ok()) {
++      return status;
++    }
++    std::unique_ptr<leveldb::SequentialFile> source_owner(source);
++    leveldb::WritableFile* target = nullptr;
++    status = env->NewWritableFile(good_path, &target);
++    if (!status.ok()) {
++      return status;
++    }
++    std::unique_ptr<leveldb::WritableFile> target_owner(target);
++    leveldb::log::Reader reader(source, &reporter, /*checksum=*/true,
++                                /*initial_offset=*/0);
++    leveldb::log::Writer writer(target);
++    leveldb::Slice record;
++    std::string scratch;
++    while (status.ok() && !reporter.damaged &&
++           reader.ReadRecord(&record, &scratch) && !reporter.damaged) {
++      status = writer.AddRecord(record);
++    }
++    if (status.ok()) {
++      status = target->Sync();
++    }
++    source_owner.reset();
++    target_owner.reset();
++    if (status.ok() && reporter.damaged) {
++      std::string all;
++      status = leveldb::ReadFileToString(env, path, &all);
++      env->CreateDir(name + "/lost");
++      if (status.ok()) {
++        status = leveldb::WriteStringToFile(
++            env, all, name + "/lost/" + file + ".damaged");
++      }
++      if (status.ok()) {
++        status = env->RenameFile(good_path, path);
++      }
++    }
++    env->RemoveFile(good_path);
++    if (!status.ok()) {
++      return status;
++    }
++  }
++  return Status::OK();
++}
++
++Status TryToOpen(const Options& options,
++                 const std::string& name,
++                 KeepData step,
++                 bool verify,
++                 std::unique_ptr<leveldb::DB>* db) {
++  Status status;
++  if (step == KeepData::kRepair) {
++    status = RepairKeepingOrder(options, name);
++  } else if (step == KeepData::kReplace) {
++    status = MoveAside(options.env, name);
++  } else if (IsGameData(name) &&
++             !options.env->FileExists(name + "/CURRENT") &&
++             !options.env->FileExists(DatabaseNameForRewriteDB(name)) &&
++             !DataFiles(options.env, name).empty()) {
++    // LevelDB would make a new database here and delete these files.
++    status = Status::Corruption(name, "CURRENT is missing");
++  }
++  if (status.ok()) {
++    status = OpenDB(options, name, db);
++  }
++  if (!status.ok()) {
++    return status;
++  }
++  if (verify) {
++    status = ReadAll(**db);
++    if (!status.ok()) {
++      db->reset();
++    }
++  }
++  return status;
++}
++
++void RemoveFolder(leveldb::Env* env, const std::string& folder) {
++  std::vector<std::string> children;
++  if (!env->GetChildren(folder, &children).ok()) {
++    return;
++  }
++  for (const std::string& child : children) {
++    const std::string path = folder + "/" + child;
++    if (!env->RemoveFile(path).ok()) {
++      RemoveFolder(env, path);
++    }
++  }
++  env->RemoveDir(folder);
++}
++
++struct KeyCollector : public leveldb::WriteBatch::Handler {
++  explicit KeyCollector(std::set<std::string>& keys) : keys(keys) {}
++  void Put(const leveldb::Slice& key, const leveldb::Slice&) override {
++    keys.insert(key.ToString());
++  }
++  void Delete(const leveldb::Slice& key) override {
++    keys.insert(key.ToString());
++  }
++  std::set<std::string>& keys;
++};
++
++struct NotKept {
++  base::Lock lock;
++  NotKeptCallback callback GUARDED_BY(lock);
++  // When a file was given up.
++  std::map<base::FilePath, base::TimeTicks> given_up GUARDED_BY(lock);
++};
++
++NotKept& GetNotKept() {
++  static base::NoDestructor<NotKept> not_kept;
++  return *not_kept;
++}
++
++}  // namespace
++
++Status OpenDBKeepingData(const Options& options,
++                         const std::string& name,
++                         std::unique_ptr<leveldb::DB>* db,
++                         KeepData first,
++                         KeepData last,
++                         bool verify) {
++  const bool game = IsGameData(name);
++  verify &= game;
++  // Without `paranoid_checks`, LevelDB skips a log that it cannot read, and
++  // then deletes it. The newest saves lie nowhere else.
++  Options attempt = options;
++  attempt.paranoid_checks = true;
++  KeepData step = game && !DataFiles(options.env, name).empty()
++                      ? first
++                      : KeepData::kOpen;
++  HeldFileWait wait(base::FilePath::FromUTF8Unsafe(name));
++  while (true) {
++    // Opening alone already writes, also when a held file shows up later.
++    Status status = step == KeepData::kOpen && !verify
++                        ? Status::OK()
++                        : CheckReadable(options.env, name);
++    if (status.ok()) {
++      status = TryToOpen(attempt, name, step, verify, db);
++    }
++    if (status.ok()) {
++      return status;
++    }
++    if (!IsDamaged(status) && status.IsIOError() &&
++        !IndicatesDiskFull(status) && NamesNoManifest(options.env, name)) {
++      status = Status::Corruption(name, "CURRENT is damaged");
++    }
++    if (IsDamaged(status)) {
++      const Status readable = CheckReadable(options.env, name);
++      if (readable.ok()) {
++        LOG(ERROR) << "Damaged database, step " << static_cast<int>(step)
++                   << ": " << status.ToString();
++        if (game && step != last) {
++          step =
++              step == KeepData::kOpen ? KeepData::kRepair : KeepData::kReplace;
++          continue;
++        }
++        if (game || attempt.paranoid_checks == options.paranoid_checks) {
++          return status;
++        }
++        attempt.paranoid_checks = options.paranoid_checks;
++        continue;
++      }
++      status = readable;
++    }
++    if (!status.IsIOError()) {
++      return status;
++    }
++    if (IndicatesDiskFull(status)) {
++      ReportNotKept(base::FilePath::FromUTF8Unsafe(name));
++    } else if (wait.TryAgain()) {
++      continue;
++    }
++    LOG(ERROR) << "Database left as it is: " << status.ToString();
++    return status;
++  }
++}
++
++bool IsGameData(const std::string& path) {
++  // <profile>/Storage/ext/<name>. The name of a game is "i" and a hash in base64
++  // (GetPartitionDomain() in iwa_origin.cc), so half of all games have a "/" in
++  // it: only the part before that is looked at. The name of an extension is its
++  // id: 32 letters from a to p.
++  static constexpr std::string_view kStorage = "/Storage/ext/";
++  const std::string slashes = base::FilePath::FromUTF8Unsafe(path)
++                                  .NormalizePathSeparatorsTo('/')
++                                  .AsUTF8Unsafe();
++  const size_t start = slashes.find(kStorage);
++  // sessionStorage is no save: Chromium deletes it at the next start.
++  if (start == std::string::npos || slashes.ends_with("/Session Storage") ||
++      slashes.ends_with("/SessionStorage")) {
++    return false;
++  }
++  std::string_view name = std::string_view(slashes).substr(
++      start + kStorage.size());
++  name = name.substr(0, name.find('/'));
++  return name.starts_with('i') &&
++         (name.size() != 32 ||
++          name.find_first_not_of("abcdefghijklmnop") != std::string_view::npos);
++}
++
++base::FilePath AsidePath(const base::FilePath& path) {
++  return path.AddExtensionASCII("damaged");
++}
++
++Status MoveAside(leveldb::Env* env, const std::string& folder) {
++  if (!IsGameData(folder)) {
++    RemoveFolder(env, folder);
++    return env->FileExists(folder)
++               ? Status::IOError(folder, "could not be deleted")
++               : Status::OK();
++  }
++  if (!env->FileExists(folder)) {
++    return Status::OK();
++  }
++  const Status room = CheckRoom(env, folder);
++  if (!room.ok()) {
++    return room;
++  }
++  const std::string aside = AsidePath(base::FilePath::FromUTF8Unsafe(folder))
++                                .AsUTF8Unsafe();
++  RemoveFolder(env, aside);
++  return env->RenameFile(folder, aside);
++}
++
++void DeleteAsides(const base::FilePath& storage_partition) {
++  if (!IsGameData(storage_partition.AsUTF8Unsafe())) {
++    return;
++  }
++  base::FileEnumerator(storage_partition, /*recursive=*/true,
++                       base::FileEnumerator::DIRECTORIES)
++      .ForEach([](const base::FilePath& path) {
++        if (path.MatchesExtension(FILE_PATH_LITERAL(".damaged")) ||
++            path.BaseName().value() == FILE_PATH_LITERAL("lost")) {
++          base::DeletePathRecursively(path);
++        }
++      });
++}
++
++void MarkGameAsRemoved(const base::FilePath& storage_partition) {
++  base::FilePath folder = storage_partition;
++  while (folder.DirName().BaseName().value() != FILE_PATH_LITERAL("ext")) {
++    if (folder == folder.DirName()) {
++      return;
++    }
++    folder = folder.DirName();
++  }
++  base::WriteFile(folder.Append(kRemovedMark), std::string_view());
++}
++
++bool MayDeleteStorageFolder(const base::FilePath& folder, bool is_active) {
++  const base::FilePath mark = folder.Append(kRemovedMark);
++  if (is_active) {
++    base::DeleteFile(mark);
++    return false;
++  }
++  return !IsGameData(folder.AsUTF8Unsafe()) || base::PathExists(mark);
++}
++
++Status RepairKeepingOrder(const Options& options, const std::string& name) {
++  if (!IsGameData(name)) {
++    return leveldb::RepairDB(name, options);
++  }
++  Status status = CheckRoom(options.env, name);
++  if (status.ok()) {
++    status = EndLogsAtDamage(options.env, name);
++  }
++  if (status.ok()) {
++    status = leveldb::RepairDB(name, options);
++  }
++  std::unique_ptr<leveldb::DB> db;
++  if (status.ok()) {
++    status = OpenDB(options, name, &db);
++  }
++  if (status.ok()) {
++    // A repair puts all tables into level 0, where Get() believes the file with
++    // the highest number: that can be the one with the older value.
++    db->CompactRange(nullptr, nullptr);
++  }
++  return status;
++}
++
++bool MoveToLost(const base::FilePath& folder, const base::FilePath& file) {
++  const base::FilePath lost = folder.Append(FILE_PATH_LITERAL("lost"));
++  return base::CreateDirectory(lost) &&
++         base::Move(file, lost.Append(file.BaseName()));
++}
++
++bool IsDamaged(const Status& status) {
++  if (status.IsCorruption()) {
++    return true;
++  }
++  // CURRENT names a MANIFEST that is not there.
++  MethodID method;
++  base::File::Error error = base::File::FILE_OK;
++  return status.IsIOError() &&
++         ParseMethodAndError(status, &method, &error) == METHOD_AND_BFE &&
++         method == kNewSequentialFile &&
++         error == base::File::FILE_ERROR_NOT_FOUND;
++}
++
++// static
++Status KeptDB::Open(const Options& options,
++                    const std::string& name,
++                    KeepData first,
++                    std::unique_ptr<leveldb::DB>* db) {
++  auto kept = base::WrapUnique(new KeptDB(options, name));
++  Status status = OpenDBKeepingData(options, name, &kept->db_, first,
++                                    KeepData::kReplace, /*verify=*/true);
++  if (!status.ok() && (IsDamaged(status) || !status.IsIOError() ||
++                       !kept->OpenInMemory())) {
++    return status;
++  }
++  *db = std::move(kept);
++  return Status::OK();
++}
++
++KeptDB::KeptDB(const Options& options, const std::string& name)
++    : options_(options), name_(name) {
++  options_.paranoid_checks = true;
++}
++
++KeptDB::~KeptDB() {
++  if (memory_) {
++    ReturnToDisk();
++  }
++  db_.reset();
++}
++
++bool KeptDB::OpenInMemory() {
++  readable_ = IsGameData(name_);
++  auto memory = leveldb_chrome::NewMemEnv("ignis-kept", options_.env);
++  if (readable_) {
++    for (const std::string& path : DataFiles(options_.env, name_)) {
++      std::string data;
++      readable_ = readable_ &&
++                  leveldb::ReadFileToString(options_.env, path, &data).ok() &&
++                  leveldb::WriteStringToFile(memory.get(), data, path).ok();
++    }
++  }
++  Options options = options_;
++  options.create_if_missing = true;
++  options.paranoid_checks = false;
++  if (readable_) {
++    options.env = memory.get();
++    readable_ = OpenDB(options, name_, &db_).ok() && ReadAll(*db_).ok();
++  }
++  if (!readable_) {
++    // Somebody holds the files. The game sees no saves; what it writes now must
++    // not take their place later.
++    db_.reset();
++    memory = leveldb_chrome::NewMemEnv("ignis-kept", options_.env);
++    options.env = memory.get();
++    if (!OpenDB(options, name_, &db_).ok()) {
++      return false;
++    }
++  }
++  memory_ = std::move(memory);
++  return true;
++}
++
++bool KeptDB::ContinueInMemory() {
++  auto memory = leveldb_chrome::NewMemEnv("ignis-kept", options_.env);
++  Options options = options_;
++  options.env = memory.get();
++  options.create_if_missing = true;
++  std::unique_ptr<leveldb::DB> db;
++  if (!OpenDB(options, name_, &db).ok()) {
++    return false;
++  }
++  std::unique_ptr<leveldb::Iterator> it(
++      db_->NewIterator(leveldb::ReadOptions()));
++  for (it->SeekToFirst(); it->Valid(); it->Next()) {
++    if (!db->Put(leveldb::WriteOptions(), it->key(), it->value()).ok()) {
++      return false;
++    }
++  }
++  if (!it->status().ok()) {
++    return false;
++  }
++  it.reset();
++  db_ = std::move(db);
++  memory_ = std::move(memory);
++  return true;
++}
++
++bool KeptDB::ReturnToDisk() {
++  std::unique_ptr<leveldb::DB> disk;
++  if (!readable_ || !OpenDB(options_, name_, &disk).ok()) {
++    return false;
++  }
++  leveldb::WriteBatch batch;
++  for (const std::string& key : changed_keys_) {
++    std::string value;
++    if (db_->Get(leveldb::ReadOptions(), key, &value).ok()) {
++      batch.Put(key, value);
++    } else {
++      batch.Delete(key);
++    }
++  }
++  if (!disk->Write(leveldb::WriteOptions(), &batch).ok()) {
++    return false;
++  }
++  db_ = std::move(disk);
++  memory_.reset();
++  changed_keys_.clear();
++  return true;
++}
++
++Status KeptDB::Rewrite() {
++  if (memory_) {
++    return Status::IOError(name_, "in memory");
++  }
++  Status status = RewriteDB(options_, name_, &db_);
++  if (!db_) {
++    Status opened = OpenDBKeepingData(options_, name_, &db_);
++    if (!opened.ok() && !OpenInMemory()) {
++      return opened;
++    }
++  }
++  return status;
++}
++
++Status KeptDB::Put(const leveldb::WriteOptions& options,
++                   const leveldb::Slice& key,
++                   const leveldb::Slice& value) {
++  return leveldb::DB::Put(options, key, value);
++}
++
++Status KeptDB::Delete(const leveldb::WriteOptions& options,
++                      const leveldb::Slice& key) {
++  return leveldb::DB::Delete(options, key);
++}
++
++Status KeptDB::Write(const leveldb::WriteOptions& options,
++                     leveldb::WriteBatch* updates) {
++  if (!memory_) {
++    // After a failed write the log on the disk may end in half a record.
++    // LevelDB would write on behind it, where the next start cannot read.
++    const Status status = db_->Write(options, updates);
++    if (status.ok() || !IsGameData(name_) || !ContinueInMemory()) {
++      return status;
++    }
++  }
++  const Status status = db_->Write(options, updates);
++  KeyCollector collector(changed_keys_);
++  updates->Iterate(&collector);
++  if (!ReturnToDisk()) {
++    ReportNotKept(base::FilePath::FromUTF8Unsafe(name_));
++  }
++  return status;
++}
++
++Status KeptDB::Get(const leveldb::ReadOptions& options,
++                   const leveldb::Slice& key,
++                   std::string* value) {
++  return db_->Get(options, key, value);
++}
++
++leveldb::Iterator* KeptDB::NewIterator(const leveldb::ReadOptions& options) {
++  return db_->NewIterator(options);
++}
++
++const leveldb::Snapshot* KeptDB::GetSnapshot() {
++  return db_->GetSnapshot();
++}
++
++void KeptDB::ReleaseSnapshot(const leveldb::Snapshot* snapshot) {
++  db_->ReleaseSnapshot(snapshot);
++}
++
++bool KeptDB::GetProperty(const leveldb::Slice& property, std::string* value) {
++  return db_->GetProperty(property, value);
++}
++
++void KeptDB::GetApproximateSizes(const leveldb::Range* range,
++                                 int n,
++                                 uint64_t* sizes) {
++  db_->GetApproximateSizes(range, n, sizes);
++}
++
++void KeptDB::CompactRange(const leveldb::Slice* begin,
++                          const leveldb::Slice* end) {
++  db_->CompactRange(begin, end);
++}
++
++void SetNotKeptCallback(NotKeptCallback callback) {
++  NotKept& not_kept = GetNotKept();
++  base::AutoLock lock(not_kept.lock);
++  not_kept.callback = std::move(callback);
++}
++
++void ReportNotKept(const base::FilePath& path) {
++  NotKept& not_kept = GetNotKept();
++  NotKeptCallback callback;
++  {
++    base::AutoLock lock(not_kept.lock);
++    callback = not_kept.callback;
++  }
++  if (callback) {
++    callback.Run(path);
++  }
++}
++
++HeldFileWait::HeldFileWait(const base::FilePath& path)
++    : path_(path), end_(Now() + g_held_file_timeout) {
++  NotKept& not_kept = GetNotKept();
++  base::AutoLock lock(not_kept.lock);
++  const auto given_up = not_kept.given_up.find(path);
++  if (given_up != not_kept.given_up.end() &&
++      Now() - given_up->second < base::Minutes(1)) {
++    end_ = base::TimeTicks();
++  }
++}
++
++HeldFileWait::~HeldFileWait() {
++  if (!given_up_) {
++    NotKept& not_kept = GetNotKept();
++    base::AutoLock lock(not_kept.lock);
++    not_kept.given_up.erase(path_);
++  }
++}
++
++bool HeldFileWait::TryAgain() {
++  if (Now() < end_) {
++    base::PlatformThread::Sleep(base::Milliseconds(100));
++    return true;
++  }
++  given_up_ = true;
++  {
++    NotKept& not_kept = GetNotKept();
++    base::AutoLock lock(not_kept.lock);
++    not_kept.given_up.insert_or_assign(path_, Now());
++  }
++  ReportNotKept(path_);
++  return false;
++}
++
++// static
++base::AutoReset<base::TimeDelta> HeldFileWait::SetTimeoutForTesting(
++    base::TimeDelta timeout) {
++  return base::AutoReset<base::TimeDelta>(&g_held_file_timeout, timeout);
++}
++
++}  // namespace leveldb_env
+diff --git a/third_party/leveldatabase/ignis_keep_data.h b/third_party/leveldatabase/ignis_keep_data.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d813a3a302cdf261fb10292d08971fb7bfdc7fa
+--- /dev/null
++++ b/third_party/leveldatabase/ignis_keep_data.h
+@@ -0,0 +1,179 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Databases whose contents a person would miss: the saves of a game.
++// leveldb_env::OpenDB() reports a file that another program holds for a moment
++// and a damaged database alike, and its callers answer both by deleting.
++
++#ifndef THIRD_PARTY_LEVELDATABASE_IGNIS_KEEP_DATA_H_
++#define THIRD_PARTY_LEVELDATABASE_IGNIS_KEEP_DATA_H_
++
++#include <memory>
++#include <set>
++#include <string>
++
++#include "base/auto_reset.h"
++#include "base/files/file_path.h"
++#include "base/functional/callback_forward.h"
++#include "base/time/time.h"
++#include "third_party/leveldatabase/env_chromium.h"
++#include "third_party/leveldatabase/src/include/leveldb/db.h"
++
++namespace leveldb_env {
++
++// How far OpenDBKeepingData() goes with a damaged database.
++enum class KeepData {
++  kOpen,
++  // leveldb::RepairDB(). The files that it replaces stay in the folder "lost".
++  kRepair,
++  // Move it aside and make a new one.
++  kReplace,
++};
++
++// Opens `name`.
++// - A file that cannot be read now (another program holds it, no right to it):
++//   tried again for a few seconds. Then the error is returned, nothing on the
++//   disk has changed, and ReportNotKept() is called.
++// - Damage: the steps of KeepData, from `first` to `last`. A step is only taken
++//   when every file can be read, because it leaves out what it cannot read.
++//   Outside of IsGameData() only kOpen: the caller deletes, as in Chromium.
++//   Then, without `options.paranoid_checks`, the damaged part of a log is left
++//   out, also as in Chromium.
++// `verify` reads the whole database of a game, so that damage and held files
++// show now.
++LEVELDB_EXPORT leveldb::Status OpenDBKeepingData(
++    const Options& options,
++    const std::string& name,
++    std::unique_ptr<leveldb::DB>* db,
++    KeepData first = KeepData::kOpen,
++    KeepData last = KeepData::kReplace,
++    bool verify = false);
++
++// Whether `path` is a save: it lies in the storage of a game (an isolated app)
++// and is not its sessionStorage. Only there is damaged data kept: a copy of the
++// data of web sites would survive "Clear browsing data".
++LEVELDB_EXPORT bool IsGameData(const std::string& path);
++
++// "<path>.damaged".
++LEVELDB_EXPORT base::FilePath AsidePath(const base::FilePath& path);
++
++// Renames `folder` to AsidePath(), in place of an older one. Outside of the
++// storage of games it is deleted instead. On a full disk nothing happens.
++LEVELDB_EXPORT leveldb::Status MoveAside(leveldb::Env* env,
++                                         const std::string& folder);
++
++// Deletes what MoveAside() and repairs left in the storage folder of a game.
++LEVELDB_EXPORT void DeleteAsides(const base::FilePath& storage_partition);
++
++// The clean-up of storage folders at the start deletes those that no app and no
++// extension claims. The list of apps can be lost, so the folder of a game also
++// needs the mark that is set when a person removes the game.
++LEVELDB_EXPORT void MarkGameAsRemoved(const base::FilePath& storage_partition);
++// `folder` is one of <profile>/Storage/ext. A mark on an active one is old.
++LEVELDB_EXPORT bool MayDeleteStorageFolder(const base::FilePath& folder,
++                                           bool is_active);
++
++// leveldb::RepairDB(). For a game, the database is then what it was at some
++// moment: nothing that was written behind the damage is in it, because the
++// steps before that are lost.
++LEVELDB_EXPORT leveldb::Status RepairKeepingOrder(const Options& options,
++                                                  const std::string& name);
++
++// Moves a file of a game that no database knows any more into the folder "lost"
++// in `folder`, where no new file can take its place.
++LEVELDB_EXPORT bool MoveToLost(const base::FilePath& folder,
++                               const base::FilePath& file);
++
++// Whether the status of an attempt to open a database means damage.
++LEVELDB_EXPORT bool IsDamaged(const leveldb::Status& status);
++
++// A small database on the disk that is written while the page runs
++// (localStorage). If its files stay held, it is an empty one in memory, and
++// never comes near the disk again. For a game also:
++// - The disk takes nothing more: it goes on in memory, calls ReportNotKept(),
++//   and returns to the disk with the next write that fits, or when it closes.
++// - The files can be read but not written: the same from the start.
++class LEVELDB_EXPORT KeptDB : public leveldb::DB {
++ public:
++  static leveldb::Status Open(const Options& options,
++                              const std::string& name,
++                              KeepData first,
++                              std::unique_ptr<leveldb::DB>* db);
++  ~KeptDB() override;
++
++  // leveldb_env::RewriteDB().
++  leveldb::Status Rewrite();
++  // The database behind this one, for memory dumps.
++  leveldb::DB* inner() { return db_.get(); }
++
++  // leveldb::DB:
++  leveldb::Status Put(const leveldb::WriteOptions& options,
++                      const leveldb::Slice& key,
++                      const leveldb::Slice& value) override;
++  leveldb::Status Delete(const leveldb::WriteOptions& options,
++                         const leveldb::Slice& key) override;
++  leveldb::Status Write(const leveldb::WriteOptions& options,
++                        leveldb::WriteBatch* updates) override;
++  leveldb::Status Get(const leveldb::ReadOptions& options,
++                      const leveldb::Slice& key,
++                      std::string* value) override;
++  leveldb::Iterator* NewIterator(const leveldb::ReadOptions& options) override;
++  const leveldb::Snapshot* GetSnapshot() override;
++  void ReleaseSnapshot(const leveldb::Snapshot* snapshot) override;
++  bool GetProperty(const leveldb::Slice& property, std::string* value) override;
++  void GetApproximateSizes(const leveldb::Range* range,
++                           int n,
++                           uint64_t* sizes) override;
++  void CompactRange(const leveldb::Slice* begin,
++                    const leveldb::Slice* end) override;
++
++ private:
++  KeptDB(const Options& options, const std::string& name);
++
++  // With what the files on the disk hold, or, if they cannot be read, empty.
++  bool OpenInMemory();
++  // With what `db_` holds.
++  bool ContinueInMemory();
++  // Writes what changed since then to the disk, and goes on there.
++  bool ReturnToDisk();
++
++  Options options_;
++  const std::string name_;
++  // Set while `db_` is a copy in memory.
++  std::unique_ptr<leveldb::Env> memory_;
++  std::unique_ptr<leveldb::DB> db_;
++  bool readable_ = true;
++  std::set<std::string> changed_keys_;
++};
++
++// Tells that the saves under `path` cannot be read or written now. In the
++// browser process a callback turns it into a message for the player; it may
++// run on any thread.
++using NotKeptCallback = base::RepeatingCallback<void(const base::FilePath&)>;
++LEVELDB_EXPORT void SetNotKeptCallback(NotKeptCallback callback);
++LEVELDB_EXPORT void ReportNotKept(const base::FilePath& path);
++
++// For a loop that tries to open a held file for a few seconds.
++class LEVELDB_EXPORT HeldFileWait {
++ public:
++  explicit HeldFileWait(const base::FilePath& path);
++  HeldFileWait(const HeldFileWait&) = delete;
++  HeldFileWait& operator=(const HeldFileWait&) = delete;
++  ~HeldFileWait();
++  // Waits a moment and returns true. When the time is over: ReportNotKept() and
++  // false; then others that want the same file do not wait again for a minute,
++  // or until it could be opened.
++  bool TryAgain();
++  static base::AutoReset<base::TimeDelta> SetTimeoutForTesting(
++      base::TimeDelta timeout);
++
++ private:
++  base::FilePath path_;
++  base::TimeTicks end_;
++  bool given_up_ = false;
++};
++
++}  // namespace leveldb_env
++
++#endif  // THIRD_PARTY_LEVELDATABASE_IGNIS_KEEP_DATA_H_
+diff --git a/third_party/leveldatabase/ignis_keep_data_unittest.cc b/third_party/leveldatabase/ignis_keep_data_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b123c96902df28af4b4abfaecb7037d1c20e796
+--- /dev/null
++++ b/third_party/leveldatabase/ignis_keep_data_unittest.cc
+@@ -0,0 +1,514 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/leveldatabase/ignis_keep_data.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/leveldatabase/ignis_held_file_for_testing.h"
++
++#define FPL FILE_PATH_LITERAL
++
++namespace leveldb_env {
++namespace {
++
++class IgnisKeepDataTest : public testing::Test {
++ public:
++  IgnisKeepDataTest() {
++    EXPECT_TRUE(temp_.CreateUniqueTempDir());
++    folder_ = temp_.GetPath()
++                  .AppendASCII("Storage")
++                  .AppendASCII("ext")
++                  .AppendASCII("iTestGameAbcdefg")
++                  .AppendASCII("def")
++                  .AppendASCII("leveldb");
++    EXPECT_TRUE(base::CreateDirectory(folder_.DirName()));
++    SetNotKeptCallback(base::BindLambdaForTesting(
++        [this](const base::FilePath& path) { ++not_kept_; }));
++  }
++  ~IgnisKeepDataTest() override { SetNotKeptCallback({}); }
++
++ protected:
++  using DB = std::unique_ptr<leveldb::DB>;
++
++  Options MakeOptions() {
++    Options options;
++    options.create_if_missing = true;
++    options.env = &disk_;
++    return options;
++  }
++  std::string name() const { return folder_.AsUTF8Unsafe(); }
++
++  DB Open(KeepData first = KeepData::kOpen) {
++    DB db;
++    const leveldb::Status status =
++        KeptDB::Open(MakeOptions(), name(), first, &db);
++    EXPECT_TRUE(status.ok()) << status.ToString();
++    return db;
++  }
++  static bool Put(DB& db, const std::string& key, const std::string& value) {
++    return db->Put(leveldb::WriteOptions(), key, value).ok();
++  }
++  static std::string Get(DB& db, const std::string& key) {
++    std::string value;
++    const leveldb::Status status =
++        db->Get(leveldb::ReadOptions(), key, &value);
++    return status.ok() ? value : status.IsNotFound() ? "(none)" : "(error)";
++  }
++  // One value in a table file, a newer one of the same key and another key in
++  // the log.
++  void MakeSaves() {
++    DB db = Open();
++    ASSERT_TRUE(Put(db, "old", "in the table"));
++    ASSERT_TRUE(Put(db, "level", "1"));
++    static_cast<KeptDB*>(db.get())->CompactRange(nullptr, nullptr);
++    ASSERT_TRUE(Put(db, "level", "2"));
++    ASSERT_TRUE(Put(db, "new", "in the log"));
++  }
++  // With a name that no system allows: not "not found", as for a missing file.
++  void MakeWrongCurrent() {
++    ASSERT_TRUE(base::WriteFile(folder_.AppendASCII("CURRENT"),
++                                "MANI\x1c\x1f\x09\x0e-000002\n"));
++  }
++  base::FilePath Aside() const { return AsidePath(folder_); }
++
++  base::test::TaskEnvironment task_environment_;
++  base::ScopedTempDir temp_;
++  base::FilePath folder_;
++  DiskThatFills disk_;
++  int not_kept_ = 0;
++};
++
++constexpr const base::FilePath::CharType* kFiles[] = {
++    FPL("CURRENT"), FPL("MANIFEST-*"), FPL("*.log"), FPL("*.ldb")};
++
++TEST_F(IgnisKeepDataTest, WaitsForHeldFile) {
++  for (const auto* pattern : kFiles) {
++    SCOPED_TRACE(base::FilePath(pattern));
++    MakeSaves();
++    HeldFile held(FindFile(folder_, pattern));
++    held.ReleaseAfter(base::Milliseconds(400));
++    DB db = Open();
++    EXPECT_EQ(Get(db, "old"), "in the table");
++    EXPECT_EQ(Get(db, "level"), "2");
++    EXPECT_EQ(Get(db, "new"), "in the log");
++    EXPECT_EQ(not_kept_, 0);
++    EXPECT_FALSE(base::PathExists(Aside()));
++  }
++}
++
++TEST_F(IgnisKeepDataTest, LeavesHeldFilesAlone) {
++  const auto timeout =
++      HeldFileWait::SetTimeoutForTesting(base::Milliseconds(300));
++  MakeSaves();
++  int expected = 0;
++  for (const auto* pattern : kFiles) {
++    SCOPED_TRACE(base::FilePath(pattern));
++    const std::map<base::FilePath, std::string> before = ReadFolder(folder_);
++    {
++      HeldFile held(FindFile(folder_, pattern));
++      DB db = Open();
++      EXPECT_EQ(not_kept_, ++expected);
++      // The game starts without its saves, and what it writes then does not
++      // take their place.
++      EXPECT_EQ(Get(db, "level"), "(none)");
++      EXPECT_TRUE(Put(db, "level", "0"));
++      EXPECT_EQ(Get(db, "level"), "0");
++      expected = not_kept_;
++      db.reset();
++    }
++    EXPECT_EQ(ReadFolder(folder_), before);
++  }
++  DB db = Open();
++  EXPECT_EQ(Get(db, "level"), "2");
++  EXPECT_EQ(Get(db, "old"), "in the table");
++}
++
++// The copy that RewriteDB() did not finish does not take the place of saves
++// that are only held, and is not deleted before they are open.
++TEST_F(IgnisKeepDataTest, HalfCopyDoesNotReplaceHeldSaves) {
++  MakeSaves();
++  {
++    DB copy;
++    ASSERT_TRUE(
++        OpenDB(MakeOptions(), DatabaseNameForRewriteDB(name()), &copy).ok());
++    ASSERT_TRUE(Put(copy, "level", "half"));
++  }
++  const std::map<base::FilePath, std::string> before =
++      ReadFolder(folder_.DirName());
++  {
++    HeldFile held(FindFile(folder_, FPL("MANIFEST-*")));
++    std::unique_ptr<leveldb::DB> db;
++    EXPECT_FALSE(OpenDB(MakeOptions(), name(), &db).ok());
++  }
++  EXPECT_EQ(ReadFolder(folder_.DirName()), before);
++  DB db = Open();
++  EXPECT_EQ(Get(db, "level"), "2");
++}
++
++// A file held during the repair of another one must not count as damaged too.
++TEST_F(IgnisKeepDataTest, DoesNotRepairAroundHeldFile) {
++  const auto timeout =
++      HeldFileWait::SetTimeoutForTesting(base::Milliseconds(300));
++  MakeSaves();
++  ASSERT_TRUE(base::DeleteFile(FindFile(folder_, FPL("MANIFEST-*"))));
++  const std::map<base::FilePath, std::string> before = ReadFolder(folder_);
++  {
++    HeldFile held(FindFile(folder_, FPL("*.log")));
++    DB db = Open();
++    EXPECT_EQ(Get(db, "level"), "(none)");
++  }
++  EXPECT_EQ(ReadFolder(folder_), before);
++  DB db = Open();
++  EXPECT_EQ(Get(db, "level"), "2");
++  EXPECT_EQ(Get(db, "new"), "in the log");
++}
++
++TEST_F(IgnisKeepDataTest, RepairsMissingManifest) {
++  MakeSaves();
++  ASSERT_TRUE(base::DeleteFile(FindFile(folder_, FPL("MANIFEST-*"))));
++  DB db = Open();
++  EXPECT_EQ(Get(db, "old"), "in the table");
++  EXPECT_EQ(Get(db, "level"), "2");
++  EXPECT_EQ(Get(db, "new"), "in the log");
++}
++
++TEST_F(IgnisKeepDataTest, RepairsMissingCurrent) {
++  MakeSaves();
++  ASSERT_TRUE(base::DeleteFile(folder_.AppendASCII("CURRENT")));
++  DB db = Open();
++  EXPECT_EQ(Get(db, "old"), "in the table");
++  EXPECT_EQ(Get(db, "level"), "2");
++  EXPECT_EQ(Get(db, "new"), "in the log");
++}
++
++TEST_F(IgnisKeepDataTest, RepairsWrongCurrent) {
++  MakeSaves();
++  MakeWrongCurrent();
++  {
++    DB db = Open();
++    EXPECT_EQ(Get(db, "level"), "2");
++  }
++  ASSERT_TRUE(base::WriteFile(folder_.AppendASCII("CURRENT"), ""));
++  DB db = Open();
++  EXPECT_EQ(Get(db, "level"), "2");
++  EXPECT_EQ(not_kept_, 0);
++}
++
++// What was written behind the damage builds on what was in it.
++TEST_F(IgnisKeepDataTest, NoLaterStepWithoutTheEarlierOnes) {
++  {
++    DB db = Open();
++    for (int i = 0; i < 9; ++i) {
++      ASSERT_TRUE(Put(db, base::NumberToString(i), std::string(9000, 'x')));
++    }
++  }
++  const base::FilePath path = FindFile(folder_, FPL("*.log"));
++  std::string log;
++  ASSERT_TRUE(base::ReadFileToString(path, &log));
++  log[9100 * 3 + 500] ^= 1;
++  ASSERT_TRUE(base::WriteFile(path, log));
++  DB db = Open();
++  for (int i = 0; i < 9; ++i) {
++    EXPECT_EQ(Get(db, base::NumberToString(i)) == "(none)", i >= 3) << i;
++  }
++}
++
++TEST_F(IgnisKeepDataTest, RepairsDamagedManifest) {
++  MakeSaves();
++  DamageFile(FindFile(folder_, FPL("MANIFEST-*")));
++  DB db = Open();
++  EXPECT_EQ(Get(db, "old"), "in the table");
++  EXPECT_EQ(Get(db, "level"), "2");
++  EXPECT_EQ(Get(db, "new"), "in the log");
++}
++
++TEST_F(IgnisKeepDataTest, KeepsDamagedLogAndTable) {
++  for (const auto* pattern : {FPL("*.log"), FPL("*.ldb")}) {
++    SCOPED_TRACE(base::FilePath(pattern));
++    ASSERT_TRUE(base::DeletePathRecursively(folder_));
++    MakeSaves();
++    const base::FilePath path = FindFile(folder_, pattern);
++    DamageFile(path);
++    std::string damaged;
++    ASSERT_TRUE(base::ReadFileToString(path, &damaged));
++    {
++      DB db = Open();
++      if (path.MatchesExtension(FPL(".log"))) {
++        EXPECT_EQ(Get(db, "old"), "in the table");
++      } else {
++        EXPECT_EQ(Get(db, "level"), "2");
++        EXPECT_EQ(Get(db, "new"), "in the log");
++      }
++      EXPECT_TRUE(Put(db, "next", "3"));
++    }
++    // The damaged file is still there.
++    std::string lost;
++    base::FilePath lost_path =
++        folder_.AppendASCII("lost").Append(path.BaseName());
++    if (path.MatchesExtension(FPL(".log"))) {
++      lost_path = lost_path.AddExtensionASCII("damaged");
++    }
++    EXPECT_TRUE(base::ReadFileToString(lost_path, &lost));
++    EXPECT_EQ(lost, damaged);
++    DB db = Open();
++    EXPECT_EQ(Get(db, "next"), "3");
++  }
++}
++
++// A table with a higher number can hold the older value: LevelDB writes new
++// saves to the disk while it compacts old ones.
++TEST_F(IgnisKeepDataTest, RepairFindsNewestValueInOlderFile) {
++  Options options = MakeOptions();
++  options.reuse_logs = false;  // Each open turns the log into a table.
++  for (const std::string value : {"1", "2", "3"}) {
++    DB db;
++    ASSERT_TRUE(KeptDB::Open(options, name(), KeepData::kOpen, &db).ok());
++    ASSERT_TRUE(Put(db, value == "3" ? "other" : "level", value));
++  }
++  const base::FilePath older = FindFile(folder_, FPL("*.ldb"));
++  const base::FilePath swap = folder_.AppendASCII("swap");
++  ASSERT_TRUE(base::Move(older, swap));
++  const base::FilePath newer = FindFile(folder_, FPL("*.ldb"));
++  ASSERT_TRUE(base::Move(newer, older));
++  ASSERT_TRUE(base::Move(swap, newer));
++  ASSERT_TRUE(base::DeleteFile(FindFile(folder_, FPL("MANIFEST-*"))));
++  DB db = Open();
++  EXPECT_EQ(Get(db, "level"), "2");
++  EXPECT_EQ(Get(db, "other"), "3");
++}
++
++TEST_F(IgnisKeepDataTest, PutsAsideWhatCannotBeRepaired) {
++  for (const std::string value : {"first", "second"}) {
++    {
++      DB db = Open(KeepData::kReplace);
++      EXPECT_EQ(Get(db, "level"), "(none)");
++      ASSERT_TRUE(Put(db, "level", value));
++    }
++  }
++  // One copy, the newest.
++  Open(KeepData::kReplace).reset();
++  std::unique_ptr<leveldb::DB> db;
++  ASSERT_TRUE(
++      OpenDB(MakeOptions(), Aside().AsUTF8Unsafe(), &db).ok());
++  EXPECT_EQ(Get(db, "level"), "second");
++  db.reset();
++  DeleteAsides(folder_.DirName());
++  EXPECT_FALSE(base::PathExists(Aside()));
++  EXPECT_TRUE(base::PathExists(folder_));
++}
++
++// RepairDB() would leave the log out, and say that all went well.
++TEST_F(IgnisKeepDataTest, NoRepairWithoutRoom) {
++  MakeSaves();
++  ASSERT_TRUE(base::DeleteFile(FindFile(folder_, FPL("MANIFEST-*"))));
++  const std::map<base::FilePath, std::string> before =
++      ReadFolder(folder_.DirName());
++  disk_.room = 5000;
++  for (const KeepData step : {KeepData::kOpen, KeepData::kReplace}) {
++    DB db = Open(step);
++    EXPECT_GT(std::exchange(not_kept_, 0), 0);
++    EXPECT_TRUE(Put(db, "level", "0"));
++    db.reset();
++    EXPECT_EQ(ReadFolder(folder_.DirName()), before);
++  }
++  disk_.room = std::nullopt;
++  DB db = Open();
++  EXPECT_EQ(Get(db, "level"), "2");
++  EXPECT_EQ(Get(db, "new"), "in the log");
++}
++
++TEST_F(IgnisKeepDataTest, FullDiskWhilePlaying) {
++  {
++    DB db = Open();
++    ASSERT_TRUE(Put(db, "a", "1"));
++    disk_.room = 0;
++    EXPECT_TRUE(Put(db, "b", "2"));
++    EXPECT_EQ(not_kept_, 1);
++    EXPECT_EQ(Get(db, "a"), "1");
++    EXPECT_EQ(Get(db, "b"), "2");
++    EXPECT_TRUE(db->Delete(leveldb::WriteOptions(), "a").ok());
++    // Room again: the next save takes the others along.
++    disk_.room = std::nullopt;
++    EXPECT_TRUE(Put(db, "c", "3"));
++    const int not_kept = not_kept_;
++    EXPECT_TRUE(Put(db, "d", "4"));
++    EXPECT_EQ(not_kept_, not_kept);
++  }
++  DB db = Open();
++  EXPECT_EQ(Get(db, "a"), "(none)");
++  EXPECT_EQ(Get(db, "b"), "2");
++  EXPECT_EQ(Get(db, "c"), "3");
++  EXPECT_EQ(Get(db, "d"), "4");
++}
++
++TEST_F(IgnisKeepDataTest, FullDiskUntilTheEnd) {
++  {
++    DB db = Open();
++    ASSERT_TRUE(Put(db, "a", "1"));
++    disk_.room = 0;
++    EXPECT_TRUE(Put(db, "b", "2"));
++    disk_.room = std::nullopt;  // The game is closed after room was made.
++  }
++  {
++    DB db = Open();
++    EXPECT_EQ(Get(db, "a"), "1");
++    EXPECT_EQ(Get(db, "b"), "2");
++    disk_.room = 0;
++    EXPECT_TRUE(Put(db, "b", "3"));
++  }
++  disk_.room = std::nullopt;
++  DB db = Open();  // Still full at the end: the older saves are there.
++  EXPECT_EQ(Get(db, "a"), "1");
++  EXPECT_EQ(Get(db, "b"), "2");
++}
++
++TEST_F(IgnisKeepDataTest, FullDiskFromTheStart) {
++  MakeSaves();
++  disk_.room = 0;
++  {
++    DB db = Open();
++    EXPECT_EQ(not_kept_, 1);
++    EXPECT_EQ(Get(db, "old"), "in the table");
++    EXPECT_EQ(Get(db, "level"), "2");
++    EXPECT_TRUE(Put(db, "level", "3"));
++    EXPECT_EQ(Get(db, "level"), "3");
++    disk_.room = std::nullopt;
++    EXPECT_TRUE(Put(db, "level", "4"));
++  }
++  DB db = Open();
++  EXPECT_EQ(Get(db, "old"), "in the table");
++  EXPECT_EQ(Get(db, "level"), "4");
++}
++
++// The clean-up after "Clear browsing data" copies what it can read, and then
++// deletes the original.
++TEST_F(IgnisKeepDataTest, RewriteDoesNotForgetWhatItCannotRead) {
++  {
++    DB db = Open();
++    for (const char* key : {"a", "b"}) {
++      ASSERT_TRUE(Put(db, key, std::string(5000, 'x')));
++    }
++    static_cast<KeptDB*>(db.get())->CompactRange(nullptr, nullptr);
++  }
++  DamageFile(FindFile(folder_, FPL("*.ldb")));
++  const std::map<base::FilePath, std::string> before = ReadFolder(folder_);
++  std::unique_ptr<leveldb::DB> db;
++  Options options = MakeOptions();
++  options.paranoid_checks = true;
++  ASSERT_TRUE(OpenDB(options, name(), &db).ok());
++  EXPECT_FALSE(RewriteDB(options, name(), &db).ok());
++  db.reset();
++  EXPECT_EQ(ReadFolder(folder_)[FindFile(folder_, FPL("*.ldb"))],
++            before.at(FindFile(folder_, FPL("*.ldb"))));
++}
++
++// The game asks for the same database many times while it starts.
++TEST_F(IgnisKeepDataTest, WaitsOnceForHeldFile) {
++  const auto timeout = HeldFileWait::SetTimeoutForTesting(base::Seconds(2));
++  MakeSaves();
++  {
++    HeldFile held(FindFile(folder_, FPL("CURRENT")));
++    const base::TimeTicks start = base::TimeTicks::Now();
++    Open();
++    const base::TimeTicks given_up = base::TimeTicks::Now();
++    EXPECT_GE(given_up - start, base::Seconds(2));
++    Open();
++    EXPECT_LT(base::TimeTicks::Now() - given_up, base::Seconds(1));
++  }
++  DB db = Open();
++  EXPECT_EQ(Get(db, "level"), "2");
++  db.reset();
++  // LevelDB itself waits a second for its lock at each attempt.
++  HeldFile held(FindFile(folder_, FPL("LOCK")));
++  const base::TimeTicks start = base::TimeTicks::Now();
++  Open();
++  EXPECT_GE(base::TimeTicks::Now() - start, base::Seconds(2));
++  EXPECT_LT(base::TimeTicks::Now() - start, base::Seconds(6));
++}
++
++// A web page: a held file is waited for and never deleted either. Damage is
++// left to the caller, who deletes, and no copy stays.
++TEST_F(IgnisKeepDataTest, WebPage) {
++  folder_ = temp_.GetPath().AppendASCII("Local Storage").AppendASCII("leveldb");
++  ASSERT_TRUE(base::CreateDirectory(folder_.DirName()));
++  MakeSaves();
++  {
++    const auto timeout =
++        HeldFileWait::SetTimeoutForTesting(base::Milliseconds(300));
++    const std::map<base::FilePath, std::string> before = ReadFolder(folder_);
++    {
++      HeldFile held(FindFile(folder_, FPL("*.log")));
++      DB db = Open();
++      EXPECT_TRUE(Put(db, "level", "0"));
++    }
++    EXPECT_EQ(ReadFolder(folder_), before);
++  }
++  Open();
++  {
++    HeldFile held(FindFile(folder_, FPL("*.log")));
++    held.ReleaseAfter(base::Milliseconds(400));
++    DB db = Open();
++    EXPECT_EQ(Get(db, "level"), "2");
++  }
++  ASSERT_TRUE(base::DeleteFile(FindFile(folder_, FPL("MANIFEST-*"))));
++  DB db;
++  EXPECT_FALSE(
++      KeptDB::Open(MakeOptions(), name(), KeepData::kOpen, &db).ok());
++  MakeWrongCurrent();
++  leveldb::Status status =
++      KeptDB::Open(MakeOptions(), name(), KeepData::kOpen, &db);
++  EXPECT_TRUE(IsDamaged(status)) << status.ToString();
++  EXPECT_FALSE(base::PathExists(folder_.AppendASCII("lost")));
++  EXPECT_TRUE(MoveAside(&disk_, name()).ok());
++  EXPECT_FALSE(base::PathExists(folder_));
++  EXPECT_FALSE(base::PathExists(Aside()));
++}
++
++TEST_F(IgnisKeepDataTest, IsGameData) {
++  EXPECT_TRUE(IsGameData(
++      "/p/Storage/ext/ixhWrMZlUCk1eUZYDqDyJy4DZzylqxRZWbMlA4WqsfTo=/def/x"));
++  EXPECT_TRUE(IsGameData("/p/Storage/ext/ixhWrMZlUCk1eUZY/def/x"));
++  EXPECT_TRUE(IsGameData("/p/Storage/ext/ixhWr/ZlUCk1eUZY/def/x"));
++  EXPECT_TRUE(IsGameData("/p/Storage/ext/i/hWrMZlUCk1eUZY/def/x"));
++  EXPECT_TRUE(IsGameData("/p/Storage/ext/ixhWrMZlUCk1eUZY"));
++  EXPECT_FALSE(
++      IsGameData("/p/Storage/ext/ixhWrMZlUCk1eUZY/def/Session Storage"));
++  // Extensions.
++  EXPECT_FALSE(IsGameData("/p/Storage/ext/iabcdefghijklmnopabcdefghijklmno/x"));
++  EXPECT_FALSE(IsGameData("/p/Storage/ext/abcdefghijklmnopabcdefghijklmnop/x"));
++  EXPECT_FALSE(IsGameData("/p/Local Storage/leveldb"));
++#if BUILDFLAG(IS_WIN)
++  EXPECT_TRUE(IsGameData("C:\\p\\Storage\\ext\\ixhWrMZlUCk1eUZY\\def"));
++#endif
++}
++
++TEST_F(IgnisKeepDataTest, StorageFolderNeedsMark) {
++  const base::FilePath game = temp_.GetPath()
++                                  .AppendASCII("Storage")
++                                  .AppendASCII("ext")
++                                  .AppendASCII("iTestGameAbcdefg");
++  const base::FilePath extension =
++      game.DirName().AppendASCII("abcdefghijklmnopabcdefghijklmnop");
++  EXPECT_TRUE(MayDeleteStorageFolder(extension, /*is_active=*/false));
++  EXPECT_FALSE(MayDeleteStorageFolder(extension, /*is_active=*/true));
++  EXPECT_FALSE(MayDeleteStorageFolder(game, /*is_active=*/false));
++  MarkGameAsRemoved(game.AppendASCII("rest").AppendASCII("def"));
++  EXPECT_TRUE(MayDeleteStorageFolder(game, /*is_active=*/false));
++  // Installed again before the clean-up.
++  EXPECT_FALSE(MayDeleteStorageFolder(game, /*is_active=*/true));
++  EXPECT_FALSE(MayDeleteStorageFolder(game, /*is_active=*/false));
++}
++
++}  // namespace
++}  // namespace leveldb_env

@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lamplighter</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000 }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab }
+  #count, #help { position: fixed; left: 24px; color: #fff; font: 600 22px/1.3 system-ui, sans-serif; text-shadow: 0 1px 6px #000a }
+  #count { top: 18px }
+  #help { bottom: 18px; font-size: 16px; font-weight: 400 }
+</style>
+<canvas id="view"></canvas>
+<div id="count">loading</div>
+<div id="help"></div>
+<script type="module" src="game.js"></script>

@@ -1,0 +1,17 @@
+# Patches that go into Dawn, in this order.
+0001-ray-query-frontend.patch
+0002-ray-query-d3d12.patch
+0003-ray-query-metal.patch
+0004-ray-query-doc.patch
+0005-chromium-warnings.patch
+0010-upscale.patch
+0011-upscale-gn.patch
+0012-upscale-d3d12.patch
+0013-upscale-ask-later.patch
+0014-upscale-any-gpu.patch
+0015-fuzz-repairs.patch
+0016-metal-compute-tables.patch
+0017-upscale-truth.patch
+0018-singular-instances.patch
+0019-fast-start.patch
+0021-metalfx-warm-up.patch

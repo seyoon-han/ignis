@@ -1,0 +1,66 @@
+diff --git a/scripts/dawn_features.gni b/scripts/dawn_features.gni
+index 9605846..78d9884 100644
+--- a/scripts/dawn_features.gni
++++ b/scripts/dawn_features.gni
+@@ -135,6 +135,10 @@ declare_args() {
+   # Enables the compilation of Dawn's D3D12 backend
+   dawn_enable_d3d12 = is_win
+ 
++  # Folder of the NVIDIA NGX SDK (include/ and nvsdk_ngx_s.lib) for DLSS in the
++  # D3D12 backend. Empty: upscaling uses the built-in filter only.
++  dawn_upscale_ngx_dir = ""
++
+   # Enables the compilation of Dawn's Metal backend
+   dawn_enable_metal = is_mac || is_ios
+ 
+diff --git a/src/dawn/native/BUILD.gn b/src/dawn/native/BUILD.gn
+index 717d503..3389aef 100644
+--- a/src/dawn/native/BUILD.gn
++++ b/src/dawn/native/BUILD.gn
+@@ -606,6 +606,23 @@ source_set("sources") {
+       defines += [ "DAWN_USE_BUILT_DXC" ]
+     }
+     libs += [ "dxguid.lib" ]
++    if (dawn_upscale_ngx_dir != "") {
++      defines += [ "DAWN_UPSCALE_NGX" ]
++
++      if (is_clang) {
++        # A system include: the SDK's headers are not held to our warnings.
++        cflags += [ "-imsvc" + rebase_path("${dawn_upscale_ngx_dir}/include",
++                                           root_build_dir) ]
++      } else {
++        include_dirs += [ "${dawn_upscale_ngx_dir}/include" ]
++      }
++
++      # The library built for the static C++ runtime, which release builds use.
++      libs += [
++        "${dawn_upscale_ngx_dir}/nvsdk_ngx_s.lib",
++        "shlwapi.lib",
++      ]
++    }
+     sources += [
+       "d3d12/AccelerationStructureD3D12.cpp",
+       "d3d12/AccelerationStructureD3D12.h",
+@@ -687,6 +704,8 @@ source_set("sources") {
+       "d3d12/TextureCopySplitter.h",
+       "d3d12/TextureD3D12.cpp",
+       "d3d12/TextureD3D12.h",
++      "d3d12/Upscale.cpp",
++      "d3d12/Upscale.h",
+       "d3d12/UtilsD3D12.cpp",
+       "d3d12/UtilsD3D12.h",
+       "d3d12/d3d12_platform.h",
+@@ -708,11 +727,11 @@ source_set("sources") {
+     }
+     sources += [
+       "Surface_metal.mm",
++      "metal/AccelerationStructureMTL.h",
++      "metal/AccelerationStructureMTL.mm",
+       "metal/BackendMTL.h",
+       "metal/BackendMTL.mm",
+-      "metal/AccelerationStructureMTL.h",
+       "metal/BindGroupLayoutMTL.h",
+-      "metal/AccelerationStructureMTL.mm",
+       "metal/BindGroupLayoutMTL.mm",
+       "metal/BindGroupMTL.h",
+       "metal/BindGroupMTL.mm",

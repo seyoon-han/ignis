@@ -1,0 +1,770 @@
+Install, update and removal of Ignis on macOS.
+
+chrome/installer/mac/sign_ignis.py (copied into "Ignis Packaging" by the build): signs with Chromium's own scripts in
+the order they need (the bundled updater first, then the browser), adds the uninstall script and makes the disk image.
+The image is the download and, inside a CRX3, the update: it carries .keystone_install (Chromium's keystone_install.sh
+with our names and folders and with a refusal to put an older version over a newer one, since the updater does not
+compare versions). The app as loose files in the CRX3 is not usable: the updater's unzip makes no symbolic links, and a
+zip without them installs a damaged app and reports success.
+chrome/installer/mac/ignis_uninstall.sh: removes program, updater and launchd jobs; data only with --delete-data. (The update
+server renames its command line to "IgnisUpdater --server", so it is matched by name as well as by folder.)
+chrome/updater/mac/setup/mac_setup.mm: the updater's launchd job file is written without the quarantine flag that it inherits
+from the browser; with it launchd refuses the job and the first start installs no updater.
+chrome/app/theme/ignis (BRANDING, brand.py, README.md; over 0014): the profile on the Mac is "Ignis/User Data", as on Windows,
+so the updater's folder lies beside it. What is for all users of the Mac stays in /Library/Application Support/Ignis. The
+folders "Ignis Games" and "Ignis Trust" do not move. A development profile in the old place is left where it is.
+uninstall.sh --delete-data leaves "Ignis Games", "Ignis Trust" and the keychain item (game programs use
+them too) and looks for a running copy by comparing paths as text, over all users. The disk image is made with `hdiutil
+create`, not pkg-dmg (makehybrid left Finder information on every file, so `codesign --verify --strict` failed; its
+writable images need `bless`, which fails on Apple silicon). sign_ignis.py with
+--notary-profile refuses development keys, example.com, http and an empty Team ID. chrome/updater: with a Team ID only a disk
+image signed by that team runs its script (error -11); without one the signature is not checked (logged).
+signing/pipeline.py: in a disk image without Chrome's background picture the link to /Applications has a name;
+.keystone_install goes into our image.
+
+diff --git a/chrome/app/theme/ignis/BRANDING b/chrome/app/theme/ignis/BRANDING
+index 4c911ed09e60a8466a12f30b7fdde0afaedba7eb..91a70a48453d1c792c39282daa126ea52c3c1e58 100644
+--- a/chrome/app/theme/ignis/BRANDING
++++ b/chrome/app/theme/ignis/BRANDING
+@@ -9,7 +9,7 @@ MAC_BUNDLE_ID=com.example.Ignis
+ MAC_CREATOR_CODE=Ign1
+ MAC_TEAM_ID=
+ IGNIS_SLOT_SEED=ignis-slot-1
+-PROFILE_DIR_MAC=Ignis
++PROFILE_DIR_MAC=Ignis/User Data
+ WIN_COMPANY_PATH=
+ WIN_PRODUCT_PATH=Ignis
+ WIN_BASE_APP_ID=Ignis
+diff --git a/chrome/app/theme/ignis/README.md b/chrome/app/theme/ignis/README.md
+index 7683848088245a407a0a6a3f3fe9b20370eaef19..0f093975f22dba1ba372c6cdfb031d33356d6f61 100644
+--- a/chrome/app/theme/ignis/README.md
++++ b/chrome/app/theme/ignis/README.md
+@@ -22,7 +22,7 @@ is a *slot* name, not the product name; it stays when the product is renamed.
+ | `PRODUCT_FULLNAME` | macOS `<Name>.app`, `<Name> Helper`, `<Name> Framework`; every "Chromium" in the branded strings (`ignis_strings.grd` & translations); Windows shortcut and Start menu name |
+ | `PRODUCT_SHORTNAME`, `PRODUCT_INSTALLER_*` | macOS `CFBundleName`; installer window and metainstaller names |
+ | `MAC_BUNDLE_ID`, `MAC_CREATOR_CODE`, `MAC_TEAM_ID` | bundle ids of app/helpers/framework, Mach service names, managed-preferences domain; updater and Keystone ids; entitlements; the updater's Team ID check |
+-| `PROFILE_DIR_MAC` | `~/Library/Application Support/<it>` (profile), `/Library/Application Support/<it>/NativeMessagingHosts`, initial-preferences folder |
++| `PROFILE_DIR_MAC` | `~/Library/Application Support/<it>` (profile; `Ignis/User Data`, so that the updater's folder is beside it and not in it). Its first part names `/Library/Application Support/<it>/NativeMessagingHosts` and the initial-preferences folder |
+ | `WIN_COMPANY_PATH`, `WIN_PRODUCT_PATH` | `%LOCALAPPDATA%\<company>\<product>\User Data`; `HKCU\Software\<product>` (install state), `...\Policies\<product>`, `...\<product>\NativeMessagingHosts`, `<product> Binaries` |
+ | `WIN_BASE_APP_ID` | AppUserModelID, ProgId of extensions, setup/singleton mutex prefix, auto-launch value |
+ | `WIN_PROG_ID_PREFIX`, `WIN_PDF_PROG_ID_PREFIX`, `URL_SCHEME_DIRECT` | file and protocol handlers registered with Windows (<= 11 characters), direct-launch scheme |
+diff --git a/chrome/app/theme/ignis/brand.py b/chrome/app/theme/ignis/brand.py
+index ccda7375b6859199c74c24527e5e2ee1dcaef38c..e1b368c26901e10f16620f9129beec492db30459 100644
+--- a/chrome/app/theme/ignis/brand.py
++++ b/chrome/app/theme/ignis/brand.py
+@@ -124,7 +124,7 @@ def check(brand, path='BRANDING'):
+   # Patch 0005 keeps every stand-alone game under <app data>/Ignis Games/<id>; the
+   # browser itself must not live there.
+   for key in ('PROFILE_DIR_MAC', 'WIN_PRODUCT_PATH', 'WIN_COMPANY_PATH'):
+-    if brand[key].lower() == 'ignis games':
++    if brand[key].lower().split('/')[0] == 'ignis games':
+       problems.append('%s=%s is the root folder of the stand-alone games (components/ignis/lockdown/start_filter.h)' % (key, brand[key]))
+   if not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', brand['WIN_BASE_APP_ID']):
+     problems.append('WIN_BASE_APP_ID must be letters and digits only (it is the AppUserModelID prefix and a ProgId prefix)')
+@@ -271,11 +271,13 @@ def header_text(brand):
+       ('KEYCHAIN_NAME', brand['KEYCHAIN_NAME'], 'n'),
+       ('KEYCHAIN_SERVICE_NAME', brand['KEYCHAIN_NAME'] + ' Safe Storage', 'n'),
+       ('MAC_APPS_FOLDER', brand['PRODUCT_FULLNAME'] + ' Apps.localized', 'n'),
+-      ('MAC_INITIAL_PREFS_DIR', brand['PROFILE_DIR_MAC'], 'n'),
++      # What is for all users of the Mac stays in the product's own folder, the
++      # first part of PROFILE_DIR_MAC (a profile folder may be below it).
++      ('MAC_INITIAL_PREFS_DIR', brand['PROFILE_DIR_MAC'].split('/')[0], 'n'),
+       ('MAC_INITIAL_PREFS_FILE', brand['PRODUCT_FULLNAME'] + ' Initial Preferences', 'n'),
+       ('MAC_LEGACY_INITIAL_PREFS_FILE', brand['PRODUCT_FULLNAME'] + ' Master Preferences', 'n'),
+       ('MAC_SYSTEM_NATIVE_MESSAGING_DIR',
+-       '/Library/Application Support/%s/NativeMessagingHosts' % brand['PROFILE_DIR_MAC'], 'n'),
++       '/Library/Application Support/%s/NativeMessagingHosts' % brand['PROFILE_DIR_MAC'].split('/')[0], 'n'),
+       ('WIN_PRODUCT_PATH', prod, 'w'),
+       ('WIN_REGISTRY_KEY', 'Software\\' + prod, 'w'),
+       ('WIN_BINARIES_REGISTRY_KEY', 'Software\\' + prod + ' Binaries', 'w'),
+diff --git a/chrome/installer/mac/BUILD.gn b/chrome/installer/mac/BUILD.gn
+index f3534c84b4c162e41b1f7c8b1b600bb1387e8acf..07dc12862a925a798d690e4c702fcbb486cfc443 100644
+--- a/chrome/installer/mac/BUILD.gn
++++ b/chrome/installer/mac/BUILD.gn
+@@ -127,6 +127,15 @@ if (is_chrome_branded) {
+   }
+ }
+ 
++if (is_ignis_branded) {
++  process_version_rc_template("ignis_uninstall") {
++    visibility = [ ":copies" ]
++    process_only = true
++    template_file = "ignis_uninstall.sh"
++    output = "$_packaging_dir/ignis_uninstall.sh"
++  }
++}
++
+ copy("copies") {
+   visibility = [ ":mac" ]
+ 
+@@ -153,6 +162,14 @@ copy("copies") {
+     "universalizer.py",
+   ]
+ 
++  if (is_ignis_branded) {
++    deps += [ ":ignis_uninstall" ]
++    sources += [
++      "keystone_install.sh",
++      "sign_ignis.py",
++    ]
++  }
++
+   if (is_chrome_branded) {
+     deps += [
+       ":copy_widevine_signing",
+diff --git a/chrome/installer/mac/ignis_uninstall.sh b/chrome/installer/mac/ignis_uninstall.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..9a02c3f0a15e13dec7b4de4b7de53ff5feab7353
+--- /dev/null
++++ b/chrome/installer/mac/ignis_uninstall.sh
+@@ -0,0 +1,72 @@
++#!/bin/bash
++# Removes @PRODUCT_FULLNAME@ from this Mac for the person who runs it: the program, its updater, the updater's launchd jobs,
++# caches and settings. It lies in @PRODUCT_FULLNAME@.app/Contents/Resources (the build and sign_ignis.py fill in the names).
++#   uninstall.sh [--delete-data] [--keep-app]
++# The profile stays, unless --delete-data. What game programs made with @PRODUCT_FULLNAME@ also use never goes: their folder of
++# saves ("Ignis Games"), the lists of trusted publishers ("Ignis Trust") and the one key in the keychain.
++set -u
++data=0 keep=0
++for a in "$@"; do case $a in
++  --delete-data) data=1 ;; --keep-app) keep=1 ;;
++  *) echo "usage: $0 [--delete-data] [--keep-app]"; exit 2 ;;
++esac; done
++[ "$(id -u)" != 0 ] || { echo 'run this as yourself, without sudo'; exit 2; }
++app=$(cd "$(dirname "$0")/../.." && pwd) || exit 2
++[ "${app%.app}" != "$app" ] && [ -f "$app/Contents/Info.plist" ] || { echo "not inside an application: $app"; exit 2; }
++exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist") || exit 2
++# Is this copy running? Paths are compared as text, never as patterns: a folder may be called "Apps (old)".
++running() {
++  local main=$app/Contents/MacOS/$exe real
++  real=$(cd "$app" && pwd -P)/Contents/MacOS/$exe
++  # This person's processes, found by the file itself, however they were started.
++  [ -z "$(/usr/sbin/lsof -a -d txt -t -- "$main" 2> /dev/null)" ] || return 0
++  # Every user's processes: ps is set-uid root and shows the path each program was started by.
++  /bin/ps -axww -o comm= | grep -qxF -e "$main" -e "$real"
++}
++if running; then echo "quit @PRODUCT_FULLNAME@ first (also for other people who use this Mac)"; exit 3; fi
++
++L=$HOME/Library
++updates="$L/Application Support/@COMPANY_SHORTNAME@/@UPDATER_PRODUCT_NAME@"
++domain=gui/$(id -u)
++# The updater removes itself first; what follows also works when it is damaged.
++updater="$updates/Current/@UPDATER_PRODUCT_NAME@.app/Contents/MacOS/@UPDATER_PRODUCT_NAME@"
++if [ -x "$updater" ]; then "$updater" --uninstall > /dev/null 2>&1 || echo "the updater reported $? while removing itself"; fi
++lower=$(echo '@MAC_BUNDLE_ID@' | tr '[:upper:]' '[:lower:]')
++for label in '@MAC_BUNDLE_ID@.Updater.wake' "$lower.keystone.agent" "$lower.keystone.xpcservice"; do
++  launchctl bootout "$domain/$label" > /dev/null 2>&1
++  rm -f "$L/LaunchAgents/$label.plist"
++done
++# The update server shows as plain "@UPDATER_PRODUCT_NAME@ --server", so the name is matched as well as the folder.
++for pid in $( { pgrep -U "$(id -u)" -f "^$updates/"; pgrep -U "$(id -u)" -x '@UPDATER_PRODUCT_NAME@'; } | sort -u); do kill "$pid" 2> /dev/null; done
++rm -rf "$updates" "$L/@COMPANY_SHORTNAME@/@KEYSTONE_APP_NAME@" "$L/Caches/@MAC_BUNDLE_ID@" "$L/Caches/@MAC_BUNDLE_ID@.Updater" \
++  "$L/HTTPStorages/@MAC_BUNDLE_ID@" "$L/HTTPStorages/@MAC_BUNDLE_ID@.Updater" "$L/Saved Application State/@MAC_BUNDLE_ID@.savedState"
++rmdir "$L/@COMPANY_SHORTNAME@" 2> /dev/null
++for d in '@MAC_BUNDLE_ID@' '@MAC_BUNDLE_ID@.Updater'; do defaults delete "$d" > /dev/null 2>&1; rm -f "$L/Preferences/$d.plist"; done
++tmp=$(getconf DARWIN_USER_TEMP_DIR); [ -n "$tmp" ] && rm -rf "${tmp%/T/}/X/@MAC_BUNDLE_ID@.code_sign_clone"
++
++profile='@PROFILE_DIR_MAC@'
++if [ $data = 1 ]; then
++  # Only what is the browser's alone: its profile, the profile's caches, the links of the apps installed in it.
++  rm -rf "$L/Application Support/$profile" "$L/Caches/$profile" "$HOME/Applications/@PRODUCT_FULLNAME@ Apps.localized"
++  # The product's own folders go only when nothing else is in them: the profile of a development build from before the profile
++  # had a folder of its own is not this script's to delete.
++  rmdir "$L/Application Support/${profile%%/*}" "$L/Caches/${profile%%/*}" 2> /dev/null
++fi
++
++if [ $keep = 0 ]; then
++  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$app" > /dev/null 2>&1
++  cd / && rm -rf "$app" 2> /dev/null
++  [ ! -e "$app" ] || echo "$app could not be deleted (it belongs to somebody else): move it to the Trash"
++fi
++if [ $data = 1 ]; then echo "@PRODUCT_FULLNAME@ is removed, with its profile, caches and settings."
++else echo "@PRODUCT_FULLNAME@ is removed. Your profile is kept."; fi
++# What is left, and where.
++stays=
++for d in "$L/Application Support/$profile" "$L/Caches/$profile" "$L/Application Support/Ignis Games" "$L/Caches/Ignis Games" "$L/Application Support/Ignis Trust"; do
++  [ ! -e "$d" ] || stays="$stays
++  $d"
++done
++! security find-generic-password -s '@PRODUCT_FULLNAME@ Safe Storage' > /dev/null 2>&1 || stays="$stays
++  the item '@PRODUCT_FULLNAME@ Safe Storage' in your keychain (Keychain Access)"
++[ -z "$stays" ] || echo "Still on this Mac:$stays
++Game programs made with @PRODUCT_FULLNAME@ use \"Ignis Games\", \"Ignis Trust\" and the keychain item too: delete them only if you have none."
+diff --git a/chrome/installer/mac/sign_ignis.py b/chrome/installer/mac/sign_ignis.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..947af1a427042d9b23ad940b90e1db0608aee435
+--- /dev/null
++++ b/chrome/installer/mac/sign_ignis.py
+@@ -0,0 +1,397 @@
++#!/usr/bin/env python3
++# Copyright 2026 The Ignis Authors. All rights reserved.
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++"""Signs Ignis for macOS with Chromium's own signing scripts, in the order
++that they need, and makes what a release publishes. Run it from the folder
++"<out>/Ignis Packaging" that the build target chrome/installer/mac fills.
++
++A release (sends the app to Apple for notarization):
++  sign_ignis.py --input <out> --output <folder> \\
++      --identity "Developer ID Application: NAME (TEAMID)" \\
++      --notary-profile NAME
++A throw-away signature on one's own Mac (never a release, nothing is sent):
++  sign_ignis.py --input <out> --output <folder> --identity <name, SHA-1 or -> \\
++      --for-test [--no-library-validation]
++
++Order: the updater that the browser carries is signed first, with the updater's
++signing code, because the browser's only seals it; then the uninstall script
++goes into the app; then the browser's signing code (as sign_chrome.py runs it)
++signs helpers, libraries, framework and app and makes the disk image, which is
++the download and, inside a CRX3, the update (the updater cannot unpack an app
++from a CRX: it refuses the links).
++
++With --notary-profile the built files are read first, and a build that carries a
++development key or a made-up name or address is refused before anything is
++signed or sent.
++"""
++
++import argparse
++import glob
++import hashlib
++import os
++import plistlib
++import re
++import subprocess
++import sys
++import tempfile
++import time
++
++# Runs Chromium's signing code from one of the two packaging folders, as
++# sign_chrome.py and sign_updater.py do, with up to three changes.
++# - Gatekeeper is not asked while signing: it passes nothing that Apple has not
++#   notarized yet. The disk image is checked at the end of a release instead.
++# - For the updater only the signing is wanted, not its own zip, disk image and
++#   installer package (the last needs a second certificate to be notarized).
++# - For a throw-away signature, without library validation: that check needs a
++#   Team ID, which only a certificate from Apple has. The hardened runtime turns
++#   it on by itself, so every program also gets the entitlement that turns it off.
++#   A "restrict" program without that check may not load libraries by @ paths,
++#   as the main program does, so that option goes too.
++_SIGNING = """
++import os, sys
++packaging, updater_only, no_library_validation, for_test = sys.argv[1], *[a == '1' for a in sys.argv[2:5]]
++sys.path.append(packaging)
++from signing import commands, config, driver, model, parts, pipeline
++config.CodeSignConfig.run_spctl_assess = property(lambda self: False)
++if for_test:  # a test signature asks Apple's time stamp server for nothing
++    run_command = commands.run_command
++    def run_offline(args, **kwargs):
++        if args[0] == 'codesign' and '--sign' in args:
++            args = [args[0], '--timestamp=none', *args[1:]]
++        return run_command(args, **kwargs)
++    commands.run_command = run_offline
++if updater_only:
++    async def sign_app_only(paths, cfg, **unused):
++        with commands.WorkDirectory(paths) as work:
++            pipeline._sign_app(work, cfg, os.path.join(paths.output, 'signed'))
++    pipeline.sign_all = sign_app_only
++if no_library_validation:
++    original = parts.get_parts
++    def get_parts(cfg):
++        found = original(cfg)
++        named = isinstance(found, dict)
++        for key, part in (found.items() if named else enumerate(found)):
++            if part.options:
++                part.options &= ~(model.CodeSignOptions.LIBRARY_VALIDATION
++                                  | model.CodeSignOptions.RESTRICT)
++            if named and key != 'framework' and not part.entitlements:
++                part.entitlements = 'test-entitlements.plist'
++        return found
++    parts.get_parts = get_parts
++driver.main(sys.argv[5:])
++"""
++
++
++def _run(*command, **kwargs):
++    result = subprocess.run(command,
++                            stdout=subprocess.PIPE,
++                            stderr=subprocess.STDOUT,
++                            text=True,
++                            **kwargs)
++    if result.returncode:
++        sys.exit('FAILED (%d): %s\n%s' % (result.returncode, ' '.join(command),
++                                          result.stdout[-6000:]))
++    return result.stdout
++
++
++def _property(build_props, name):
++    text = open(build_props, encoding='utf-8').read()
++    found = re.search(r"def %s\(self\):\s*return '([^']*)'" % name, text)
++    if not found:
++        sys.exit('%s: no property %s' % (build_props, name))
++    return found.group(1)
++
++
++# What only a development build may carry. The public half of the trust key for
++# stand-alone games that our own development builds carry,
++# and the SHA-256 of the update key of a fresh checkout (cup_public_key.der, see
++# chrome/app/theme/ignis/brand.py).
++_DEVELOPMENT_TRUST_KEY = (
++    'b42625c23c90f8a43d42de2bf33a694c99897e4ed520824decc1f9088e74d2cf')
++_PLACEHOLDER_CUP_SHA256 = (
++    '926e250afa15b4bec7dd53a4c814763421f682bf5ed5de5d6d633d190430806f')
++# An ML-DSA-44 SubjectPublicKeyInfo: these bytes begin it, 1334 in all.
++_CUP_SPKI_PREFIX = bytes.fromhex(
++    '30820532300b06096086480165030403110382052100')
++
++
++def _cup_keys(program):
++    at = program.find(_CUP_SPKI_PREFIX)
++    while at >= 0:
++        yield hashlib.sha256(program[at:at + 1334]).hexdigest()
++        at = program.find(_CUP_SPKI_PREFIX, at + 1)
++
++
++def release_problems(source, product, updater, identity):
++    """Why this build folder must not become a release. Reads files only."""
++    problems = []
++
++    def read(*parts):
++        try:
++            with open(os.path.join(source, *parts), 'rb') as f:
++                return f.read()
++        except OSError:
++            problems.append('%s is not there: sign from the build folder' %
++                            os.path.join(*parts))
++            return b''
++
++    def plist(*parts):
++        data = read(*parts)
++        return plistlib.loads(data) if data else {}
++
++    if identity == '-':
++        problems.append('an ad hoc signature cannot be notarized')
++    props = read('Updater Packaging/signing/build_props_config.py').decode()
++    header = read('gen/chrome/updater/updater_branding.h').decode()
++
++    def define(name):
++        found = re.search(r'#define %s "([^"]*)"' % name, header)
++        return found.group(1) if found else ''
++
++    found = re.search(r"def notary_team_id\(self\):\s*return '([^']*)'", props)
++    teams = {found.group(1) if found else '',
++             define('MAC_TEAM_IDENTIFIER_STRING')}
++    if len(teams) != 1 or not re.fullmatch(r'[A-Z0-9]{10}', min(teams)):
++        problems.append('no Team ID: set MAC_TEAM_ID in BRANDING (the build has '
++                        '"%s")' % '", "'.join(sorted(teams)))
++
++    app = plist(product + '.app', 'Contents/Info.plist')
++    for name, info in ((product, app),
++                       (updater,
++                        plist(updater + '.app', 'Contents/Info.plist'))):
++        bundle = info.get('CFBundleIdentifier', '')
++        if not bundle or re.search(r'com\.example\.|example\.com',
++                                   bundle.lower()):
++            problems.append('the bundle id of %s is "%s": set MAC_BUNDLE_ID' %
++                            (name, bundle))
++    for where, address in (('the browser', app.get('KSUpdateURL', '')),
++                           ('the updater', define('UPDATE_CHECK_URL'))):
++        if (not address.startswith('https://')
++                or 'example.com' in address.lower()):
++            problems.append('the update address of %s is "%s": set UPDATE_URL, '
++                            'https and your own' % (where, address))
++    if not define('CRX_PKHASH'):
++        problems.append('no key that signs update packages: set '
++                        'UPDATE_PACKAGE_KEY_PKHASH')
++    if re.search(r'^\s*ignis_development_keys\s*=\s*true',
++                 read('args.gn').decode(), re.M):
++        problems.append('args.gn has ignis_development_keys = true')
++
++    version = app.get('CFBundleShortVersionString', '')
++    framework = read(product + '.app', 'Contents/Frameworks',
++                     product + ' Framework.framework', 'Versions', version,
++                     product + ' Framework')
++    if any(key.encode() in framework
++           for key in (_DEVELOPMENT_TRUST_KEY,
++                       _DEVELOPMENT_TRUST_KEY.upper())):
++        problems.append('stand-alone games are trusted by the development key '
++                        'of the repository: set ignis_iwa_trust_public_key')
++    update_keys = list(
++        _cup_keys(read(updater + '.app', 'Contents/MacOS', updater)))
++    if (not update_keys
++            or _PLACEHOLDER_CUP_SHA256 in update_keys + list(
++                _cup_keys(framework))):
++        problems.append('the update answers are not signed with a key of your '
++                        'own: replace cup_public_key.der')
++    return problems
++
++
++def keystone_install(source, product, company, keystone):
++    """.keystone_install: Chromium's keystone_install.sh, which swaps the
++    version folders of a running browser in place, with our names, our folders,
++    and a refusal to put an older version over a newer one."""
++    text = open(source, encoding='utf-8').read()
++
++    def sub(pattern, replacement, count=1):
++        nonlocal text
++        text, found = re.subn(pattern, lambda m: replacement(m), text)
++        if found != count:
++            sys.exit('keystone_install.sh changed upstream: %d matches for %s' %
++                     (found, pattern))
++
++    def put(value):
++        return lambda m: value
++
++    library = 'Library/%s' % company
++    sub(r'readonly APP_DIR_NAMES=\([^)]*\)',
++        put('readonly APP_DIR_NAMES=( "%s.app" )' % product))
++    sub(r'readonly FRAMEWORK_NAME="[^"]*"',
++        put('readonly FRAMEWORK_NAME="%s Framework"' % product))
++    sub(r'readonly UNROOTED_BRAND_PLIST="[^"]*"',
++        put('readonly UNROOTED_BRAND_PLIST="%s/%s Brand"' % (library, product)))
++    sub(r'readonly UNROOTED_DEBUG_FILE="[^"]*"',
++        put('readonly UNROOTED_DEBUG_FILE="%s/%s Updater Debug"' %
++            (library, product)))
++    sub(r'readonly UNROOTED_KS_BUNDLE_DIR=\\\n"[^"]*"',
++        put('readonly UNROOTED_KS_BUNDLE_DIR=\\\n"%s/%s/%s.bundle"' %
++            (library, keystone, keystone)))
++    sub(r'Library/Application Support/Google/CloudManagement',
++        put('Library/Application Support/%s/CloudManagement' % company))
++    sub(r'Library/Application Support/Google/Chrome/Cloud Enrollment',
++        put('Library/Application Support/%s/Cloud Enrollment' % company))
++    # The updater installs whatever the server offers, so this script, which
++    # comes signed inside the package, compares the versions itself.
++    sub(r'(old_version_app="\$\(infoplist_read "\$\{installed_app_plist\}" \\\n'
++        r'\s*"\$\{APP_VERSION_KEY\}" \|\| true\)"\n)',
++        lambda m: m.group(1) + (
++            '  if [[ -n "${old_version_app}" ]] &&\n'
++            '     ! is_version_ge "${update_version_app}" '
++            '"${old_version_app}"; then\n'
++            '    err "refusing to put the older ${update_version_app} over '
++            '${old_version_app}"\n'
++            '    exit 15\n'
++            '  fi\n'))
++    for line in text.splitlines():
++        if not line.lstrip().startswith('#') and re.search(
++                r'Google Chrome"|Library/Google|Application Support/Google',
++                line):
++            sys.exit('keystone_install.sh still names Google: ' + line.strip())
++    return text
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
++    parser.add_argument('--input', required=True, help='the build folder')
++    parser.add_argument('--output', required=True)
++    parser.add_argument('--identity', required=True)
++    parser.add_argument('--notary-profile',
++                        help='keychain profile of "notarytool '
++                        'store-credentials"')
++    parser.add_argument('--for-test', action='store_true')
++    parser.add_argument('--no-library-validation', action='store_true')
++    args = parser.parse_args()
++    if sys.version_info < (3, 11):
++        sys.exit('this needs python 3.11 or newer (Chromium\'s signing code does); '
++                 'the one of Apple\'s command line tools is older')
++    if args.for_test and args.notary_profile:
++        parser.error('a test signature is never sent to Apple')
++    if args.no_library_validation and not args.for_test:
++        parser.error('--no-library-validation is only for --for-test')
++
++    packaging = os.path.dirname(os.path.abspath(__file__))
++    product = os.path.basename(packaging)[:-len(' Packaging')]
++    source = os.path.abspath(args.input)
++    output = os.path.abspath(args.output)
++    os.makedirs(output, exist_ok=True)
++    props = os.path.join(source,
++                         'Updater Packaging/signing/build_props_config.py')
++    updater = _property(props, 'app_product')
++    company = _property(props, 'company_name')
++    keystone = _property(props, 'keystone_app_name')
++    if args.notary_profile:
++        problems = release_problems(source, product, updater, args.identity)
++        if problems:
++            sys.exit('NOT A RELEASE, nothing was signed or sent:\n  ' +
++                     '\n  '.join(problems))
++    started = time.monotonic()
++
++    def step(text):
++        print('%5.1f s  %s' % (time.monotonic() - started, text), flush=True)
++
++    with tempfile.TemporaryDirectory(prefix='.sign.', dir=output) as work:
++        inputs = os.path.join(work, 'in')
++        os.makedirs(inputs)
++        app = os.path.join(inputs, product + '.app')
++        # APFS clones: no time, no space, and the build folder stays as it is.
++        for name in (product + '.app', product + ' Packaging',
++                     updater + '.app', updater + 'Util', 'Updater Packaging'):
++            _run('cp', '-Rc', os.path.join(source, name),
++                 os.path.join(inputs, name))
++        with open(os.path.join(app, 'Contents/Info.plist'), 'rb') as f:
++            version = plistlib.load(f)['CFBundleShortVersionString']
++
++        def sign(folder, target):
++            command = [
++                sys.executable, '-c', _SIGNING,
++                os.path.join(inputs, folder),
++                '1' if folder == 'Updater Packaging' else '0',
++                '1' if args.no_library_validation else '0',
++                '1' if args.for_test else '0', '--input', inputs,
++                '--output', target, '--identity', args.identity
++            ]
++            if args.notary_profile:
++                command += [
++                    '--notarize', '--notary-arg=--keychain-profile',
++                    '--notary-arg=' + args.notary_profile
++                ]
++            _run(*command)
++
++        if args.no_library_validation:
++            folder = os.path.join(inputs, product + ' Packaging')
++            off = {'com.apple.security.cs.disable-library-validation': True}
++            with open(os.path.join(folder, 'test-entitlements.plist'), 'wb') as f:
++                plistlib.dump(off, f)
++            for path in glob.glob(os.path.join(folder, '*-entitlements.plist')):
++                with open(path, 'rb') as f:
++                    entitlements = plistlib.load(f)
++                with open(path, 'wb') as f:
++                    plistlib.dump(dict(entitlements, **off), f)
++
++        step('1. the updater, which the browser only seals')
++        updater_out = os.path.join(work, 'updater')
++        sign('Updater Packaging', updater_out)
++
++        step('2. into the app: that updater, and the uninstall script')
++        helpers = [
++            path for path in glob.glob(
++                os.path.join(app, 'Contents/Frameworks',
++                             product + ' Framework.framework', 'Versions/*',
++                             'Helpers', updater + '.app'))
++            if '/Versions/Current/' not in path
++        ]
++        if len(helpers) != 1:
++            sys.exit('expected one bundled updater, found %d' % len(helpers))
++        _run('rm', '-rf', helpers[0])
++        _run('ditto', os.path.join(updater_out, 'signed', updater + '.app'),
++             helpers[0])
++        uninstall = os.path.join(app, 'Contents/Resources/uninstall.sh')
++        with open(os.path.join(packaging, 'ignis_uninstall.sh'),
++                  encoding='utf-8') as f:
++            text = f.read().replace('@KEYSTONE_APP_NAME@', keystone)
++        with open(uninstall, 'w', encoding='utf-8') as f:
++            f.write(text)
++        os.chmod(uninstall, 0o755)
++
++        step('3. the browser, and the disk image')
++        # The disk image is also what an update brings, so it carries the
++        # script that the updater runs from it, as Google Chrome's does.
++        script = os.path.join(inputs, product + ' Packaging',
++                              '.keystone_install')
++        with open(script, 'w', encoding='utf-8') as f:
++            f.write(
++                keystone_install(
++                    os.path.join(packaging, 'keystone_install.sh'), product,
++                    company, keystone))
++        os.chmod(script, 0o755)
++        browser_out = os.path.join(work, 'browser')
++        sign(product + ' Packaging', browser_out)
++        images = glob.glob(os.path.join(browser_out, '**/*.dmg'),
++                           recursive=True)
++        if len(images) != 1:
++            sys.exit('expected one disk image, found %d' % len(images))
++        image = os.path.join(output, '%s-%s.dmg' % (product, version))
++        os.replace(images[0], image)
++
++    if args.notary_profile:
++        step('4. what Gatekeeper will say')
++        _run('xcrun', 'stapler', 'validate', image)
++        _run('spctl', '--assess', '--type', 'open', '--context',
++             'context:primary-signature', image)
++
++    digest = hashlib.sha256()
++    with open(image, 'rb') as data:
++        for block in iter(lambda: data.read(1 << 20), b''):
++            digest.update(block)
++    with open(os.path.join(output, 'SHA256SUMS'), 'w', encoding='utf-8') as f:
++        f.write('%s  %s\n' % (digest.hexdigest(), os.path.basename(image)))
++    step('done: %s (the download, and what an update brings)' % image)
++    if not args.notary_profile:
++        print('NOT notarized: Gatekeeper refuses this as a download.')
++    print('update package: make_crx3.py pack --dir <folder holding only this '
++          'image> --key <package key> --out x.crx3; "path" in releases.json is '
++          '"%s".' % os.path.basename(image))
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/chrome/installer/mac/signing/pipeline.py b/chrome/installer/mac/signing/pipeline.py
+index f110da104113d781ca1f307e61d74845e722322b..06e15385012e2a7b89ccb2617c23f2dc9f7044f6 100644
+--- a/chrome/installer/mac/signing/pipeline.py
++++ b/chrome/installer/mac/signing/pipeline.py
+@@ -573,6 +573,32 @@ def _package_and_sign_dmg(paths, dist_config):
+     return dmg_path
+ 
+ 
++def _package_plain_dmg(paths, config, app_path, dmg_path):
++    """The disk image of a build without Chrome's branding: the app, a link to
++    /Applications, and the updater's install script where sign_ignis.py wrote
++    one, so that the image is also what an update brings.
++
++    pkg-dmg is not used: its read-only images come from `hdiutil makehybrid`,
++    which leaves Finder information on every file, so that `codesign --verify
++    --strict` refuses the app on the image, and its writable ones need `bless`,
++    which fails on Apple's processors.
++    """
++    stage = os.path.join(paths.work, 'image')
++    commands.make_dir(stage)
++    commands.run_command(['cp', '-Rc', app_path, stage])
++    os.symlink('/Applications', os.path.join(stage, 'Applications'))
++    script = os.path.join(paths.packaging_dir(config), '.keystone_install')
++    if os.path.exists(script):
++        commands.run_command(
++            ['cp', '-p', script,
++             os.path.join(stage, '.keystone_install')])
++    commands.run_command([
++        'hdiutil', 'create', '-volname', config.app_product, '-srcfolder', stage,
++        '-fs', 'HFS+', '-format', 'ULMO', '-ov', dmg_path
++    ])
++    commands.run_command(['rm', '-rf', stage])
++
++
+ def _package_dmg(paths, dist, config):
+     """Packages a Chrome application bundle into a DMG.
+ 
+@@ -639,7 +665,10 @@ def _package_dmg(paths, dist, config):
+             '--copy', '{}/{}:/.DS_Store'.format(packaging_dir, dsstore_file),
+         ]
+         # yapf: enable
+-    commands.run_command(pkg_dmg)
++    if config.is_chrome_branded():
++        commands.run_command(pkg_dmg)
++    else:
++        _package_plain_dmg(paths, config, app_path, dmg_path)
+ 
+     return dmg_path
+ 
+diff --git a/chrome/updater/BUILD.gn b/chrome/updater/BUILD.gn
+index adc6eff52cae2b28ca74b99e47b44825159fab9b..3e1fbdae9e1232387e3a480f98d0c1ba850f61e2 100644
+--- a/chrome/updater/BUILD.gn
++++ b/chrome/updater/BUILD.gn
+@@ -303,6 +303,7 @@ if (is_win || is_mac || is_linux) {
+         "AppKit.framework",
+         "CoreServices.framework",
+         "Foundation.framework",
++        "Security.framework",
+         "ServiceManagement.framework",
+         "SystemConfiguration.framework",
+       ]
+diff --git a/chrome/updater/mac/install_from_archive.h b/chrome/updater/mac/install_from_archive.h
+index 011b1ca871e5c1587bae58aab6943fd0a71b9903..56700331c8636f6097a3c2c8e21735f0e9516c56 100644
+--- a/chrome/updater/mac/install_from_archive.h
++++ b/chrome/updater/mac/install_from_archive.h
+@@ -49,6 +49,9 @@ enum class InstallErrors {
+ 
+   // Pipes for stdout/stderr could not be created.
+   kExecutablePipeFailed = -10,
++
++  // The build has a Team ID and the package is not a disk image signed by it.
++  kImageNotSignedByOurTeam = -11,
+ };
+ 
+ // Choose which type of archive to install from. Possible types of archives are
+diff --git a/chrome/updater/mac/install_from_archive.mm b/chrome/updater/mac/install_from_archive.mm
+index 5509fffd8fac8ebc15a4acd5f502389188734c77..d1aa2aa425649da9a31e330916c74acd4c20aaab 100644
+--- a/chrome/updater/mac/install_from_archive.mm
++++ b/chrome/updater/mac/install_from_archive.mm
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/updater/mac/install_from_archive.h"
+ 
++#include <Security/Security.h>
++
+ #import <Cocoa/Cocoa.h>
+ #include <poll.h>
+ #include <stddef.h>
+@@ -18,6 +20,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/apple/foundation_util.h"
++#include "base/apple/scoped_cftyperef.h"
+ #include "base/files/file_enumerator.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+@@ -312,6 +316,34 @@ void CopyDMGContents(const base::FilePath& dmg_path,
+       });
+ }
+ 
++// Whether the file is a disk image signed by `team` with a certificate from
++// Apple. The install script lies loose on the image, outside the app's own
++// signature: only the signature of the image covers it.
++bool IsImageSignedBy(const base::FilePath& image, const std::string& team) {
++  base::apple::ScopedCFTypeRef<CFURLRef> url =
++      base::apple::FilePathToCFURL(image);
++  base::apple::ScopedCFTypeRef<SecStaticCodeRef> code;
++  base::apple::ScopedCFTypeRef<SecRequirementRef> requirement;
++  base::apple::ScopedCFTypeRef<CFStringRef> text(base::SysUTF8ToCFStringRef(
++      base::StrCat({"anchor apple generic and certificate leaf[subject.OU] = \"",
++                    team, "\""})));
++  OSStatus status = SecStaticCodeCreateWithPath(url.get(), kSecCSDefaultFlags,
++                                                code.InitializeInto());
++  if (status == errSecSuccess) {
++    status = SecRequirementCreateWithString(text.get(), kSecCSDefaultFlags,
++                                            requirement.InitializeInto());
++  }
++  if (status == errSecSuccess) {
++    status = SecStaticCodeCheckValidity(code.get(), kSecCSStrictValidate,
++                                        requirement.get());
++  }
++  if (status != errSecSuccess) {
++    VLOG(0) << "Signature check of " << image << " for team " << team
++            << " failed: " << status;
++  }
++  return status == errSecSuccess;
++}
++
+ // Mounts the DMG specified by `dmg_file_path`. The install executable located
+ // at "/.install" in the mounted volume is executed, and then the DMG is
+ // un-mounted. Returns an error code if mounting the DMG or executing the
+@@ -404,6 +436,19 @@ int InstallFromArchive(const base::FilePath& file_path,
+     VLOG(0) << "Install failed: no handler for " << file_path.Extension();
+     return std::to_underlying(InstallErrors::kNotSupportedInstallerType);
+   }
++  // The package's own signature is one key. A build with a Team ID also asks for
++  // Apple's signature of that team before a script of the package runs; only a
++  // disk image can carry it for all of its contents.
++  const std::string team = MAC_TEAM_IDENTIFIER_STRING;
++  if (team.empty() || team == "PLACEHOLDER") {
++    VLOG(0) << "No Team ID in this build: the signature of the package is not "
++               "checked.";
++  } else if (file_path.Extension() != ".dmg" ||
++             !IsImageSignedBy(file_path, team)) {
++    VLOG(0) << "Install refused: " << file_path.BaseName()
++            << " is not a disk image signed by team " << team;
++    return std::to_underlying(InstallErrors::kImageNotSignedByOurTeam);
++  }
+   return handler->second(
+       file_path, base::BindOnce(&RunExecutable, existence_checker_path, ap,
+                                 arguments, installer_data_file, scope, pv,
+diff --git a/chrome/updater/mac/setup/mac_setup.mm b/chrome/updater/mac/setup/mac_setup.mm
+index a65673d865d1aa70aaa535f4f1435df47834da8f..6449920678e2c131d34e9d191c540b163d757b1c 100644
+--- a/chrome/updater/mac/setup/mac_setup.mm
++++ b/chrome/updater/mac/setup/mac_setup.mm
+@@ -21,6 +21,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/logging.h"
++#include "base/mac/mac_util.h"
+ #include "base/path_service.h"
+ #include "base/process/launch.h"
+ #include "base/process/process.h"
+@@ -215,6 +216,10 @@ bool EnsureWakeLaunchItemPresence(UpdaterScope scope, NSDictionary* contents) {
+       VLOG(1) << "Failed to write " << url << " error " << error.description;
+       return false;
+     }
++    // A browser with LSFileQuarantineEnabled, which installs the updater on its
++    // first start, passes that on to what its child writes, and launchd does
++    // not load a quarantined job: the updater would never wake.
++    base::mac::RemoveQuarantineAttribute(*path);
+ 
+     // Bootstrap the new plist.
+     if (!BootstrapPlist(scope, *path)) {

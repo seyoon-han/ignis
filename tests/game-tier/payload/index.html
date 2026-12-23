@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>game tier</title><script src="probe.js"></script><script type="module">
+const q = new URLSearchParams(location.search), label = q.get('label'), other = `http://${location.hostname === '127.0.0.1' ? 'localhost' : '127.0.0.1'}:${location.port}`, got = {}, want = [];
+const src = await (await fetch('probe.js')).text(), text = src + ';probe().then(postMessage);';
+const wait = (id, start) => { want.push(id); start((r) => got[id] = r); }, frames = {}; addEventListener('message', (e) => frames[e.data?.id]?.(e.data.r));
+const worker = (id, url) => wait(id, (ok) => { try { const w = new Worker(url); w.onmessage = (e) => ok(e.data); w.onerror = () => ok({ error: 'worker failed to start' }); } catch (e) { ok({ error: String(e) }); } });
+const frame = (id, set) => wait(id, (ok) => { frames[id] = ok; const f = document.createElement('iframe'); set(f); document.body.append(f); });
+wait('page', (ok) => probe().then(ok)); worker('worker', 'worker.js'); worker('nested worker', 'worker.js?nested=1'); worker('blob worker', URL.createObjectURL(new Blob([text], { type: 'text/javascript' }))); worker('data worker', 'data:text/javascript;base64,' + btoa(text));
+frame('same-origin frame', (f) => f.src = 'frame.html?id=same-origin frame'); frame('sandboxed frame', (f) => { f.sandbox = 'allow-scripts'; f.src = 'frame.html?id=sandboxed frame'; });
+frame('srcdoc frame', (f) => f.srcdoc = `<script src="${location.origin}/probe.js"><\/script><script>probe().then((r) => parent.postMessage({ id: 'srcdoc frame', r }, '*'))<\/script>`);
+wait('worker of other-site frame', (ok) => frames['worker of other-site frame'] = ok); frame('other-site frame', (f) => f.src = other + '/frame.html?id=other-site frame');
+wait('shared worker', (ok) => { const w = new SharedWorker('shared.js'); w.port.onmessage = (e) => ok(e.data); w.port.start(); });
+const t0 = performance.now(); while (want.some((k) => !got[k]) && performance.now() - t0 < 25000) await new Promise((r) => setTimeout(r, 100));
+for (const k of want) got[k] ??= { error: 'no answer' };
+await fetch('/result', { method: 'POST', body: JSON.stringify({ label, ua: navigator.userAgent, top: location.origin, ms: Math.round(performance.now() - t0), got }) }); document.title = 'done';
+</script><body></body>

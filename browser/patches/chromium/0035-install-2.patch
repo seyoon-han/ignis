@@ -1,0 +1,719 @@
+Installing again, and "About Ignis" on Windows.
+
+1. Installed games come back after "remove the browser, keep my data" and a new install: the uninstaller leaves
+   "User Data\Ignis Removed", and on its next start the browser re-creates the shortcuts and the "Installed apps"
+   entries of each profile, once (OsIntegrationManager). The removal window names the games that go.
+2. "About Ignis" asks our updater on Windows (version_updater_ignis_win.cc), as the Mac does. Where no updater knows
+   the browser it shows no status.
+3. The test of 0026 (the update server does not choose how an installer is run) is in a program of its own,
+   ignis_updater_unittests: updater_tests needs old updaters and test installers and links on neither of our builds.
+
+diff --git a/chrome/browser/ui/views/uninstall_view.cc b/chrome/browser/ui/views/uninstall_view.cc
+index 18fd1eeba0d92402761562725ee1838bf9e7f5a0..d90ab5a6d12dce4b343eb48f6c594242cd8e9f97 100644
+--- a/chrome/browser/ui/views/uninstall_view.cc
++++ b/chrome/browser/ui/views/uninstall_view.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/run_loop.h"
+ #include "base/task/current_thread.h"
++#include "build/branding_buildflags.h"
+ #include "chrome/browser/ui/uninstall_browser_prompt.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/common/chrome_result_codes.h"
+@@ -22,6 +23,18 @@
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/widget/widget.h"
+ 
++#if BUILDFLAG(IGNIS_BRANDING)
++#include <algorithm>
++
++#include "base/files/file_path.h"
++#include "base/i18n/message_formatter.h"
++#include "base/path_service.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/grit/generated_resources.h"
++#include "chrome/install_static/install_util.h"
++#include "chrome/installer/util/install_util.h"
++#endif
++
+ UninstallView::UninstallView(int* user_selection,
+                              const base::RepeatingClosure& quit_closure)
+     : user_selection_(*user_selection), quit_closure_(quit_closure) {
+@@ -78,7 +91,50 @@ void UninstallView::SetupControls() {
+           views::kMarginsKey,
+           gfx::Insets::TLBR(related_vertical_small, 0, 0, 0)))
+       .BuildChildren();
++
++#if BUILDFLAG(IGNIS_BRANDING)
++  AddInstalledGames(unrelated_vertical_spacing);
++#endif
++}
++
++#if BUILDFLAG(IGNIS_BRANDING)
++// Installed games leave the computer with the browser: say so, by name, under
++// the question. The sentence is the source's own, so it has every language.
++void UninstallView::AddInstalledGames(int spacing_below) {
++  base::FilePath chrome_exe;
++  if (!base::PathService::Get(base::FILE_EXE, &chrome_exe)) {
++    return;
++  }
++  const auto games = InstallUtil::GetInstalledAppEntries(
++      install_static::IsSystemInstall() ? HKEY_LOCAL_MACHINE
++                                        : HKEY_CURRENT_USER,
++      chrome_exe);
++  if (games.empty()) {
++    return;
++  }
++  std::u16string text = base::i18n::MessageFormatter::FormatWithNamedArgs(
++      l10n_util::GetStringUTF16(
++          IDS_APP_UNINSTALL_PROMPT_ADDITIONAL_UNINSTALLS_MESSAGE),
++      /*name0=*/"NUM_SUB_APPS", static_cast<int>(games.size()),
++      /*name1=*/"APP_NAME", l10n_util::GetStringUTF16(IDS_PRODUCT_NAME));
++  constexpr size_t kNamed = 8;
++  for (size_t i = 0; i < std::min(games.size(), kNamed); ++i) {
++    text += u"\n" + base::WideToUTF16(games[i].second);
++  }
++  if (games.size() > kNamed) {
++    text += u"\n\u2026";
++  }
++  auto label = std::make_unique<views::Label>(text);
++  label->SetMultiLine(true);
++  label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  label->SetMaximumWidth(ChromeLayoutProvider::Get()->GetDistanceMetric(
++      views::DISTANCE_MODAL_DIALOG_PREFERRED_WIDTH));
++  label->SetProperty(views::kMarginsKey,
++                     gfx::Insets::TLBR(0, 0, spacing_below, 0));
++  // After the question, before the check box.
++  AddChildViewAt(std::move(label), 1);
+ }
++#endif  // BUILDFLAG(IGNIS_BRANDING)
+ 
+ void UninstallView::OnDialogAccepted() {
+   *user_selection_ = content::RESULT_CODE_NORMAL_EXIT;
+diff --git a/chrome/browser/ui/views/uninstall_view.h b/chrome/browser/ui/views/uninstall_view.h
+index 531cb7ee7faf2acb8a405096d310f62ff844a232..335e565911dda6e3136916876328cfe7711c8b41 100644
+--- a/chrome/browser/ui/views/uninstall_view.h
++++ b/chrome/browser/ui/views/uninstall_view.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_UNINSTALL_VIEW_H_
+ #define CHROME_BROWSER_UI_VIEWS_UNINSTALL_VIEW_H_
+ 
++#include "build/branding_buildflags.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/raw_ref.h"
+@@ -32,6 +33,10 @@ class UninstallView : public views::DialogDelegateView {
+   // Initializes the controls on the dialog.
+   void SetupControls();
+ 
++#if BUILDFLAG(IGNIS_BRANDING)
++  void AddInstalledGames(int spacing_below);
++#endif
++
+   void OnDialogAccepted();
+   void OnDialogCancelled();
+ 
+diff --git a/chrome/browser/ui/webui/help/BUILD.gn b/chrome/browser/ui/webui/help/BUILD.gn
+index 45aa60407f87a07de21eec49145ffd78db903903..7e0b322aa1175745e58f6603bbc5152258c01ac7 100644
+--- a/chrome/browser/ui/webui/help/BUILD.gn
++++ b/chrome/browser/ui/webui/help/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//chrome/browser/buildflags.gni")
+ import("//chrome/common/features.gni")
+ 
+ source_set("help") {
+@@ -65,6 +66,15 @@ source_set("help") {
+         "//ui/base",
+         "//ui/gfx",
+       ]
++    } else if (is_ignis_branded && enable_updater) {
++      sources = [ "version_updater_ignis_win.cc" ]
++      deps += [
++        "//chrome/app:generated_resources_grit",
++        "//chrome/browser/first_run",
++        "//chrome/browser/updater",
++        "//chrome/updater:browser_sources",
++        "//ui/base",
++      ]
+     } else {
+       sources = [ "version_updater_basic.cc" ]
+     }
+diff --git a/chrome/browser/ui/webui/help/version_updater_ignis_win.cc b/chrome/browser/ui/webui/help/version_updater_ignis_win.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c63f44c4bdd0e3a661a6660c7119858e4f39a10f
+--- /dev/null
++++ b/chrome/browser/ui/webui/help/version_updater_ignis_win.cc
+@@ -0,0 +1,170 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The About page of Ignis on Windows. It asks our updater, as the Mac does:
++// every status shown is the updater's answer, or the plain fact that a newer
++// version is installed and waits for a restart. Where no updater knows this
++// browser (installed by mini_installer alone) no status is shown at all.
++
++#include <algorithm>
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/task/task_traits.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/first_run/upgrade_util.h"
++#include "chrome/browser/ui/webui/help/version_updater.h"
++#include "chrome/browser/updater/browser_updater_client.h"
++#include "chrome/browser/updater/browser_updater_client_util.h"
++#include "chrome/grit/generated_resources.h"
++#include "chrome/updater/constants.h"
++#include "chrome/updater/update_service.h"
++#include "chrome/updater/updater_scope.h"
++#include "ui/base/l10n/l10n_util.h"
++
++namespace {
++
++int DownloadProgress(int64_t downloaded_bytes, int64_t total_bytes) {
++  if (downloaded_bytes < 0 || total_bytes <= 0) {
++    return 0;
++  }
++  return 100 * std::clamp(static_cast<double>(downloaded_bytes) / total_bytes,
++                          0.0, 1.0);
++}
++
++class VersionUpdaterIgnisWin : public VersionUpdater {
++ public:
++  VersionUpdaterIgnisWin() = default;
++  VersionUpdaterIgnisWin(const VersionUpdaterIgnisWin&) = delete;
++  VersionUpdaterIgnisWin& operator=(const VersionUpdaterIgnisWin&) = delete;
++  ~VersionUpdaterIgnisWin() override = default;
++
++  // VersionUpdater:
++  void CheckForUpdate(StatusCallback callback, PromoteCallback) override {
++    // Drop the answers of an earlier check.
++    weak_factory_.InvalidateWeakPtrs();
++    callback_ = std::move(callback);
++    Report(CHECKING);
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce(&updater::GetBrowserUpdaterScope),
++        base::BindOnce(&VersionUpdaterIgnisWin::OnScope,
++                       weak_factory_.GetWeakPtr()));
++  }
++
++ private:
++  void OnScope(updater::UpdaterScope scope) {
++    client_ = updater::BrowserUpdaterClient::Create(scope);
++    client_->IsBrowserRegistered(base::BindOnce(
++        &VersionUpdaterIgnisWin::OnRegistered, weak_factory_.GetWeakPtr()));
++  }
++
++  void OnRegistered(bool registered) {
++    if (!registered) {
++      // No updater, or none that knows this browser: nothing to say, unless a
++      // newer version is already installed.
++      ReportUnlessRestartPending(DISABLED, std::u16string());
++      return;
++    }
++    client_->CheckForUpdate(base::BindRepeating(
++        &VersionUpdaterIgnisWin::OnState, weak_factory_.GetWeakPtr()));
++  }
++
++  void OnState(const updater::UpdateService::UpdateState& state) {
++    using State = updater::UpdateService::UpdateState::State;
++    switch (state.state) {
++      case State::kCheckingForUpdates:
++      case State::kUpdateAvailable:
++        Report(CHECKING);
++        break;
++      case State::kDownloading:
++        Report(UPDATING,
++               DownloadProgress(state.downloaded_bytes, state.total_bytes));
++        break;
++      case State::kDecompressing:
++      case State::kPatching:
++      case State::kInstalling:
++        Report(UPDATING);
++        break;
++      case State::kUpdated:
++        Report(NEARLY_UPDATED);
++        break;
++      case State::kNoUpdate:
++        // Also the answer when an update was installed while the browser ran.
++        ReportUnlessRestartPending(UPDATED, std::u16string());
++        break;
++      case State::kUpdateError:
++        OnError(state);
++        break;
++      case State::kNotStarted:
++      case State::kUnknown:
++        break;
++    }
++  }
++
++  void OnError(const updater::UpdateService::UpdateState& state) {
++    switch (state.error_code) {
++      case updater::GOOPDATE_E_APP_UPDATE_DISABLED_BY_POLICY:
++        ReportUnlessRestartPending(
++            DISABLED_BY_ADMIN,
++            l10n_util::GetStringUTF16(IDS_UPGRADE_DISABLED_BY_POLICY));
++        break;
++      case updater::GOOPDATE_E_APP_UPDATE_DISABLED_BY_POLICY_MANUAL:
++        ReportUnlessRestartPending(
++            DISABLED_BY_ADMIN,
++            l10n_util::GetStringUTF16(IDS_UPGRADE_DISABLED_BY_POLICY_MANUAL));
++        break;
++      default:
++        ReportUnlessRestartPending(
++            FAILED,
++            l10n_util::GetStringFUTF16(
++                IDS_ABOUT_BOX_ERROR_DURING_UPDATE_CHECK,
++                l10n_util::GetStringFUTF16(
++                    IDS_ABOUT_BOX_GOOGLE_UPDATE_ERROR,
++                    base::NumberToString16(state.error_code),
++                    base::NumberToString16(state.extra_code1))));
++        break;
++    }
++  }
++
++  // A restart that is waiting is true whatever the updater could not do.
++  void ReportUnlessRestartPending(Status status, std::u16string message) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce(&upgrade_util::IsUpdatePendingRestart),
++        base::BindOnce(&VersionUpdaterIgnisWin::OnRestartCheck,
++                       weak_factory_.GetWeakPtr(), status,
++                       std::move(message)));
++  }
++
++  void OnRestartCheck(Status status, std::u16string message, bool pending) {
++    if (pending) {
++      Report(NEARLY_UPDATED);
++    } else {
++      Report(status, 0, message);
++    }
++  }
++
++  void Report(Status status,
++              int progress = 0,
++              const std::u16string& message = std::u16string()) {
++    callback_.Run(status, progress, false, false, std::string(), 0, message);
++  }
++
++  StatusCallback callback_;
++  scoped_refptr<updater::BrowserUpdaterClient> client_;
++  base::WeakPtrFactory<VersionUpdaterIgnisWin> weak_factory_{this};
++};
++
++}  // namespace
++
++std::unique_ptr<VersionUpdater> VersionUpdater::Create(
++    content::WebContents* /* web_contents */) {
++  return std::make_unique<VersionUpdaterIgnisWin>();
++}
+diff --git a/chrome/browser/web_applications/os_integration/os_integration_manager.cc b/chrome/browser/web_applications/os_integration/os_integration_manager.cc
+index 88ccc52a5d6a42d0a1e125ccde96564c668958e1..22e634d900a8e432e4dfa40d41d84070c9865abd 100644
+--- a/chrome/browser/web_applications/os_integration/os_integration_manager.cc
++++ b/chrome/browser/web_applications/os_integration/os_integration_manager.cc
+@@ -68,6 +68,18 @@
+ #include "third_party/re2/src/re2/re2.h"
+ #include "ui/gfx/image/image_skia_rep_default.h"
+ 
++#if BUILDFLAG(IS_WIN) && BUILDFLAG(IGNIS_BRANDING)
++#include "base/files/file.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/path_service.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/web_applications/web_app.h"
++#include "chrome/browser/web_applications/web_app_command_scheduler.h"
++#include "chrome/common/chrome_constants.h"
++#include "chrome/common/chrome_paths.h"
++#endif
++
+ #if BUILDFLAG(IS_MAC)
+ #include "base/system/sys_info.h"
+ #include "chrome/common/mac/app_mode_common.h"
+@@ -80,6 +92,12 @@
+ namespace web_app {
+ 
+ namespace {
++
++#if BUILDFLAG(IS_WIN) && BUILDFLAG(IGNIS_BRANDING)
++// The removal whose shortcuts this profile has had put back.
++constexpr char kRestoredRemovalPref[] = "web_apps.ignis_restored_removal";
++#endif
++
+ base::AtomicRefCount& GetSuppressCount() {
+   static base::AtomicRefCount g_ref_count;
+   return g_ref_count;
+@@ -161,6 +179,9 @@ void OsIntegrationManager::RegisterProfilePrefs(
+   registry->RegisterStringPref(prefs::kAppShortcutsOsVersion,
+                                CurrentAppShortcutsOsVersion());
+   // LINT.ThenChange(//chrome/browser/web_applications/web_app_utils.cc:WebAppPrefs)
++#if BUILDFLAG(IS_WIN) && BUILDFLAG(IGNIS_BRANDING)
++  registry->RegisterTimePref(kRestoredRemovalPref, base::Time());
++#endif
+ }
+ 
+ // static
+@@ -224,7 +245,62 @@ void OsIntegrationManager::Start() {
+     protocol_handler_manager_->Start();
+   }
+   UpdateShortcutsForAllAppsIfNeeded();
++#if BUILDFLAG(IS_WIN) && BUILDFLAG(IGNIS_BRANDING)
++  RestoreAfterRemoval();
++#endif
++}
++
++#if BUILDFLAG(IS_WIN) && BUILDFLAG(IGNIS_BRANDING)
++void OsIntegrationManager::RestoreAfterRemoval() {
++  // In a stand-alone game Synchronize() does nothing: the browser restores.
++  if (ignis::IsStandaloneApp()) {
++    return;
++  }
++  // One look at one file, after the start: null when nothing was ever removed.
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++      base::BindOnce([] {
++        base::FilePath user_data_dir;
++        base::File::Info info;
++        if (!base::PathService::Get(chrome::DIR_USER_DATA, &user_data_dir) ||
++            !base::GetFileInfo(
++                user_data_dir.Append(chrome::kIgnisRemovedFilename), &info)) {
++          return base::Time();
++        }
++        return info.last_modified;
++      }),
++      base::BindOnce(&OsIntegrationManager::OnRemovalTime,
++                     weak_ptr_factory_.GetWeakPtr()));
++}
++
++void OsIntegrationManager::OnRemovalTime(base::Time removed) {
++  if (removed.is_null() ||
++      removed == profile_->GetPrefs()->GetTime(kRestoredRemovalPref)) {
++    return;
++  }
++  SynchronizeOsOptions options;
++  // Re-creates what the stored state says is there already.
++  options.force_create_shortcuts = true;
++  options.add_shortcut_to_desktop = true;
++  base::ConcurrentClosures concurrent;
++  const WebAppRegistrar& registrar = provider_->registrar_unsafe();
++  for (const webapps::AppId& app_id : registrar.GetAppIds()) {
++    const WebApp* app = registrar.GetAppById(app_id);
++    if (app && app->install_state() ==
++                   proto::InstallState::INSTALLED_WITH_OS_INTEGRATION) {
++      provider_->scheduler().SynchronizeOsIntegration(
++          app_id, concurrent.CreateClosure(), options);
++    }
++  }
++  std::move(concurrent)
++      .Done(base::BindOnce(&OsIntegrationManager::OnRestored,
++                           weak_ptr_factory_.GetWeakPtr(), removed));
++}
++
++void OsIntegrationManager::OnRestored(base::Time removed) {
++  profile_->GetPrefs()->SetTime(kRestoredRemovalPref, removed);
+ }
++#endif  // BUILDFLAG(IS_WIN) && BUILDFLAG(IGNIS_BRANDING)
+ 
+ void OsIntegrationManager::Synchronize(
+     const webapps::AppId& app_id,
+diff --git a/chrome/browser/web_applications/os_integration/os_integration_manager.h b/chrome/browser/web_applications/os_integration/os_integration_manager.h
+index 35f165bd5a486e3cbfc187bb0939f62fd03c49d5..701bd3cfa76ff04f1cc1b29affad9c7eccc8659b 100644
+--- a/chrome/browser/web_applications/os_integration/os_integration_manager.h
++++ b/chrome/browser/web_applications/os_integration/os_integration_manager.h
+@@ -15,7 +15,10 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
+ #include "base/types/pass_key.h"
++#include "build/branding_buildflags.h"
++#include "build/build_config.h"
+ #include "chrome/browser/web_applications/os_integration/os_integration_sub_manager.h"
+ #include "chrome/browser/web_applications/os_integration/web_app_file_handler_manager.h"
+ #include "chrome/browser/web_applications/os_integration/web_app_protocol_handler_manager.h"
+@@ -210,6 +213,15 @@ class OsIntegrationManager {
+   void UpdateShortcutsForAllAppsNow();
+   void SetCurrentAppShortcutsVersion();
+ 
++#if BUILDFLAG(IS_WIN) && BUILDFLAG(IGNIS_BRANDING)
++  // Our uninstaller removes the shortcuts and the "Installed apps" entries of
++  // installed apps also when the person keeps their data, and leaves a mark
++  // beside the profiles. On the first start after that, this puts them back.
++  void RestoreAfterRemoval();
++  void OnRemovalTime(base::Time removed);
++  void OnRestored(base::Time removed);
++#endif  // BUILDFLAG(IS_WIN) && BUILDFLAG(IGNIS_BRANDING)
++
+   void OnIconsRead(const webapps::AppId& app_id,
+                    GetShortcutInfoCallback callback,
+                    OrderedSizeToBitmap icon_bitmaps);
+diff --git a/chrome/browser/web_applications/os_integration/uninstallation_via_os_settings_sub_manager.cc b/chrome/browser/web_applications/os_integration/uninstallation_via_os_settings_sub_manager.cc
+index 63d4dd3c0848457d74973534e9974b031f3fc477..e8b04e9242b9cc6a4584c6951feea9dc65f7d12d 100644
+--- a/chrome/browser/web_applications/os_integration/uninstallation_via_os_settings_sub_manager.cc
++++ b/chrome/browser/web_applications/os_integration/uninstallation_via_os_settings_sub_manager.cc
+@@ -92,7 +92,10 @@ void UninstallationViaOsSettingsSubManager::Execute(
+   if (ShouldRegisterOsUninstall(desired_state) &&
+       ShouldRegisterOsUninstall(current_state) &&
+       desired_state.uninstall_registration() ==
+-          current_state.uninstall_registration()) {
++          current_state.uninstall_registration() &&
++      // The entry itself may be gone: our uninstaller removes it and keeps the
++      // data, and then asks for it again with force_create_shortcuts.
++      !(synchronize_options && synchronize_options->force_create_shortcuts)) {
+     std::move(callback).Run();
+     return;
+   }
+diff --git a/chrome/common/chrome_constants.h b/chrome/common/chrome_constants.h
+index 68e6a2625d0e43e6577c77eb7bbce7355255753f..2fee9cc0a4cbbb398edcbac58732f77963edd1e0 100644
+--- a/chrome/common/chrome_constants.h
++++ b/chrome/common/chrome_constants.h
+@@ -84,6 +84,9 @@ inline constexpr base::FilePath::CharType kFirstRunSentinel[] =
+     FILE_PATH_LITERAL("First Run");
+ inline constexpr base::FilePath::CharType kGCMStoreDirname[] =
+     FILE_PATH_LITERAL("GCM Store");
++// Written by Ignis's uninstaller when the person removes it and keeps their data.
++inline constexpr base::FilePath::CharType kIgnisRemovedFilename[] =
++    FILE_PATH_LITERAL("Ignis Removed");
+ inline constexpr base::FilePath::CharType kLocalStateFilename[] =
+     FILE_PATH_LITERAL("Local State");
+ inline constexpr base::FilePath::CharType kMediaCacheDirname[] =
+diff --git a/chrome/installer/setup/uninstall.cc b/chrome/installer/setup/uninstall.cc
+index 6aa8a6f0225bb3b50dfb19ae9945b668386e15e7..01095ab063cbbb8217f79f41191ec2e043dddb91 100644
+--- a/chrome/installer/setup/uninstall.cc
++++ b/chrome/installer/setup/uninstall.cc
+@@ -250,25 +250,8 @@ void WakeIgnisUpdater() {
+ // "Installed apps". Their shortcuts go with the browser's; the entry would stay,
+ // with a button that starts a program that is no longer there.
+ void DeleteInstalledGameEntries(HKEY root, const base::FilePath& chrome_exe) {
+-  static constexpr wchar_t kUninstallKey[] =
+-      L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+-  std::vector<std::wstring> gone;
+-  for (base::win::RegistryKeyIterator it(root, kUninstallKey); it.Valid();
+-       ++it) {
+-    const std::wstring path = base::StrCat({kUninstallKey, L"\\", it.Name()});
+-    base::win::RegKey key(root, path.c_str(), KEY_QUERY_VALUE);
+-    std::wstring text;
+-    if (key.ReadValue(L"UninstallString", &text) != ERROR_SUCCESS) {
+-      continue;
+-    }
+-    const base::CommandLine command = base::CommandLine::FromString(text);
+-    if (command.HasSwitch("uninstall-app-id") &&
+-        base::FilePath::CompareEqualIgnoreCase(command.GetProgram().value(),
+-                                               chrome_exe.value())) {
+-      gone.push_back(path);
+-    }
+-  }
+-  for (const std::wstring& path : gone) {
++  for (const auto& [path, name] :
++       InstallUtil::GetInstalledAppEntries(root, chrome_exe)) {
+     DeleteRegistryKey(root, path, WorkItem::kWow64Default);
+   }
+ }
+@@ -1202,6 +1185,16 @@ InstallStatus UninstallProduct(const ModifyParams& modify_params,
+     DeleteUserDataDir(user_data_dir);
+     RemoveDistributionRegistryState();
+   }
++#if BUILDFLAG(IGNIS_BRANDING)
++  // The data stays: tell the next browser to put installed apps back into the
++  // Start menu and into "Installed apps" (OsIntegrationManager).
++  if (!delete_profile && !user_data_dir.empty() &&
++      base::DirectoryExists(user_data_dir) &&
++      !base::WriteFile(user_data_dir.Append(chrome::kIgnisRemovedFilename),
++                       "removed")) {
++    PLOG(ERROR) << "Could not mark the profiles as kept";
++  }
++#endif
+ 
+   if (!force_uninstall && product_state) {
+     VLOG(1) << "Uninstallation complete. Launching post-uninstall operations.";
+diff --git a/chrome/installer/util/install_util.cc b/chrome/installer/util/install_util.cc
+index dea57f7d9e9968de565a208652391f3e82e2071c..9d9cd3c4904e84c9b08c6634d036d4911732942b 100644
+--- a/chrome/installer/util/install_util.cc
++++ b/chrome/installer/util/install_util.cc
+@@ -663,3 +663,31 @@ base::FilePath InstallUtil::GetLatestInstalledComponentDir(
+   }
+   return latest_dir;
+ }
++
++// static
++std::vector<std::pair<std::wstring, std::wstring>>
++InstallUtil::GetInstalledAppEntries(HKEY root,
++                                    const base::FilePath& chrome_exe) {
++  static constexpr wchar_t kUninstallKey[] =
++      L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
++  std::vector<std::pair<std::wstring, std::wstring>> entries;
++  for (base::win::RegistryKeyIterator it(root, kUninstallKey); it.Valid();
++       ++it) {
++    std::wstring path = base::StrCat({kUninstallKey, L"\\", it.Name()});
++    base::win::RegKey key(root, path.c_str(), KEY_QUERY_VALUE);
++    std::wstring text;
++    if (key.ReadValue(L"UninstallString", &text) != ERROR_SUCCESS) {
++      continue;
++    }
++    const base::CommandLine command = base::CommandLine::FromString(text);
++    if (!command.HasSwitch("uninstall-app-id") ||
++        !base::FilePath::CompareEqualIgnoreCase(command.GetProgram().value(),
++                                                chrome_exe.value())) {
++      continue;
++    }
++    std::wstring name;
++    key.ReadValue(L"DisplayName", &name);
++    entries.emplace_back(std::move(path), std::move(name));
++  }
++  return entries;
++}
+diff --git a/chrome/installer/util/install_util.h b/chrome/installer/util/install_util.h
+index 0fcdb78510c8bd5adb0019832c61e7d423bd3d4b..312b05ab6e41431abf5d098f9e99710609c2df6c 100644
+--- a/chrome/installer/util/install_util.h
++++ b/chrome/installer/util/install_util.h
+@@ -189,6 +189,11 @@ class InstallUtil {
+       const base::FilePath& application_dir,
+       std::string_view crx_id,
+       base::Version* version = nullptr);
++  // The entries in "Installed apps" of the games (and web apps) that the browser
++  // at `chrome_exe` installed: the key under `root`, and the name shown.
++  static std::vector<std::pair<std::wstring, std::wstring>>
++  GetInstalledAppEntries(HKEY root, const base::FilePath& chrome_exe);
++
+ };
+ 
+ #endif  // CHROME_INSTALLER_UTIL_INSTALL_UTIL_H_
+diff --git a/chrome/updater/BUILD.gn b/chrome/updater/BUILD.gn
+index 3e1fbdae9e1232387e3a480f98d0c1ba850f61e2..40695850d8d4d031a102c165f9093a77f457ad2f 100644
+--- a/chrome/updater/BUILD.gn
++++ b/chrome/updater/BUILD.gn
+@@ -1360,6 +1360,24 @@ if (is_win || is_mac || is_linux) {
+     ]
+   }
+ 
++  # Ignis's own tests of the updater: no old updater, no test installers.
++  test("ignis_updater_unittests") {
++    sources = [ "ignis_installer_unittest.cc" ]
++    deps = [
++      ":base",
++      ":branding_header",
++      ":constants_prod",  # the updater that is shipped, not the test one
++      ":public_sources",
++      "//base/test:run_all_unittests",
++      "//base/test:test_support",
++      "//components/update_client",
++      "//testing/gtest",
++    ]
++    if (is_win) {
++      deps += [ "//chrome/installer/util:with_no_strings" ]
++    }
++  }
++
+   # These tests are run serially since they mutate system state.
+   test("updater_tests") {
+     testonly = true
+diff --git a/chrome/updater/ignis_installer_unittest.cc b/chrome/updater/ignis_installer_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a04cc1e68553b7000cf0bc6c32bc0d435843099
+--- /dev/null
++++ b/chrome/updater/ignis_installer_unittest.cc
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Ignis's own tests of the updater, in a program of their own
++// (ignis_updater_unittests): updater_tests needs old updaters and test
++// installers, and is linked neither on Linux for Windows nor on our Macs.
++
++#include <string>
++
++#include "build/build_config.h"
++#include "chrome/updater/branded_constants.h"
++#include "chrome/updater/installer.h"
++#include "chrome/updater/updater_branding.h"
++#include "chrome/updater/updater_scope.h"
++#include "components/update_client/update_client.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace updater {
++
++TEST(InstallerTest, TheServerDoesNotChooseHowAnInstallerIsRun) {
++#if BUILDFLAG(IS_WIN)
++  const char* browser = "--do-not-launch-chrome --verbose-logging";
++#else
++  const char* browser = "";
++#endif
++  const struct {
++    std::string app_id;
++    UpdaterScope scope;
++    std::string own;
++  } cases[] = {
++      {BROWSER_APPID, UpdaterScope::kUser, browser},
++      {kUpdaterAppId, UpdaterScope::kUser, "--update"},
++      {kUpdaterAppId, UpdaterScope::kSystem, "--update --system"},
++      {"some_other_app", UpdaterScope::kUser, ""},
++  };
++  for (const auto& c : cases) {
++    update_client::CrxInstaller::InstallParams params(
++        "installer", "--uninstall --force-uninstall --delete-profile",
++        R"({"distribution":{"allow_downgrade":true}})");
++    UseOwnInstallerCommandLine(c.app_id, c.scope, params);
++    EXPECT_EQ(params.run, "installer");
++    EXPECT_EQ(params.arguments, c.own) << c.app_id;
++    EXPECT_EQ(params.server_install_data, "") << c.app_id;
++  }
++}
++
++}  // namespace updater
+diff --git a/chrome/updater/installer_unittest.cc b/chrome/updater/installer_unittest.cc
+index e0af9490d515c95a8076168e99983bc1a9e35c1f..c25bf6a23e66339a72fa45e72bee5d511e09dcc8 100644
+--- a/chrome/updater/installer_unittest.cc
++++ b/chrome/updater/installer_unittest.cc
+@@ -18,9 +18,7 @@
+ #include "base/version.h"
+ #include "build/build_config.h"
+ #include "chrome/updater/activity.h"
+-#include "chrome/updater/branded_constants.h"
+ #include "chrome/updater/test/test_scope.h"
+-#include "chrome/updater/updater_branding.h"
+ #include "components/crx_file/crx_verifier.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/testing_pref_service.h"
+@@ -244,31 +242,4 @@ TEST(InstallerTest, GetInstalledFileReturnsNothing) {
+   ASSERT_EQ(installer->GetInstalledFile("f"), std::nullopt);
+ }
+ 
+-TEST(InstallerTest, TheServerDoesNotChooseHowAnInstallerIsRun) {
+-#if BUILDFLAG(IS_WIN)
+-  const char* browser = "--do-not-launch-chrome --verbose-logging";
+-#else
+-  const char* browser = "";
+-#endif
+-  const struct {
+-    std::string app_id;
+-    UpdaterScope scope;
+-    std::string own;
+-  } cases[] = {
+-      {BROWSER_APPID, UpdaterScope::kUser, browser},
+-      {kUpdaterAppId, UpdaterScope::kUser, "--update"},
+-      {kUpdaterAppId, UpdaterScope::kSystem, "--update --system"},
+-      {"some_other_app", UpdaterScope::kUser, ""},
+-  };
+-  for (const auto& c : cases) {
+-    update_client::CrxInstaller::InstallParams params(
+-        "installer", "--uninstall --force-uninstall --delete-profile",
+-        R"({"distribution":{"allow_downgrade":true}})");
+-    UseOwnInstallerCommandLine(c.app_id, c.scope, params);
+-    EXPECT_EQ(params.run, "installer");
+-    EXPECT_EQ(params.arguments, c.own) << c.app_id;
+-    EXPECT_EQ(params.server_install_data, "") << c.app_id;
+-  }
+-}
+-
+ }  // namespace updater

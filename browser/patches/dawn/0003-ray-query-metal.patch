@@ -1,0 +1,1890 @@
+diff --git a/docs/dawn/features/chromium_experimental_ray_query.md b/docs/dawn/features/chromium_experimental_ray_query.md
+index b7410689d..4a800b298 100644
+--- a/docs/dawn/features/chromium_experimental_ray_query.md
++++ b/docs/dawn/features/chromium_experimental_ray_query.md
+@@ -13,7 +13,7 @@ shader binding tables).
+ |---|---|
+ | Feature | `wgpu::FeatureName::ChromiumExperimentalRayQuery` (`WGPUFeatureName_ChromiumExperimentalRayQuery = 0x00050045`) |
+ | Status | Experimental: the device needs the `allow_unsafe_apis` toggle. |
+-| Backends | Vulkan only (see [Vulkan mapping](#vulkan-mapping)). |
++| Backends | [Metal](#metal-mapping) and [Vulkan](#vulkan-mapping). |
+ | WGSL | `enable chromium_experimental_ray_query;` (allowed only when the feature is enabled on the device). |
+ 
+ The feature is not stable. Names, layouts and semantics can change.
+@@ -254,7 +254,7 @@ struct InstanceRecord {         // 64 bytes
+ - `transform` uses the `VkTransformMatrixKHR` layout: rows of `(m[0..3])`, with the translation
+   in `m[3]`, `m[7]` and `m[11]`.
+ - `blasIndex` indexes the `blases` array passed with the same call. The API never exposes GPU
+-  addresses: Dawn substitutes the address of `blases[blasIndex]`. `0xFFFFFFFF` writes an inactive
++  addresses. Dawn resolves the reference when preparing the native instance data. `0xFFFFFFFF` writes an inactive
+   instance, which rays never hit.
+ - The custom index is returned as `RayIntersection::instance_custom_data`. An instance is skipped
+   by a ray when `(mask & ray.cull_mask) == 0`, so a mask of 0 makes the instance invisible.
+@@ -397,7 +397,8 @@ Everything requires the feature:
+   - `vertexStride` (after defaulting) and `vertexOffset` must be multiples of the format's
+     component size (4 for 32-bit formats, 2 for 16-bit ones), and the stride must fit in 32 bits.
+   - Indexed: `indexBuffer` must be set and `vertexCount` must be at least 1 when
+-    `primitiveCount > 0`. `indexOffset` must be a multiple of the index size.
++    `primitiveCount > 0`. The buffer size must be a multiple of 4 bytes.
++    `indexOffset` must be a multiple of the index size.
+   - Non-indexed: `indexBuffer` must be null and `vertexCount >= 3 * primitiveCount`.
+   - `vertexBuffer` must be set when `vertexCount > 0`.
+   - The vertices `[vertexOffset, vertexOffset + (vertexCount - 1) * stride + formatSize)` and the
+@@ -419,7 +420,8 @@ different order than they were encoded.
+ - Building a TLAS requires that none of the BLASes its instance table references is destroyed.
+ - Binding a TLAS in a pass requires that none of the BLASes of the build that the pass will see
+   is destroyed. This is the current instance table if the TLAS is built earlier in the same
+-  submit, and the table at its last build otherwise.
++  submit, and the table at its last build otherwise. If a referenced BLAS has been built or
++  updated since that TLAS build, rebuild or update the TLAS before use.
+ - An `Update` must have the same primitive and vertex counts per geometry, and the same instance
+   count, as the previous build of the structure in queue order. That build can be earlier in the
+   same submit.
+@@ -434,7 +436,7 @@ different order than they were encoded.
+   rejects null elements; the wire client can't serialize them.
+ - Every record must have:
+   - `blasIndex < blasCount`, or `blasIndex == 0xFFFFFFFF`;
+-  - flags (bits 24-31 of `sbtOffsetFlags`) only in `0xF`;
++  - flags (bits 24-31 of `sbtOffsetFlags`) only in `0xF`, with at most one of the two opacity overrides,
+   - `reserved == 0`.
+ 
+ These checks always run, even with validation disabled, because Dawn translates `blasIndex` into
+@@ -464,6 +466,26 @@ GPU addresses.
+   `AccelerationStructureBindingEntry` with a valid TLAS, and set no `buffer`, `sampler` or
+   `textureView`. A BLAS can't be bound.
+ 
++## Metal mapping
++
++Dawn requires macOS 13 or iOS 16, ray tracing in both compute and render stages, and
++tier 2 argument buffers. The standard limits are 2^28 primitives per BLAS, 2^24
++geometries per BLAS and 2^24 instances per TLAS. Device buffer limits still apply.
++
++- Each TLAS uses one Metal buffer slot per visible stage. The argument buffer contains
++  the TLAS and a pointer to the SBT offsets captured by the last build. Dawn declares
++  both resources and the referenced BLASes resident on each encoder that uses them.
++- CPU writes and GPU transform copies target the same 64-byte records. Non-finite transform
++  components become zero and magnitudes are clamped to 2^50. A compute pass transposes
++  the matrices and packs indexed Metal user-ID records. Inactive slots have a zero mask.
++- Metal reads tightly packed float3 positions and AABBs directly at offset zero. A compute
++  pass repacks other layouts. Each indexed build checks the indices in command order.
++  A triangle with an index outside the declared vertex count becomes (0, 0, 0).
++  Refits reuse this checked topology. Use a full build to change indices.
++- `AllowUpdate` enables in-place Metal refit. `PreferFastBuild` selects the corresponding
++  Metal usage. `PreferFastTrace` and `LowMemory` have no dedicated mapping.
++  TLAS storage covers the maximum instance count. BLAS storage and scratch grow on demand.
++
+ ## Vulkan mapping
+ 
+ The Vulkan backend exposes the feature when the device supports:
+@@ -499,31 +521,24 @@ limits of the validation above.
+ 
+ ## Limitations
+ 
+-- **No compaction**, cloning or serialization. Structures keep the size computed for their
+-  creation maximums.
++- **No compaction**, cloning or serialization. Vulkan allocates for creation maximums.
+ - **Only transforms from the GPU.** The GPU can write transforms
+   (`CopyBufferToAccelerationStructureTransforms`), but the rest of the instance records only the
+   CPU can write, with `WriteAccelerationStructureInstances`. Shaders can't write the instance table
+-  itself, because it contains raw GPU addresses.
+-- **No index-value sanitization.** Index values are not validated or clamped against
++  itself. On Vulkan it contains raw GPU addresses.
++- **No index-value sanitization on Vulkan.** Index values are not validated or clamped against
+   `vertexCount`: every index must be less than `vertexCount`
+   (VUID-VkAccelerationStructureBuildRangeInfoKHR-maxVertex-10774), otherwise behavior is
+   undefined. Validating this would need a GPU pass over the index data.
+-- **BLAS updates are partly unvalidated.** Updates that change index values or primitive activity
++- **Vulkan BLAS updates are partly unvalidated.** Updates that change index values or primitive activity
+   are not validated (VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03768, -03663 and -03664).
+   Counts and TLAS instance activity are validated.
+-- **Stale TLASes are not validated.** Using a TLAS after one of its BLASes was rebuilt or updated,
+-  without rebuilding or updating the TLAS, is not detected. The TLAS still references the same
+-  live BLAS object and address (BLAS builds are in place), but traversal is not guaranteed to
+-  reflect the new geometry.
+ - **Fixed vertex formats.** Only the six mandatory vertex formats are exposed, even when the
+   device supports more (for example `Unorm16x4` or `Snorm8x4`).
+ - **Bindings.** At most 16 acceleration structures per pipeline layout, and no binding arrays of
+   acceleration structures.
+-- **Coarse synchronization.** Builds use global memory barriers on both sides, and builds aren't
++- **Coarse synchronization on Vulkan.** Builds use global memory barriers on both sides, and builds aren't
+   batched, which serializes them with surrounding work.
+ - **Per-structure scratch memory.** Each structure owns its scratch buffer for its whole
+   lifetime.
+ - **No indirect builds**, no host (CPU) builds, and no ray tracing pipelines.
+-- **Vulkan only.** The other backends don't expose the feature. Their bind group and pipeline
+-  layout code treats acceleration structure bindings as unreachable.
+diff --git a/docs/tint/extensions/chromium_experimental_ray_query.md b/docs/tint/extensions/chromium_experimental_ray_query.md
+index aecdb6755..d0b6a2387 100644
+--- a/docs/tint/extensions/chromium_experimental_ray_query.md
++++ b/docs/tint/extensions/chromium_experimental_ray_query.md
+@@ -14,7 +14,7 @@ Ray query support in Tint is experimental and might change as we gain implementa
+ It will be updated to follow an upstream specification if one is made. Specification work in the
+ WebGPU group hasn't started.
+ 
+-Only the SPIR-V backend implements the extension. The HLSL, MSL and GLSL backends reject any module
++The SPIR-V and MSL backends implement the extension. The HLSL and GLSL backends reject any module
+ that uses it, with errors such as
+ `ray queries (chromium_experimental_ray_query) are not supported by the HLSL backend`.
+ The WGSL writer, the inspector and the IR binary format all support it.
+@@ -228,6 +228,18 @@ fn occluded(accel : acceleration_structure, p : vec3f, l : vec3f) -> bool {
+ }
+ ```
+ 
++## MSL backend
++
++The MSL writer emits a small argument buffer for each `acceleration_structure` binding.
++It contains an `instance_acceleration_structure` and the per-instance SBT offset array.
++The array is indexed by the Metal instance ID. The user instance ID holds the custom index.
++
++Each `ray_query` declaration creates a local `intersection_query<triangle_data, instancing>`
++and a wrapper holding a thread pointer to it, the ray interval, the offset table and the
++traversal state. Pointers passed to functions reference the same wrapper. The generated
++helpers check the state, ray flags, candidate type and hit interval before calling Metal.
++A new declaration in a loop starts uninitialized on every iteration.
++
+ ## SPIR-V backend
+ 
+ * `acceleration_structure` maps to `OpTypeAccelerationStructureKHR`. A module-scope variable of this
+diff --git a/src/dawn/native/AccelerationStructure.h b/src/dawn/native/AccelerationStructure.h
+index 0b798e728..6e5396781 100644
+--- a/src/dawn/native/AccelerationStructure.h
++++ b/src/dawn/native/AccelerationStructure.h
+@@ -183,6 +183,10 @@ class AccelerationStructureBase : public ApiObjectBase {
+     // changed between active and inactive since then, which is required to update the TLAS.
+     MaybeValError ValidateUpdateKeepsInstanceActivity() const;
+ 
++    // For top-level acceleration structures: the BLAS of each current instance (or nullptr).
++    const std::vector<AccelerationStructureBase*>& GetInstanceBlases() const {
++        return mInstanceBlases;
++    }
+     // For top-level acceleration structures: calls `f` with each of the BLASes that the last build
+     // or the current instances reference (possibly twice). They might be destroyed.
+     template <typename F>
+diff --git a/src/dawn/native/BUILD.gn b/src/dawn/native/BUILD.gn
+index bba2620fb..a0483ea12 100644
+--- a/src/dawn/native/BUILD.gn
++++ b/src/dawn/native/BUILD.gn
+@@ -707,7 +707,9 @@ source_set("sources") {
+       "Surface_metal.mm",
+       "metal/BackendMTL.h",
+       "metal/BackendMTL.mm",
++      "metal/AccelerationStructureMTL.h",
+       "metal/BindGroupLayoutMTL.h",
++      "metal/AccelerationStructureMTL.mm",
+       "metal/BindGroupLayoutMTL.mm",
+       "metal/BindGroupMTL.h",
+       "metal/BindGroupMTL.mm",
+diff --git a/src/dawn/native/BindingInfo.cpp b/src/dawn/native/BindingInfo.cpp
+index 8d3365bc7..f58e05e09 100644
+--- a/src/dawn/native/BindingInfo.cpp
++++ b/src/dawn/native/BindingInfo.cpp
+@@ -33,6 +33,7 @@
+ #include "src/dawn/native/Adapter.h"
+ #include "src/dawn/native/ChainUtils.h"
+ #include "src/dawn/native/Limits.h"
++#include "src/dawn/native/PhysicalDevice.h"
+ #include "src/dawn/native/Sampler.h"
+ 
+ namespace dawn::native {
+@@ -184,7 +185,8 @@ void AccumulateBindingCounts(BindingCounts* bindingCounts, const BindingCounts&
+ 
+ MaybeValError ValidateBindingCounts(const CombinedLimits& limits,
+                                     const BindingCounts& bindingCounts,
+-                                    const AdapterBase* adapter) {
++                                    const AdapterBase* adapter,
++                                    bool usesResourceTable) {
+     // Prevent combinations that are not supported (static sampler + external texture).
+     for (SingleShaderStage stage : IterateStages(kAllStages)) {
+         DAWN_INVALID_IF(bindingCounts.staticSamplerCount != 0 &&
+@@ -303,6 +305,21 @@ MaybeValError ValidateBindingCounts(const CombinedLimits& limits,
+ 
+         uint32_t uniformBuffersAndExternalTextureCount =
+             uniformBufferCount + (externalTextureCount * kUniformsPerExternalTexture);
++        if (bindingCounts.perStage[stage].accelerationStructureCount &&
++            adapter->GetPhysicalDevice()->GetBackendType() == wgpu::BackendType::Metal) {
++            // Metal reserves slot 30 for immediates. Preserve the advertised vertex slots.
++            uint32_t count = uniformBuffersAndExternalTextureCount + storageBufferCount +
++                             bindingCounts.perStage[stage].accelerationStructureCount;
++            // The resource table uses slots 28 and 29. Its metadata buffer
++            // is already included in storageBufferCount.
++            uint32_t available =
++                (usesResourceTable ? 29u : 30u) -
++                (stage == SingleShaderStage::Vertex ? limits.v1.maxVertexBuffers : 0);
++            DAWN_INVALID_IF(count > available,
++                            "Buffers and acceleration structures need %u slots in the %s stage, "
++                            "but only %u are available on Metal.",
++                            count, stage, available);
++        }
+         DAWN_INVALID_IF(
+             uniformBuffersAndExternalTextureCount > maxUniformBuffersPerShaderStage,
+             "The combination of uniform buffers (%u) and external textures (%u × %u) in the %s "
+diff --git a/src/dawn/native/BindingInfo.h b/src/dawn/native/BindingInfo.h
+index 2da781a1c..8eb60e60c 100644
+--- a/src/dawn/native/BindingInfo.h
++++ b/src/dawn/native/BindingInfo.h
+@@ -284,7 +284,8 @@ void IncrementBindingCounts(BindingCounts* bindingCounts,
+ void AccumulateBindingCounts(BindingCounts* bindingCounts, const BindingCounts& rhs);
+ MaybeValError ValidateBindingCounts(const CombinedLimits& limits,
+                                     const BindingCounts& bindingCounts,
+-                                    const AdapterBase* adapter);
++                                    const AdapterBase* adapter,
++                                    bool usesResourceTable = false);
+ 
+ // For buffer size validation
+ using RequiredBufferSizes = PerBindGroup<std::vector<uint64_t>>;
+diff --git a/src/dawn/native/CMakeLists.txt b/src/dawn/native/CMakeLists.txt
+index b03dd6a8f..2707e0f9c 100644
+--- a/src/dawn/native/CMakeLists.txt
++++ b/src/dawn/native/CMakeLists.txt
+@@ -526,6 +526,7 @@ if (DAWN_ENABLE_METAL)
+     )
+     list(APPEND private_headers
+         "metal/BackendMTL.h"
++        "metal/AccelerationStructureMTL.h"
+         "metal/BindGroupLayoutMTL.h"
+         "metal/BindGroupMTL.h"
+         "metal/BindGroupTrackerMTL.h"
+@@ -558,6 +559,7 @@ if (DAWN_ENABLE_METAL)
+     )
+     list(APPEND sources
+         "metal/BackendMTL.mm"
++        "metal/AccelerationStructureMTL.mm"
+         "metal/BindGroupLayoutMTL.mm"
+         "metal/BindGroupMTL.mm"
+         "metal/BufferMTL.mm"
+diff --git a/src/dawn/native/PipelineLayout.cpp b/src/dawn/native/PipelineLayout.cpp
+index dae6ebb54..3a0253433 100644
+--- a/src/dawn/native/PipelineLayout.cpp
++++ b/src/dawn/native/PipelineLayout.cpp
+@@ -139,7 +139,8 @@ ResultOrValError<UnpackedPtr<PipelineLayoutDescriptor>> ValidatePipelineLayoutDe
+                         descriptor->immediateSize, maxImmediateSize);
+     }
+ 
+-    DAWN_TRY(ValidateBindingCounts(device->GetLimits(), bindingCounts, device->GetAdapter()));
++    DAWN_TRY(ValidateBindingCounts(device->GetLimits(), bindingCounts, device->GetAdapter(),
++                                   usesResourceTable));
+     return unpacked;
+ }
+ 
+diff --git a/src/dawn/native/metal/AccelerationStructureMTL.h b/src/dawn/native/metal/AccelerationStructureMTL.h
+new file mode 100644
+index 000000000..8cb53118e
+--- /dev/null
++++ b/src/dawn/native/metal/AccelerationStructureMTL.h
+@@ -0,0 +1,101 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef SRC_DAWN_NATIVE_METAL_ACCELERATIONSTRUCTUREMTL_H_
++#define SRC_DAWN_NATIVE_METAL_ACCELERATIONSTRUCTUREMTL_H_
++
++#import <Metal/Metal.h>
++
++#include <vector>
++
++#include "src/dawn/common/NSRef.h"
++#include "src/dawn/native/AccelerationStructure.h"
++#include "src/dawn/native/metal/Forward.h"
++
++namespace dawn::native {
++struct BuildAccelerationStructureCmd;
++struct BuildAccelerationStructureGeometryCmd;
++}  // namespace dawn::native
++
++namespace dawn::native::metal {
++
++class CommandRecordingContext;
++
++class AccelerationStructure final : public AccelerationStructureBase {
++  public:
++    static ResultOrError<Ref<AccelerationStructure>> Create(
++        Device* device,
++        const UnpackedPtr<AccelerationStructureDescriptor>& descriptor);
++
++    BufferBase* GetInstanceBuffer() const override;
++    id<MTLBuffer> GetScene() const { return mScene.Get(); }
++    void MakeResident(id<MTLRenderCommandEncoder> render,
++                      id<MTLComputeCommandEncoder> compute,
++                      bool vertex,
++                      bool fragment) const;
++    MaybeError RecordBuild(CommandRecordingContext* context,
++                           const BuildAccelerationStructureCmd& build,
++                           Span<const BuildAccelerationStructureGeometryCmd> geometries);
++
++  private:
++    AccelerationStructure(Device* device,
++                          const UnpackedPtr<AccelerationStructureDescriptor>& descriptor);
++    ~AccelerationStructure() override;
++    MaybeError Initialize();
++    void DestroyImpl(DestroyReason reason) override;
++    MaybeError WriteInstancesImpl(uint32_t firstInstance,
++                                  Span<AccelerationStructureBase* const> blases,
++                                  Span<const std::byte> data) override;
++
++    MaybeError Encode(CommandRecordingContext* context,
++                      MTLAccelerationStructureDescriptor* desc,
++                      bool update);
++    MaybeError BuildInstances(CommandRecordingContext* context, uint32_t count, bool update);
++    MaybeError BuildPrimitives(CommandRecordingContext* context,
++                               Span<const BuildAccelerationStructureGeometryCmd> geometries,
++                               bool update);
++
++    NSPRef<id<MTLAccelerationStructure>> mHandle;
++    NSPRef<id<MTLBuffer>> mScratch;
++    // Reused conversion outputs, written before each build and refit.
++    std::vector<NSPRef<id<MTLBuffer>>> mPacked;
++
++    // A refit changes positions only. Its topology is the last checked index snapshot.
++    std::vector<NSPRef<id<MTLBuffer>>> mIndices;
++
++    // TLAS input records, Metal descriptors and the offset snapshot from the last build.
++    Ref<BufferBase> mInstances;
++    NSPRef<id<MTLBuffer>> mDescriptors;
++    NSPRef<id<MTLBuffer>> mOffsets;
++    NSPRef<id<MTLBuffer>> mScene;
++    // Residency follows the encoded build, even if a subsequent CPU write replaces an instance.
++    std::vector<NSPRef<id<MTLAccelerationStructure>>> mResident;
++};
++
++}  // namespace dawn::native::metal
++
++#endif  // SRC_DAWN_NATIVE_METAL_ACCELERATIONSTRUCTUREMTL_H_
+diff --git a/src/dawn/native/metal/AccelerationStructureMTL.mm b/src/dawn/native/metal/AccelerationStructureMTL.mm
+new file mode 100644
+index 000000000..14c74f373
+--- /dev/null
++++ b/src/dawn/native/metal/AccelerationStructureMTL.mm
+@@ -0,0 +1,560 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "src/dawn/native/metal/AccelerationStructureMTL.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++#include "absl/container/flat_hash_set.h"
++#include "src/dawn/native/Commands.h"
++#include "src/dawn/native/metal/BufferMTL.h"
++#include "src/dawn/native/metal/CommandRecordingContext.h"
++#include "src/dawn/native/metal/DeviceMTL.h"
++#include "src/dawn/native/metal/QueueMTL.h"
++#include "src/utils/compiler.h"
++
++namespace dawn::native::metal {
++namespace {
++
++// Metal consumes a packed 4x3 transform, options, mask, function table offset,
++// structure index and user ID. Using the indexed form keeps resource IDs out of
++// buffers writable by the application and permits partial instance writes.
++static_assert(sizeof(MTLAccelerationStructureUserIDInstanceDescriptor) == 68);
++static_assert(offsetof(MTLAccelerationStructureUserIDInstanceDescriptor, userID) == 64);
++
++enum Conversion : uint32_t {
++    kInstances,
++    kIndex16,
++    kIndex32,
++    kBox,
++    kFloat2,
++    kFloat3,
++    kHalf2,
++    kHalf4,
++    kSnorm2,
++    kSnorm4
++};
++
++// This kernel runs in command order. In particular, indices may have changed
++// since encoding. Only a full build can replace the index snapshot. Each thread owns
++// the entire triangle, including for a half-word-aligned uint16 index range.
++constexpr char kConvert[] = R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++kernel void convert(const device uchar* src [[buffer(0)]],
++                    device uint* dst [[buffer(1)]],
++                    device uint* offsets [[buffer(2)]],
++                    constant uint4& p [[buffer(3)]],
++                    uint i [[thread_position_in_grid]]) {
++    uint mode = p.x;
++    src += p.y;
++    if (mode == 0) {
++        const device uint* s = reinterpret_cast<const device uint*>(src) + i * 16;
++        device uint* d = dst + i * 17;
++        for (uint c = 0; c < 4; ++c)
++            for (uint r = 0; r < 3; ++r)
++                d[3 * c + r] = s[4 * r + c];
++        d[12] = s[14] >> 24;
++        d[13] = s[12] ? s[13] >> 24 : 0u;
++        d[14] = 0;
++        d[15] = i;
++        d[16] = s[13] & 0xffffffu;
++        offsets[i] = s[14] & 0xffffffu;
++        return;
++    }
++    if (mode == 1 || mode == 2) {
++        uint3 v;
++        for (uint k = 0; k < 3; ++k) {
++            uint j = 3 * i + k;
++            v[k] = mode == 1 ? uint(reinterpret_cast<const device ushort*>(src)[j])
++                             : reinterpret_cast<const device uint*>(src)[j];
++        }
++        if (any(v >= p.w)) v = uint3(0);
++        reinterpret_cast<device packed_uint3*>(dst)[i] = packed_uint3(v);
++        return;
++    }
++    src += i * p.z;
++    if (mode == 3) {
++        for (uint k = 0; k < 6; ++k)
++            dst[i * 6 + k] = reinterpret_cast<const device uint*>(src)[k];
++        return;
++    }
++    float3 v(0);
++    for (uint k = 0; k < ((mode == 4 || mode == 6 || mode == 8) ? 2u : 3u); ++k) {
++        if (mode <= 5) v[k] = reinterpret_cast<const device float*>(src)[k];
++        else if (mode <= 7) v[k] = float(reinterpret_cast<const device half*>(src)[k]);
++        else v[k] = max(-1.0f, float(reinterpret_cast<const device short*>(src)[k]) / 32767.0f);
++    }
++    reinterpret_cast<device packed_float3*>(dst)[i] = packed_float3(v);
++}
++)MSL";
++
++Conversion VertexConversion(wgpu::VertexFormat format) {
++    switch (format) {
++        case wgpu::VertexFormat::Float32x2:
++            return kFloat2;
++        case wgpu::VertexFormat::Float32x3:
++            return kFloat3;
++        case wgpu::VertexFormat::Float16x2:
++            return kHalf2;
++        case wgpu::VertexFormat::Float16x4:
++            return kHalf4;
++        case wgpu::VertexFormat::Snorm16x2:
++            return kSnorm2;
++        case wgpu::VertexFormat::Snorm16x4:
++            return kSnorm4;
++        default:
++            DAWN_UNREACHABLE();
++    }
++}
++
++MaybeError EnsureBuffer(id<MTLDevice> device, NSUInteger size, NSPRef<id<MTLBuffer>>* out) {
++    if (out->Get() && out->Get().length >= size) {
++        return {};
++    }
++    if (size > device.maxBufferLength) {
++        return DAWN_OUT_OF_MEMORY_ERROR("Acceleration structure input exceeds Metal buffer limit.");
++    }
++    out->Acquire([device newBufferWithLength:std::max<NSUInteger>(size, 16)
++                                     options:MTLResourceStorageModePrivate]);
++    if (!out->Get()) {
++        return DAWN_OUT_OF_MEMORY_ERROR("Could not allocate acceleration structure buffer.");
++    }
++    return {};
++}
++
++MaybeError Convert(Device* device,
++                   CommandRecordingContext* context,
++                   Conversion mode,
++                   id<MTLBuffer> src,
++                   uint64_t offset,
++                   uint64_t stride,
++                   uint32_t count,
++                   uint32_t vertexCount,
++                   id<MTLBuffer> dst,
++                   id<MTLBuffer> offsets = nil) {
++    id<MTLComputePipelineState> pipeline;
++    DAWN_TRY_ASSIGN(pipeline, device->GetASConversionPipeline());
++    uint32_t params[] = {mode, static_cast<uint32_t>(offset), static_cast<uint32_t>(stride),
++                         vertexCount};
++    context->EndBlit();
++    id<MTLComputeCommandEncoder> encoder = context->BeginCompute();
++    [encoder setComputePipelineState:pipeline];
++    [encoder setBuffer:src offset:0 atIndex:0];
++    [encoder setBuffer:dst offset:0 atIndex:1];
++    [encoder setBuffer:offsets ? offsets : dst offset:0 atIndex:2];
++    [encoder setBytes:params length:sizeof(params) atIndex:3];
++    [encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
++    context->EndCompute();
++    return {};
++}
++
++MTLAccelerationStructureUsage Usage(wgpu::AccelerationStructureFlags flags) {
++    MTLAccelerationStructureUsage usage = MTLAccelerationStructureUsageNone;
++    if (flags & wgpu::AccelerationStructureFlags::AllowUpdate) {
++        usage |= MTLAccelerationStructureUsageRefit;
++    }
++    if (flags & wgpu::AccelerationStructureFlags::PreferFastBuild) {
++        usage |= MTLAccelerationStructureUsagePreferFastBuild;
++    }
++    return usage;
++}
++
++}  // namespace
++
++ResultOrError<id<MTLComputePipelineState>> Device::GetASConversionPipeline() {
++    if (!mASConversionPipeline) {
++        NSError* error = nil;
++        NSRef<NSString> source = AcquireNSRef([[NSString alloc] initWithUTF8String:kConvert]);
++        auto lib = AcquireNSPRef([GetMTLDevice() newLibraryWithSource:*source
++                                                              options:nil
++                                                                error:&error]);
++        if (!lib) {
++            return DAWN_UNRECOVERABLE_ERROR("Metal AS conversion shader: %s",
++                                            [error.localizedDescription UTF8String]);
++        }
++        auto func = AcquireNSPRef([*lib newFunctionWithName:@"convert"]);
++        mASConversionPipeline.Acquire([GetMTLDevice() newComputePipelineStateWithFunction:*func
++                                                                                    error:&error]);
++        if (!mASConversionPipeline) {
++            return DAWN_UNRECOVERABLE_ERROR("Metal AS conversion pipeline: %s",
++                                            [error.localizedDescription UTF8String]);
++        }
++    }
++    return mASConversionPipeline.Get();
++}
++
++ResultOrError<Ref<AccelerationStructure>> AccelerationStructure::Create(
++    Device* device,
++    const UnpackedPtr<AccelerationStructureDescriptor>& descriptor) {
++    @autoreleasepool {
++        Ref<AccelerationStructure> result =
++            AcquireRef(new AccelerationStructure(device, descriptor));
++        DAWN_TRY(result->Initialize());
++        return result;
++    }
++}
++
++AccelerationStructure::AccelerationStructure(
++    Device* device,
++    const UnpackedPtr<AccelerationStructureDescriptor>& descriptor)
++    : AccelerationStructureBase(device, descriptor) {}
++
++AccelerationStructure::~AccelerationStructure() = default;
++
++MaybeError AccelerationStructure::Initialize() {
++    Device* device = ToBackend(GetDevice());
++    id<MTLDevice> mtl = device->GetMTLDevice();
++    auto* context = ToBackend(device->GetQueue())->GetPendingCommandContext();
++
++    // A new structure is a valid, empty scene, including when it is used by another build.
++    if (IsBottomLevel()) {
++        return BuildPrimitives(context, {}, false);
++    }
++
++    const uint64_t capacity = GetMaxInstanceCount();
++    BufferDescriptor input;
++    input.label = "Dawn_TLAS_Instances";
++    input.size = capacity * kAccelerationStructureInstanceRecordSize;
++    input.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst |
++                  wgpu::BufferUsage::AccelerationStructureInput;
++    DAWN_TRY_ASSIGN(mInstances, device->CreateBuffer(&input));
++    {
++        auto use = mInstances->UseInternal();
++        Buffer* buffer = ToBackend(mInstances.Get());
++        buffer->TrackUsage();
++        [context->EnsureBlit() fillBuffer:buffer->GetMTLBuffer()
++                                    range:NSMakeRange(0, input.size)
++                                    value:0];
++        buffer->SetInitialized(true);
++    }
++    DAWN_TRY(EnsureBuffer(mtl, capacity * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor),
++                          &mDescriptors));
++    DAWN_TRY(EnsureBuffer(mtl, capacity * sizeof(uint32_t), &mOffsets));
++
++    // Keep the TLAS address and its argument buffer stable for existing bind groups.
++    auto* desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
++    desc.instanceCount = capacity;
++    desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
++    desc.instanceDescriptorBuffer = *mDescriptors;
++    desc.usage = Usage(GetFlags());
++    auto sizes = [mtl accelerationStructureSizesWithDescriptor:desc];
++    mHandle.Acquire([mtl newAccelerationStructureWithSize:sizes.accelerationStructureSize]);
++    if (!mHandle) {
++        return DAWN_OUT_OF_MEMORY_ERROR("Could not allocate Metal TLAS.");
++    }
++
++    // Matches the MSL Scene argument buffer, also nested in Dawn argument buffers.
++    auto* as = [MTLArgumentDescriptor argumentDescriptor];
++    as.dataType = MTLDataTypeInstanceAccelerationStructure;
++    as.index = 0;
++    auto* offsets = [MTLArgumentDescriptor argumentDescriptor];
++    offsets.dataType = MTLDataTypePointer;
++    offsets.index = 1;
++    auto encoder = AcquireNSPRef([mtl newArgumentEncoderWithArguments:@[ as, offsets ]]);
++    if (!encoder) {
++        return DAWN_UNRECOVERABLE_ERROR("Could not create Metal TLAS argument encoder.");
++    }
++    mScene.Acquire([mtl newBufferWithLength:[*encoder encodedLength]
++                                    options:MTLResourceStorageModeShared]);
++    if (!mScene) {
++        return DAWN_OUT_OF_MEMORY_ERROR("Could not allocate Metal TLAS argument buffer.");
++    }
++    [*encoder setArgumentBuffer:*mScene offset:0];
++    [*encoder setAccelerationStructure:*mHandle atIndex:0];
++    [*encoder setBuffer:*mOffsets offset:0 atIndex:1];
++    return BuildInstances(context, 0, false);
++}
++
++BufferBase* AccelerationStructure::GetInstanceBuffer() const {
++    return mInstances.Get();
++}
++
++MaybeError AccelerationStructure::WriteInstancesImpl(uint32_t firstInstance,
++                                                     Span<AccelerationStructureBase* const> blases,
++                                                     Span<const std::byte> data) {
++    std::vector<AccelerationStructureInstanceRecord> records(
++        data.size() / sizeof(AccelerationStructureInstanceRecord));
++    DAWN_UNSAFE_TODO(memcpy(records.data(), data.data(), data.size()));
++    for (auto& record : records) {
++        // The CPU-side reference list supplies the BLAS table in build order.
++        // Zero-filled slots and explicitly inactive instances both have activity 0.
++        record.blasIndex = record.blasIndex != kInactiveAccelerationStructureInstance;
++        for (float& f : record.transform) {
++            f = std::isfinite(f) ? std::clamp(f, -0x1p50f, 0x1p50f) : 0;
++        }
++    }
++    return mInstances->UploadData(
++        uint64_t(firstInstance) * kAccelerationStructureInstanceRecordSize,
++        SpanAsBytes(Span<const AccelerationStructureInstanceRecord>(records)));
++}
++
++MaybeError AccelerationStructure::RecordBuild(
++    CommandRecordingContext* context,
++    const BuildAccelerationStructureCmd& build,
++    Span<const BuildAccelerationStructureGeometryCmd> geometries) {
++    @autoreleasepool {
++        bool update = build.mode == wgpu::AccelerationStructureBuildMode::Update;
++        return IsTopLevel() ? BuildInstances(context, build.instanceCount, update)
++                            : BuildPrimitives(context, geometries, update);
++    }
++}
++
++MaybeError AccelerationStructure::BuildInstances(CommandRecordingContext* context,
++                                                 uint32_t count,
++                                                 bool update) {
++    Device* device = ToBackend(GetDevice());
++    auto* desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
++    desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
++    desc.instanceDescriptorBuffer = *mDescriptors;
++    desc.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
++    const auto& refs = GetInstanceBlases();
++    absl::flat_hash_set<AccelerationStructureBase*> unique;
++    mResident.clear();
++    for (size_t i = 0; i < std::min<size_t>(count, refs.size()); ++i) {
++        if (refs[i] && unique.insert(refs[i]).second) {
++            mResident.push_back(ToBackend(refs[i])->mHandle);
++        }
++    }
++    // Even a masked descriptor must have a valid index. If every instance is
++    // inactive, encode an empty TLAS. Activity cannot change during a refit.
++    if (!mResident.empty()) {
++        auto* table = [NSMutableArray arrayWithCapacity:count];
++        for (uint32_t i = 0; i < count; ++i) {
++            id<MTLAccelerationStructure> handle = i < refs.size() && refs[i]
++                                                      ? ToBackend(refs[i])->mHandle.Get()
++                                                      : mResident.front().Get();
++            [table addObject:handle];
++        }
++        desc.instancedAccelerationStructures = table;
++        desc.instanceCount = count;
++        Buffer* buffer = ToBackend(mInstances.Get());
++        buffer->TrackUsage();
++        DAWN_TRY(Convert(device, context, kInstances, buffer->GetMTLBuffer(), 0, 0, count, 0,
++                         *mDescriptors, *mOffsets));
++    } else {
++        desc.instancedAccelerationStructures = @[];
++        desc.instanceCount = 0;
++    }
++    return Encode(context, desc, update);
++}
++
++MaybeError AccelerationStructure::BuildPrimitives(
++    CommandRecordingContext* context,
++    Span<const BuildAccelerationStructureGeometryCmd> geometries,
++    bool update) {
++    Device* device = ToBackend(GetDevice());
++    id<MTLDevice> mtl = device->GetMTLDevice();
++    const auto& layouts = GetGeometryLayouts();
++    // Retain empty interior geometries so that get_*_geometry_id stays stable.
++    // A completely empty BLAS needs just one empty descriptor.
++    size_t n = geometries.size();
++    while (n && geometries[n - 1].primitiveCount == 0) {
++        --n;
++    }
++    if (!update) {
++        mIndices.resize(n);
++    }
++    auto* list = [NSMutableArray arrayWithCapacity:std::max<size_t>(n, 1)];
++    size_t next = 0;
++    auto allocate = [&](NSUInteger size, id<MTLBuffer>* buffer) -> MaybeError {
++        if (next == mPacked.size()) {
++            mPacked.emplace_back();
++        }
++        DAWN_TRY(EnsureBuffer(mtl, size, &mPacked[next]));
++        *buffer = mPacked[next++].Get();
++        return {};
++    };
++
++    for (size_t i = 0; i < std::max<size_t>(n, 1); ++i) {
++        auto& layout = layouts[i];
++        const auto* data = i < n ? &geometries[i] : nullptr;
++        uint32_t count = data ? data->primitiveCount : 0;
++        MTLAccelerationStructureGeometryDescriptor* geometry;
++        if (count) {
++            for (BufferBase* input :
++                 {data->vertexBuffer.Get(), data->indexBuffer.Get(), data->aabbBuffer.Get()}) {
++                if (input) {
++                    ToBackend(input)->EnsureDataInitialized(context);
++                    ToBackend(input)->TrackUsage();
++                }
++            }
++        }
++
++        if (layout.type == wgpu::AccelerationStructureGeometryType::Triangles) {
++            auto* tri = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
++            geometry = tri;
++            tri.triangleCount = count;
++            tri.vertexStride = 12;
++            if (count) {
++                id<MTLBuffer> vb = ToBackend(data->vertexBuffer.Get())->GetMTLBuffer();
++                auto mode = VertexConversion(layout.vertexFormat);
++                // Zero-copy for the common case, including animated float3 positions.
++                if (mode == kFloat3 && data->vertexOffset == 0 && data->vertexStride == 12) {
++                    tri.vertexBuffer = vb;
++                } else {
++                    id<MTLBuffer> packed;
++                    DAWN_TRY(allocate(12ull * data->vertexCount, &packed));
++                    DAWN_TRY(Convert(device, context, mode, vb, data->vertexOffset,
++                                     data->vertexStride, data->vertexCount, 0, packed));
++                    tri.vertexBuffer = packed;
++                }
++                if (data->indexBuffer) {
++                    // Metal rereads the index buffer at refit time. Always point it at
++                    // the last build's private, validated topology, even when the caller
++                    // has since overwritten, replaced or destroyed the original buffer.
++                    if (!update) {
++                        DAWN_TRY(EnsureBuffer(mtl, 12ull * count, &mIndices[i]));
++                        auto indexMode =
++                            layout.indexFormat == wgpu::IndexFormat::Uint16 ? kIndex16 : kIndex32;
++                        DAWN_TRY(Convert(device, context, indexMode,
++                                         ToBackend(data->indexBuffer.Get())->GetMTLBuffer(),
++                                         data->indexOffset, 0, count, data->vertexCount,
++                                         *mIndices[i]));
++                    }
++                    tri.indexType = MTLIndexTypeUInt32;
++                    tri.indexBuffer = *mIndices[i];
++                }
++            } else {
++                tri.vertexBuffer = device->GetMockBlitMtlBuffer();
++            }
++        } else {
++            auto* box = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
++            geometry = box;
++            box.boundingBoxCount = count;
++            box.boundingBoxStride = 24;
++            if (count) {
++                id<MTLBuffer> src = ToBackend(data->aabbBuffer.Get())->GetMTLBuffer();
++                if (data->aabbOffset == 0 && data->aabbStride == 24) {
++                    box.boundingBoxBuffer = src;
++                } else {
++                    id<MTLBuffer> packed;
++                    DAWN_TRY(allocate(24ull * count, &packed));
++                    DAWN_TRY(Convert(device, context, kBox, src, data->aabbOffset, data->aabbStride,
++                                     count, 0, packed));
++                    box.boundingBoxBuffer = packed;
++                }
++            } else {
++                box.boundingBoxBuffer = device->GetMockBlitMtlBuffer();
++            }
++        }
++        geometry.opaque = (layout.flags & wgpu::AccelerationStructureGeometryFlags::Opaque) != 0;
++        geometry.allowDuplicateIntersectionFunctionInvocation =
++            !(layout.flags & wgpu::AccelerationStructureGeometryFlags::NoDuplicateAnyHit);
++        [list addObject:geometry];
++    }
++
++    auto* desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
++    desc.geometryDescriptors = list;
++    return Encode(context, desc, update);
++}
++
++MaybeError AccelerationStructure::Encode(CommandRecordingContext* context,
++                                         MTLAccelerationStructureDescriptor* desc,
++                                         bool update) {
++    id<MTLDevice> mtl = ToBackend(GetDevice())->GetMTLDevice();
++    desc.usage = Usage(GetFlags());
++    auto sizes = [mtl accelerationStructureSizesWithDescriptor:desc];
++    // Allocate BLAS storage for the actual build. Any TLAS that referenced a
++    // previous allocation has to be rebuilt or updated before it is used again.
++    if (!mHandle || [*mHandle size] < sizes.accelerationStructureSize) {
++        if (IsTopLevel() || update) {
++            return DAWN_UNRECOVERABLE_ERROR(
++                "Metal acceleration structure size changed during refit.");
++        }
++        mHandle.Acquire([mtl newAccelerationStructureWithSize:sizes.accelerationStructureSize]);
++        if (!mHandle) {
++            return DAWN_OUT_OF_MEMORY_ERROR("Could not allocate Metal BLAS.");
++        }
++    }
++    DAWN_TRY(EnsureBuffer(mtl, update ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize,
++                          &mScratch));
++    id<MTLAccelerationStructureCommandEncoder> encoder = context->BeginAccelerationStructure();
++    for (const auto& blas : mResident) {
++        [encoder useResource:*blas usage:MTLResourceUsageRead];
++    }
++    if (update) {
++        [encoder refitAccelerationStructure:*mHandle
++                                 descriptor:desc
++                                destination:*mHandle
++                              scratchBuffer:*mScratch
++                        scratchBufferOffset:0];
++    } else {
++        [encoder buildAccelerationStructure:*mHandle
++                                 descriptor:desc
++                              scratchBuffer:*mScratch
++                        scratchBufferOffset:0];
++    }
++    context->EndAccelerationStructure();
++    return {};
++}
++
++void AccelerationStructure::MakeResident(id<MTLRenderCommandEncoder> render,
++                                         id<MTLComputeCommandEncoder> compute,
++                                         bool vertex,
++                                         bool fragment) const {
++    MTLRenderStages stages = MTLRenderStages(0);
++    if (vertex) {
++        stages |= MTLRenderStageVertex;
++    }
++    if (fragment) {
++        stages |= MTLRenderStageFragment;
++    }
++    auto use = [&](id<MTLResource> resource) {
++        if (compute) {
++            [compute useResource:resource usage:MTLResourceUsageRead];
++        } else {
++            [render useResource:resource usage:MTLResourceUsageRead stages:stages];
++        }
++    };
++    use(*mScene);
++    use(*mOffsets);
++    use(*mHandle);
++    for (const auto& blas : mResident) {
++        use(*blas);
++    }
++}
++
++void AccelerationStructure::DestroyImpl(DestroyReason reason) {
++    AccelerationStructureBase::DestroyImpl(reason);
++    if (mInstances) {
++        mInstances->Destroy();
++        mInstances = nullptr;
++    }
++    mDescriptors = nullptr;
++    mOffsets = nullptr;
++    mScene = nullptr;
++    mResident.clear();
++    mPacked.clear();
++    mIndices.clear();
++    mScratch = nullptr;
++    mHandle = nullptr;
++}
++
++}  // namespace dawn::native::metal
+diff --git a/src/dawn/native/metal/BindGroupLayoutMTL.mm b/src/dawn/native/metal/BindGroupLayoutMTL.mm
+index dfff51b59..74ea8de01 100644
+--- a/src/dawn/native/metal/BindGroupLayoutMTL.mm
++++ b/src/dawn/native/metal/BindGroupLayoutMTL.mm
+@@ -94,7 +94,9 @@ BindGroupLayout::BindGroupLayout(DeviceBase* device,
+                 },
+                 [&](const TexelBufferBindingInfo&) { DAWN_UNREACHABLE(); },
+                 [&](const InputAttachmentBindingInfo&) { DAWN_UNREACHABLE(); },
+-                [](const AccelerationStructureBindingInfo&) { DAWN_UNREACHABLE(); },
++                [&](const AccelerationStructureBindingInfo&) {
++                    desc.dataType = MTLDataTypePointer;
++                },
+                 [&](const ExternalTextureBindingInfo&) { DAWN_UNREACHABLE(); });
+ 
+             descriptors.push_back(desc);
+@@ -148,7 +150,11 @@ void BindGroupLayout::FillTintArgumentBufferInfo(
+         info.struct_members.push_back({
+             .id = uint32_t{bindingIndex},
+             .array_size = uint32_t{bindingInfo.arraySize},
+-            .placeholder_type = dawn::native::BindingLayoutToResourceType(GetDevice(), bindingInfo),
++            // An unused scene pointer occupies the same slot as a uniform pointer.
++            .placeholder_type =
++                std::holds_alternative<AccelerationStructureBindingInfo>(bindingInfo.bindingLayout)
++                    ? tint::ResourceType::kUniformBuffer
++                    : dawn::native::BindingLayoutToResourceType(GetDevice(), bindingInfo),
+         });
+     }
+ }
+diff --git a/src/dawn/native/metal/BindGroupMTL.mm b/src/dawn/native/metal/BindGroupMTL.mm
+index 863bef2e1..afb932ba6 100644
+--- a/src/dawn/native/metal/BindGroupMTL.mm
++++ b/src/dawn/native/metal/BindGroupMTL.mm
+@@ -29,6 +29,7 @@
+ 
+ #include "src/dawn/common/MatchVariant.h"
+ #include "src/dawn/common/Range.h"
++#include "src/dawn/native/metal/AccelerationStructureMTL.h"
+ #include "src/dawn/native/metal/BindGroupLayoutMTL.h"
+ #include "src/dawn/native/metal/BufferMTL.h"
+ #include "src/dawn/native/metal/DeviceMTL.h"
+@@ -115,7 +116,10 @@ MaybeError BindGroup::InitializeImpl() {
+                     DAWN_UNREACHABLE();
+                 },
+                 [](const InputAttachmentBindingInfo&) { DAWN_UNREACHABLE(); },
+-                [](const AccelerationStructureBindingInfo&) { DAWN_UNREACHABLE(); },
++                [&](const AccelerationStructureBindingInfo&) {
++                    auto* tlas = ToBackend(GetBindingAsAccelerationStructure(bindingIndex));
++                    [**encoder setBuffer:tlas->GetScene() offset:0 atIndex:dstBinding];
++                },
+                 [](const ExternalTextureBindingInfo&) { DAWN_UNREACHABLE(); });
+         }
+     });
+diff --git a/src/dawn/native/metal/BindGroupTrackerMTL.h b/src/dawn/native/metal/BindGroupTrackerMTL.h
+index e8a2fdb22..41c81afca 100644
+--- a/src/dawn/native/metal/BindGroupTrackerMTL.h
++++ b/src/dawn/native/metal/BindGroupTrackerMTL.h
+@@ -32,6 +32,7 @@
+ 
+ #include "src/dawn/common/MatchVariant.h"
+ #include "src/dawn/native/BindGroupTracker.h"
++#include "src/dawn/native/metal/AccelerationStructureMTL.h"
+ #include "src/dawn/native/metal/BindGroupMTL.h"
+ #include "src/dawn/native/metal/BufferMTL.h"
+ #include "src/dawn/native/metal/ResourceTableMTL.h"
+@@ -224,6 +225,25 @@ class BindGroupTracker : public BindGroupTrackerBase<true> {
+                     // TODO(crbug/382544164): Prototype texel buffer feature
+                     DAWN_UNREACHABLE();
+                 },
++                [&](const AccelerationStructureBindingInfo&) {
++                    if (!hasVertStage && !hasFragStage && !hasComputeStage) {
++                        return;
++                    }
++                    auto* tlas = ToBackend(group->GetBindingAsAccelerationStructure(bindingIndex));
++                    tlas->MakeResident(render, compute, hasVertStage, hasFragStage);
++                    if (!mUseArgumentBuffers) {
++                        id<MTLBuffer> scene = tlas->GetScene();
++                        if (hasVertStage) {
++                            [render setVertexBuffer:scene offset:0 atIndex:vertIndex];
++                        }
++                        if (hasFragStage) {
++                            [render setFragmentBuffer:scene offset:0 atIndex:fragIndex];
++                        }
++                        if (hasComputeStage) {
++                            [compute setBuffer:scene offset:0 atIndex:computeIndex];
++                        }
++                    }
++                },
+                 [](const InputAttachmentBindingInfo&) { DAWN_UNREACHABLE(); },
+                 [](const ExternalTextureBindingInfo&) { DAWN_UNREACHABLE(); });
+         }
+diff --git a/src/dawn/native/metal/CommandBufferMTL.mm b/src/dawn/native/metal/CommandBufferMTL.mm
+index 7c00facb2..5ff0aa9e6 100644
+--- a/src/dawn/native/metal/CommandBufferMTL.mm
++++ b/src/dawn/native/metal/CommandBufferMTL.mm
+@@ -39,6 +39,7 @@
+ #include "src/dawn/native/PassResourceUsage.h"
+ #include "src/dawn/native/Queue.h"
+ #include "src/dawn/native/RenderBundle.h"
++#include "src/dawn/native/metal/AccelerationStructureMTL.h"
+ #include "src/dawn/native/metal/BindGroupLayoutMTL.h"
+ #include "src/dawn/native/metal/BindGroupMTL.h"
+ #include "src/dawn/native/metal/BindGroupTrackerMTL.h"
+@@ -572,6 +573,17 @@ MaybeError CommandBuffer::RecordCommands(CommandRecordingContext* commandContext
+     Command type;
+     while (mCommands.NextCommandId(&type)) {
+         switch (type) {
++            case Command::BuildAccelerationStructure: {
++                auto* cmd = mCommands.NextCommand<BuildAccelerationStructureCmd>();
++                Span<const BuildAccelerationStructureGeometryCmd> geometries;
++                if (cmd->geometryCount) {
++                    geometries = mCommands.NextData<BuildAccelerationStructureGeometryCmd>(
++                        cmd->geometryCount);
++                }
++                DAWN_TRY(ToBackend(cmd->destination.Get())
++                             ->RecordBuild(commandContext, *cmd, geometries));
++                break;
++            }
+             case Command::BeginComputePass: {
+                 DAWN_TRY(RecordBeginComputePass(commandContext,
+                                                 mCommands.NextCommand<BeginComputePassCmd>(),
+diff --git a/src/dawn/native/metal/CommandRecordingContext.h b/src/dawn/native/metal/CommandRecordingContext.h
+index 2c77f6ede..b8967cb81 100644
+--- a/src/dawn/native/metal/CommandRecordingContext.h
++++ b/src/dawn/native/metal/CommandRecordingContext.h
+@@ -71,6 +71,9 @@ class CommandRecordingContext : NonMovable {
+     id<MTLComputeCommandEncoder> BeginCompute(MTLComputePassDescriptor* descriptor);
+     void EndCompute();
+ 
++    id<MTLAccelerationStructureCommandEncoder> BeginAccelerationStructure();
++    void EndAccelerationStructure();
++
+     id<MTLRenderCommandEncoder> BeginRender(MTLRenderPassDescriptor* descriptor);
+     void EndRender();
+ 
+@@ -84,6 +87,7 @@ class CommandRecordingContext : NonMovable {
+     NSPRef<id<MTLBlitCommandEncoder>> mBlit;
+     NSPRef<id<MTLComputeCommandEncoder>> mCompute;
+     NSPRef<id<MTLRenderCommandEncoder>> mRender;
++    NSPRef<id<MTLAccelerationStructureCommandEncoder>> mAccelerationStructure;
+ 
+     // Shared event and signal used to serialize command buffer passes with an immediate signal and
+     // wait for workarounds such as the one needed in crbug.com/372698905.
+diff --git a/src/dawn/native/metal/CommandRecordingContext.mm b/src/dawn/native/metal/CommandRecordingContext.mm
+index eb8ea3005..4bd53cd6c 100644
+--- a/src/dawn/native/metal/CommandRecordingContext.mm
++++ b/src/dawn/native/metal/CommandRecordingContext.mm
+@@ -180,6 +180,21 @@ void CommandRecordingContext::EndCompute() {
+     mInEncoder = false;
+ }
+ 
++id<MTLAccelerationStructureCommandEncoder> CommandRecordingContext::BeginAccelerationStructure() {
++    EndBlit();
++    DAWN_ASSERT(!mInEncoder);
++    mInEncoder = true;
++    mAccelerationStructure = [*mCommands accelerationStructureCommandEncoder];
++    return mAccelerationStructure.Get();
++}
++
++void CommandRecordingContext::EndAccelerationStructure() {
++    DAWN_ASSERT(mAccelerationStructure != nullptr);
++    [*mAccelerationStructure endEncoding];
++    mAccelerationStructure = nullptr;
++    mInEncoder = false;
++}
++
+ id<MTLRenderCommandEncoder> CommandRecordingContext::BeginRender(
+     MTLRenderPassDescriptor* descriptor) {
+     @autoreleasepool {
+diff --git a/src/dawn/native/metal/DeviceMTL.h b/src/dawn/native/metal/DeviceMTL.h
+index e3cd23d0a..1f7236ea9 100644
+--- a/src/dawn/native/metal/DeviceMTL.h
++++ b/src/dawn/native/metal/DeviceMTL.h
+@@ -86,6 +86,8 @@ class Device final : public DeviceBase {
+     bool UseCounterSamplingAtStageBoundary() const;
+ 
+     bool BackendWillValidateMultiDraw() const override;
++    AccelerationStructureLimits GetAccelerationStructureLimits() const override;
++    ResultOrError<id<MTLComputePipelineState>> GetASConversionPipeline();
+ 
+     std::optional<DeviceGuard> UseGuardForCreateBindGroup() override;
+     std::optional<DeviceGuard> UseGuardForCreateBindGroupLayout() override;
+@@ -106,6 +108,8 @@ class Device final : public DeviceBase {
+            const TogglesState& deviceToggles,
+            Ref<DeviceBase::DeviceLostEvent>&& lostEvent);
+ 
++    ResultOrError<Ref<AccelerationStructureBase>> CreateAccelerationStructureImpl(
++        const UnpackedPtr<AccelerationStructureDescriptor>& descriptor) override;
+     ResultOrError<Ref<BindGroupBase>> CreateBindGroupImpl(
+         const UnpackedPtr<BindGroupDescriptor>& descriptor) override;
+     ResultOrError<Ref<BindGroupLayoutInternalBase>> CreateBindGroupLayoutImpl(
+@@ -153,6 +157,7 @@ class Device final : public DeviceBase {
+     void DestroyImpl(DestroyReason reason) override;
+ 
+     NSPRef<id<MTLDevice>> mMtlDevice;
++    NSPRef<id<MTLComputePipelineState>> mASConversionPipeline;
+ 
+     // The current estimation of timestamp period
+     float mTimestampPeriod = 1.0f;
+diff --git a/src/dawn/native/metal/DeviceMTL.mm b/src/dawn/native/metal/DeviceMTL.mm
+index 59badf970..e54fb65e1 100644
+--- a/src/dawn/native/metal/DeviceMTL.mm
++++ b/src/dawn/native/metal/DeviceMTL.mm
+@@ -35,6 +35,7 @@
+ #include "src/dawn/native/Commands.h"
+ #include "src/dawn/native/ErrorData.h"
+ #include "src/dawn/native/EventManager.h"
++#include "src/dawn/native/metal/AccelerationStructureMTL.h"
+ #include "src/dawn/native/metal/BackendMTL.h"
+ #include "src/dawn/native/metal/BindGroupLayoutMTL.h"
+ #include "src/dawn/native/metal/BindGroupMTL.h"
+@@ -202,6 +203,18 @@ ResultOrError<Ref<BindGroupLayoutInternalBase>> Device::CreateBindGroupLayoutImp
+     const UnpackedPtr<BindGroupLayoutDescriptor>& descriptor) {
+     return BindGroupLayout::Create(this, descriptor);
+ }
++
++AccelerationStructureLimits Device::GetAccelerationStructureLimits() const {
++    // Standard Metal limits (no extended_limits tag in the MSL query).
++    return {
++        .maxGeometryCount = 1u << 24, .maxInstanceCount = 1u << 24, .maxPrimitiveCount = 1u << 28};
++}
++
++ResultOrError<Ref<AccelerationStructureBase>> Device::CreateAccelerationStructureImpl(
++    const UnpackedPtr<AccelerationStructureDescriptor>& descriptor) {
++    return AccelerationStructure::Create(this, descriptor);
++}
++
+ ResultOrError<Ref<BufferBase>> Device::CreateBufferImpl(
+     const UnpackedPtr<BufferDescriptor>& descriptor) {
+     return Buffer::Create(this, descriptor);
+@@ -388,6 +401,7 @@ void Device::DestroyImpl(DestroyReason reason) {
+     //   other threads using the device since there are no other live refs.
+     mCounterSampleBufferAllocator = nullptr;
+     mFencedReferencer = nullptr;
++    mASConversionPipeline = nullptr;
+     mMtlDevice = nullptr;
+     mMockBlitMtlBuffer = nullptr;
+ }
+diff --git a/src/dawn/native/metal/Forward.h b/src/dawn/native/metal/Forward.h
+index ba94cef75..010cf3393 100644
+--- a/src/dawn/native/metal/Forward.h
++++ b/src/dawn/native/metal/Forward.h
+@@ -32,6 +32,7 @@
+ 
+ namespace dawn::native::metal {
+ 
++class AccelerationStructure;
+ class BindGroup;
+ class BindGroupLayout;
+ class Buffer;
+@@ -54,6 +55,7 @@ class Texture;
+ class TextureView;
+ 
+ struct MetalBackendTraits {
++    using AccelerationStructureType = AccelerationStructure;
+     using BindGroupType = BindGroup;
+     using BindGroupLayoutType = BindGroupLayout;
+     using BufferType = Buffer;
+diff --git a/src/dawn/native/metal/PhysicalDeviceMTL.mm b/src/dawn/native/metal/PhysicalDeviceMTL.mm
+index 67a9119ff..53a2d4167 100644
+--- a/src/dawn/native/metal/PhysicalDeviceMTL.mm
++++ b/src/dawn/native/metal/PhysicalDeviceMTL.mm
+@@ -631,6 +631,14 @@ MaybeError PhysicalDevice::InitializeImpl() {
+ }
+ 
+ void PhysicalDevice::InitializeSupportedFeaturesImpl() {
++    // Intersection queries require Metal 3.0. The feature includes all shader stages.
++    if (@available(macOS 13.0, iOS 16.0, *)) {
++        if ([*mDevice supportsRaytracing] && [*mDevice supportsRaytracingFromRender] &&
++            [*mDevice argumentBuffersSupport] == MTLArgumentBuffersTier2) {
++            EnableFeature(Feature::ChromiumExperimentalRayQuery);
++        }
++    }
++
+ #if (defined(__MAC_11_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= __MAC_11_0) || \
+     (defined(__IPHONE_14_0) && __IPHONE_OS_VERSION_MIN_REQUIRED >= __IPHONE_14_0)
+     if ([*mDevice supports32BitFloatFiltering]) {
+diff --git a/src/dawn/native/metal/PipelineLayoutMTL.mm b/src/dawn/native/metal/PipelineLayoutMTL.mm
+index b1829c75e..25c313557 100644
+--- a/src/dawn/native/metal/PipelineLayoutMTL.mm
++++ b/src/dawn/native/metal/PipelineLayoutMTL.mm
+@@ -91,7 +91,9 @@ PipelineLayout::PipelineLayout(Device* device,
+                         DAWN_UNREACHABLE();
+                     },
+                     [](const InputAttachmentBindingInfo&) { DAWN_UNREACHABLE(); },
+-                    [](const AccelerationStructureBindingInfo&) { DAWN_UNREACHABLE(); },
++                    [&](const AccelerationStructureBindingInfo&) {
++                        mIndexInfo[stage][group][bindingIndex] = bufferIndex++;
++                    },
+                     [](const ExternalTextureBindingInfo&) { DAWN_UNREACHABLE(); });
+             }
+         }
+diff --git a/src/dawn/native/metal/RenderPipelineMTL.h b/src/dawn/native/metal/RenderPipelineMTL.h
+index 62d8a85d7..bac448933 100644
+--- a/src/dawn/native/metal/RenderPipelineMTL.h
++++ b/src/dawn/native/metal/RenderPipelineMTL.h
+@@ -57,6 +57,7 @@ class RenderPipeline final : public RenderPipelineBase {
+     // For each Dawn vertex buffer, give the index in which it will be positioned in the Metal
+     // vertex buffer table.
+     uint32_t GetMtlVertexBufferIndex(VertexBufferSlot slot) const;
++    uint32_t GetVertexBufferLengthIndex(VertexBufferSlot slot) const;
+ 
+     MaybeUnknownError InitializeImpl() override;
+ 
+@@ -72,6 +73,7 @@ class RenderPipeline final : public RenderPipelineBase {
+     NSPRef<id<MTLRenderPipelineState>> mMtlRenderPipelineState;
+     NSPRef<id<MTLDepthStencilState>> mMtlDepthStencilState;
+     PerVertexBuffer<uint32_t> mMtlVertexBufferIndices{};
++    uint32_t mVertexBufferLengthOffset = 0;
+ };
+ 
+ }  // namespace dawn::native::metal
+diff --git a/src/dawn/native/metal/RenderPipelineMTL.mm b/src/dawn/native/metal/RenderPipelineMTL.mm
+index 651084924..075efbfc0 100644
+--- a/src/dawn/native/metal/RenderPipelineMTL.mm
++++ b/src/dawn/native/metal/RenderPipelineMTL.mm
+@@ -352,12 +352,16 @@ MaybeUnknownError RenderPipeline::InitializeImpl() {
+     {
+         PipelineLayout* layout = ToBackend(GetLayout());
+ 
+-        // Vertex buffers are placed after all the buffers for the bind groups.
+-        uint32_t mtlVertexBufferIndex = layout->GetBufferBindingCount(SingleShaderStage::Vertex);
++        // Bind group buffers and TLASes occupy the low slots only in direct mode.
++        // In argument buffer mode, placing vertices after them can collide with
++        // the argument buffers at the high end. Keep lengths packed in both modes.
++        const uint32_t bindings = layout->GetBufferBindingCount(SingleShaderStage::Vertex);
++        const bool useArguments = GetDevice()->IsToggleEnabled(Toggle::MetalUseArgumentBuffers);
++        uint32_t mtlVertexBufferIndex = useArguments ? 0 : bindings;
++        mVertexBufferLengthOffset = useArguments ? bindings : 0;
+ 
+         for (VertexBufferSlot slot : GetVertexBuffersUsed()) {
+-            if (GetDevice()->HasFeature(Feature::ChromiumExperimentalSamplingResourceTable) &&
+-                !GetDevice()->IsToggleEnabled(Toggle::MetalUseArgumentBuffers) &&
++            if (layout->UsesResourceTable() && !useArguments &&
+                 (mtlVertexBufferIndex >= kResourceTableStorageSlot ||
+                  mtlVertexBufferIndex >= kResourceTableBindingSlot)) {
+                 return DAWN_UNRECOVERABLE_ERROR(
+@@ -527,6 +531,10 @@ uint32_t RenderPipeline::GetMtlVertexBufferIndex(VertexBufferSlot slot) const {
+     return mMtlVertexBufferIndices[slot];
+ }
+ 
++uint32_t RenderPipeline::GetVertexBufferLengthIndex(VertexBufferSlot slot) const {
++    return mVertexBufferLengthOffset + GetMtlVertexBufferIndex(slot);
++}
++
+ NSRef<MTLVertexDescriptor> RenderPipeline::MakeVertexDesc() const {
+     MTLVertexDescriptor* mtlVertexDescriptor = [MTLVertexDescriptor new];
+ 
+diff --git a/src/dawn/native/metal/ShaderModuleMTL.mm b/src/dawn/native/metal/ShaderModuleMTL.mm
+index 128cc358f..dc3309ae4 100644
+--- a/src/dawn/native/metal/ShaderModuleMTL.mm
++++ b/src/dawn/native/metal/ShaderModuleMTL.mm
+@@ -242,9 +242,8 @@ ResultOrUnknownError<CacheResult<MslCompilation>> TranslateToMSL(
+                 bindings.storage.emplace(srcBindingPoint, dstBindingPoint);
+             }
+ 
+-            // Use the ShaderIndex as the indices for buffer size lookups in immediate data.
+-            arrayLengthFromConstants.bindpoint_to_size_index.emplace(srcBindingPoint,
+-                                                                     dstBindingPoint.binding);
++            arrayLengthFromConstants.bindpoint_to_size_index.emplace(
++                srcBindingPoint, renderPipeline->GetVertexBufferLengthIndex(slot));
+         }
+     }
+ 
+diff --git a/src/dawn/native/metal/VertexBufferTrackerMTL.h b/src/dawn/native/metal/VertexBufferTrackerMTL.h
+index 29f99910a..3a05afb8b 100644
+--- a/src/dawn/native/metal/VertexBufferTrackerMTL.h
++++ b/src/dawn/native/metal/VertexBufferTrackerMTL.h
+@@ -82,7 +82,8 @@ class VertexBufferTracker {
+ 
+             if (enableVertexPulling) {
+                 // Insert lengths for vertex buffers bound as storage buffers
+-                mLengthTracker->data[SingleShaderStage::Vertex][metalIndex] =
++                mLengthTracker
++                    ->data[SingleShaderStage::Vertex][pipeline->GetVertexBufferLengthIndex(slot)] =
+                     mVertexBufferBindingSizes[slot];
+                 mLengthTracker->dirtyStages |= wgpu::ShaderStage::Vertex;
+             }
+diff --git a/src/dawn/tests/end2end/AccelerationStructureTests.cpp b/src/dawn/tests/end2end/AccelerationStructureTests.cpp
+index afa193724..4fc0bf224 100644
+--- a/src/dawn/tests/end2end/AccelerationStructureTests.cpp
++++ b/src/dawn/tests/end2end/AccelerationStructureTests.cpp
+@@ -1026,6 +1026,8 @@ TEST_P(AccelerationStructureValidationTests, WriteInstances) {
+     WriteInstances(tlas, 0, {}, {MakeInstance(kInactiveInstance)});
+     WriteInstances(tlas, 0, {blas, blas}, {MakeInstance(1, 0xFF'FFFF, {1, 2, 3}, 0x7)});
+     WriteInstances(tlas, 0, {blas}, {MakeInstance(0, 0, {}, 0xB)});
++    // Force-opaque and force-non-opaque cannot both be set.
++    ASSERT_DEVICE_ERROR(WriteInstances(tlas, 0, {blas}, {MakeInstance(0, 0, {}, 0xC)}));
+     WriteInstances(tlas, 2, {}, {});
+ 
+     // Forcing the geometries opaque and non-opaque at the same time is an error.
+@@ -1413,6 +1415,53 @@ TEST_P(AccelerationStructureValidationTests, BindingCountLimit) {
+     ASSERT_DEVICE_ERROR(utils::MakePipelineLayout(device, {half, halfPlusOne}));
+ }
+ 
++// Validate the version referenced at each pass, including before and after a rebuild
++// within one submit. A rejected submit cannot publish a new version.
++TEST_P(AccelerationStructureValidationTests, StaleBottomLevel) {
++    auto blas = CreateBuiltTriangleBlas();
++    auto tlas = CreateBuiltTlas(blas);
++    auto vertices = CreateInputBuffer(TriangleVertices(3));
++    auto result = CreateResultBuffer();
++    auto encoder = device.CreateCommandEncoder();
++    EncodeComputePassUsingTlas(encoder, tlas, result);
++    EncodeBuild(encoder, blas, {TriangleData(vertices, 3, 1)});
++    EncodeComputePassUsingTlas(encoder, tlas, result);
++    auto commands = encoder.Finish();
++    ASSERT_DEVICE_ERROR(queue.Submit(1, &commands));
++    CheckTlasCanBeUsedInComputePass(tlas);
++
++    Build(blas, {TriangleData(vertices, 3, 1)});
++    encoder = device.CreateCommandEncoder();
++    EncodeComputePassUsingTlas(encoder, tlas, result);
++    commands = encoder.Finish();
++    ASSERT_DEVICE_ERROR(queue.Submit(1, &commands));
++    Build(tlas, {}, 1);
++    CheckTlasCanBeUsedInComputePass(tlas);
++}
++
++TEST_P(AccelerationStructureValidationTests, MetalBufferSlots) {
++    DAWN_TEST_UNSUPPORTED_IF(!IsMetal());
++    wgpu::AccelerationStructureBindingLayout as;
++    std::vector<wgpu::BindGroupLayoutEntry> entries(31);
++    for (uint32_t i = 0; i < entries.size(); i++) {
++        entries[i].visibility = wgpu::ShaderStage::Compute;
++        entries[i].binding = i;
++        if (i < 16) {
++            entries[i].nextInChain = &as;
++        } else if (i < 26) {
++            entries[i].buffer.type = wgpu::BufferBindingType::Uniform;
++        } else {
++            entries[i].buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
++        }
++    }
++    wgpu::BindGroupLayoutDescriptor desc;
++    desc.entries = entries.data();
++    desc.entryCount = 30;
++    device.CreateBindGroupLayout(&desc);
++    desc.entryCount++;
++    ASSERT_DEVICE_ERROR(device.CreateBindGroupLayout(&desc));
++}
++
+ DAWN_INSTANTIATE_TEST(AccelerationStructureValidationTests,
+                       D3D12Backend(),
+                       MetalBackend(),
+@@ -2057,6 +2106,118 @@ TEST_P(RayQueryTests, CopyTransforms) {
+     ExpectTriangleHit(hits[1], 4.0, 1, 2, 0, 0, {0.25, 0.25});
+ }
+ 
++// Exercise both render stages with actual traversal, including a private query
++// that crosses a function boundary and a nonzero SBT offset.
++TEST_P(RayQueryTests, VertexAndFragment) {
++    auto blas = CreateBuiltTriangleBlas();
++    auto tlas = CreateTlas(1);
++    auto instance = MakeInstance(0, 123);
++    instance.sbtOffsetFlags = 0xABCDEF;
++    WriteInstances(tlas, 0, {blas}, {instance});
++    Build(tlas, {}, 1);
++    auto module = utils::CreateShaderModule(device, R"(
++        enable chromium_experimental_ray_query;
++        @group(0) @binding(0) var tlas : acceleration_structure;
++        var<private> q : ray_query;
++        fn query(p : ptr<private, ray_query>, scene : acceleration_structure) -> RayIntersection {
++            rayQueryInitialize(p, scene, RayDesc(1u, 255u, 0, 10, vec3f(0.2,0.3,0), vec3f(0,0,1)));
++            while rayQueryProceed(p) {}
++            return rayQueryGetCommittedIntersection(p);
++        }
++        @vertex fn vs() -> @builtin(position) vec4f {
++            let hit = query(&q, tlas);
++            return vec4f(select(42.0, 0.0, hit.instance_custom_data == 123u), 0, 0, 1);
++        }
++        @fragment fn fs() -> @location(0) vec4f {
++            let hit = query(&q, tlas);
++            return vec4f(0, f32(hit.sbt_record_offset == 0xABCDEFu && hit.t == 1), 0, 1);
++        })");
++    utils::ComboRenderPipelineDescriptor descriptor;
++    descriptor.vertex.module = module;
++    descriptor.cFragment.module = module;
++    descriptor.primitive.topology = wgpu::PrimitiveTopology::PointList;
++    descriptor.cTargets[0].format = utils::BasicRenderPass::kDefaultColorFormat;
++    auto pipeline = device.CreateRenderPipeline(&descriptor);
++    auto group = CreateAccelerationStructureBindGroup(pipeline.GetBindGroupLayout(0), tlas);
++    auto target = utils::CreateBasicRenderPass(device, 1, 1);
++    auto encoder = device.CreateCommandEncoder();
++    auto pass = encoder.BeginRenderPass(&target.renderPassInfo);
++    pass.SetPipeline(pipeline);
++    pass.SetBindGroup(0, group);
++    pass.Draw(1);
++    pass.End();
++    auto commands = encoder.Finish();
++    queue.Submit(1, &commands);
++    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kGreen, target.color, 0, 0);
++}
++
++// The SBT offset and the referenced BLAS belong to the build snapshot. Rewriting
++// the CPU instance list cannot change either until a subsequent build or update.
++TEST_P(RayQueryTests, CandidateStateAndBuildSnapshot) {
++    auto a = CreateBuiltTriangleBlas(1);
++    auto b = CreateBuiltTriangleBlas(3);
++    auto top = CreateTlas(2, wgpu::AccelerationStructureFlags::AllowUpdate);
++    auto r = MakeInstance(0, 37);
++    r.sbtOffsetFlags = 17;
++    WriteInstances(top, 1, {a}, {r});
++    Build(top, {}, 2);
++    r.sbtOffsetFlags = 21;
++    WriteInstances(top, 1, {b}, {r});
++    wgpu::ComputePipelineDescriptor descriptor;
++    descriptor.compute.module = utils::CreateShaderModule(device, R"(
++        enable chromium_experimental_ray_query;
++        @group(0) @binding(0) var top : acceleration_structure;
++        @group(0) @binding(1) var<storage, read_write> result : u32;
++        fn trace(p : ptr<function, ray_query>, s : acceleration_structure) -> u32 {
++            if rayQueryProceed(p) {return 1u;}
++            rayQueryTerminate(p);
++            rayQueryGenerateIntersection(p, 1);
++            rayQueryConfirmIntersection(p);
++            if rayQueryGetCommittedIntersection(p).kind != 0u {return 2u;}
++            let o = vec3f(0.25,0.25,0);
++            let d = vec3f(0,0,1);
++            rayQueryInitialize(p, s, RayDesc(2u, 255u, 0, 10, o, d));
++            if rayQueryGetCandidateIntersection(p).kind != 0u {return 3u;}
++            if !rayQueryProceed(p) {return 4u;}
++            let c = rayQueryGetCandidateIntersection(p);
++            if c.kind != 1u || c.instance_index != 1u || c.instance_custom_data != 37u {return 5u;}
++            rayQueryGenerateIntersection(p, 0.5);
++            if rayQueryGetCommittedIntersection(p).kind != 0u {return 6u;}
++            rayQueryConfirmIntersection(p);
++            rayQueryTerminate(p);
++            if rayQueryProceed(p) || rayQueryGetCandidateIntersection(p).kind != 0u {return 7u;}
++            let h = rayQueryGetCommittedIntersection(p);
++            if h.sbt_record_offset != c.sbt_record_offset || h.t != c.t {return 8u;}
++            rayQueryInitialize(p, s, RayDesc(3u, 255u, 0, 10, o, d));
++            if rayQueryProceed(p) || rayQueryGetCommittedIntersection(p).kind != 0u {return 9u;}
++            return h.sbt_record_offset * 100u + u32(h.t);
++        }
++        @compute @workgroup_size(1) fn main() {
++            for (var i = 0u; i < 2u; i++) {
++                var q : ray_query;
++                result += trace(&q, top);
++            }
++        })");
++    auto pipeline = device.CreateComputePipeline(&descriptor);
++    auto check = [&](uint32_t expected) {
++        auto result = CreateResultBuffer();
++        auto group =
++            CreateAccelerationStructureBindGroup(pipeline.GetBindGroupLayout(0), top, result);
++        auto encoder = device.CreateCommandEncoder();
++        auto pass = encoder.BeginComputePass();
++        pass.SetPipeline(pipeline);
++        pass.SetBindGroup(0, group);
++        pass.DispatchWorkgroups(1);
++        pass.End();
++        auto commands = encoder.Finish();
++        queue.Submit(1, &commands);
++        EXPECT_BUFFER_U32_EQ(expected * 2u, result, 0);
++    };
++    check(1701);
++    Build(top, {}, 2, wgpu::AccelerationStructureBuildMode::Update);
++    check(2103);
++}
++
+ DAWN_INSTANTIATE_TEST(RayQueryTests, D3D12Backend(), MetalBackend(), VulkanBackend());
+ 
+ }  // anonymous namespace
+diff --git a/src/tint/lang/core/ir/validator/validator.h b/src/tint/lang/core/ir/validator/validator.h
+index b5503702c..843b685c0 100644
+--- a/src/tint/lang/core/ir/validator/validator.h
++++ b/src/tint/lang/core/ir/validator/validator.h
+@@ -400,9 +400,7 @@ class Validator {
+                            std::function<diag::Diagnostic&()>& diag,
+                            core::AddressSpace addrspace);
+     bool CheckBuffer(const core::type::Buffer* buf, std::function<diag::Diagnostic&()>& diag);
+-    bool CheckRayQuery(std::function<diag::Diagnostic&()>& diag,
+-                       const core::type::Type* parent,
+-                       core::AddressSpace addrspace);
++    bool CheckRayQuery(std::function<diag::Diagnostic&()>& diag, const core::type::Type* parent);
+ 
+     bool Check8BitInteger(std::function<diag::Diagnostic&()>& diag, const core::type::Type* parent);
+     bool Check16BitInteger(std::function<diag::Diagnostic&()>& diag);
+diff --git a/src/tint/lang/core/ir/validator/validator_types.cc b/src/tint/lang/core/ir/validator/validator_types.cc
+index 1305badc4..c4463e543 100644
+--- a/src/tint/lang/core/ir/validator/validator_types.cc
++++ b/src/tint/lang/core/ir/validator/validator_types.cc
+@@ -135,7 +135,7 @@ void Validator::CheckType(const core::type::Type* root, std::function<diag::Diag
+             },
+             [&](const core::type::Buffer* buf) { return CheckBuffer(buf, diag); },
+             [&](const core::type::SwizzleView* sv) { return CheckSwizzleView(sv, diag); },
+-            [&](const core::type::RayQuery*) { return CheckRayQuery(diag, parent, addrspace); },
++            [&](const core::type::RayQuery*) { return CheckRayQuery(diag, parent); },
+             [](Default) { return true; });
+         if (!chk) {
+             return;
+@@ -718,14 +718,16 @@ bool Validator::CheckBuffer(const core::type::Buffer* buf,
+ }
+ 
+ bool Validator::CheckRayQuery(std::function<diag::Diagnostic&()>& diag,
+-                              const core::type::Type* parent,
+-                              core::AddressSpace addrspace) {
++                              const core::type::Type* parent) {
+     // ray_query objects are opaque, and can only be referenced through a pointer (or reference) to
+     // a function or private address space variable.
+     if (!Is<core::type::MemoryView>(parent)) {
+         diag() << "ray_query can only be used as the store type of a pointer";
+         return false;
+     }
++    // MSL collects module-scope variables in a struct of pointers. The root
++    // struct has no address space. Check the pointer that owns the query.
++    auto addrspace = parent->As<core::type::MemoryView>()->AddressSpace();
+     if (addrspace != AddressSpace::kFunction && addrspace != AddressSpace::kPrivate) {
+         diag() << "invalid address space for ray_query : " << addrspace;
+         return false;
+diff --git a/src/tint/lang/msl/writer/printer/printer.cc b/src/tint/lang/msl/writer/printer/printer.cc
+index 8808328c6..2a3a3ef1c 100644
+--- a/src/tint/lang/msl/writer/printer/printer.cc
++++ b/src/tint/lang/msl/writer/printer/printer.cc
+@@ -74,6 +74,7 @@
+ #include "src/tint/lang/core/ir/user_call.h"
+ #include "src/tint/lang/core/ir/validator/validate.h"
+ #include "src/tint/lang/core/ir/var.h"
++#include "src/tint/lang/core/type/acceleration_structure.h"
+ #include "src/tint/lang/core/type/array.h"
+ #include "src/tint/lang/core/type/atomic.h"
+ #include "src/tint/lang/core/type/binding_array.h"
+@@ -88,6 +89,7 @@
+ #include "src/tint/lang/core/type/matrix.h"
+ #include "src/tint/lang/core/type/multisampled_texture.h"
+ #include "src/tint/lang/core/type/pointer.h"
++#include "src/tint/lang/core/type/ray_query.h"
+ #include "src/tint/lang/core/type/resource_table.h"
+ #include "src/tint/lang/core/type/sampled_texture.h"
+ #include "src/tint/lang/core/type/storage_texture.h"
+@@ -150,6 +152,12 @@ class Printer : public tint::TextGenerator {
+             TINT_SCOPED_ASSIGNMENT(current_buffer_, &preamble_buffer_);
+             Line() << "#include <metal_stdlib>";
+             Line() << "using namespace metal;";
++            for (auto* ty : ir_.Types()) {
++                if (ty->IsAnyOf<core::type::AccelerationStructure, core::type::RayQuery>()) {
++                    EmitRayQueryHelpers();
++                    break;
++                }
++            }
+         }
+ 
+         // Module-scope declarations should have all been moved into the entry points with the
+@@ -520,6 +528,9 @@ class Printer : public tint::TextGenerator {
+                             [&](const core::type::Texture*) {
+                                 out << " [[texture(" << binding_point->binding << ")]]";
+                             },
++                            [&](const core::type::AccelerationStructure*) {
++                                out << " [[buffer(" << binding_point->binding << ")]]";
++                            },
+                             [&](const core::type::Sampler*) {
+                                 out << " [[sampler(" << binding_point->binding << ")]]";
+                             },
+@@ -731,6 +742,14 @@ class Printer : public tint::TextGenerator {
+     /// Emit a var instruction
+     /// @param v the var instruction
+     void EmitVar(const core::ir::Var* v) {
++        if (v->Result()->Type()->UnwrapPtr()->Is<core::type::RayQuery>()) {
++            // Metal forbids intersection_query fields, but allows pointers to locals.
++            auto native = UniqueIdentifier("tint_query");
++            Line() << ray_namespace_ << "::Native " << native << " = {};";
++            Line() << ray_namespace_ << "::Query " << NameOf(v->Result()) << " = {&" << native
++                   << ", nullptr, 0.0f, 0.0f, " << ray_namespace_ << "::empty};";
++            return;
++        }
+         auto out = Line();
+ 
+         auto* ptr = v->Result()->Type()->As<core::type::Pointer>();
+@@ -1304,13 +1323,178 @@ class Printer : public tint::TextGenerator {
+         out << ")";
+     }
+ 
++    std::string ray_namespace_;
++
++    // Keep traversal state in the object itself. Passing a pointer between functions and
++    // re-entering a declaration in a loop then have the same semantics as other WGSL variables.
++    void EmitRayQueryHelpers() {
++        ray_namespace_ = UniqueIdentifier("tint_ray");
++        Line() << "namespace " << ray_namespace_ << " {";
++        Line() << R"MSL(
++using namespace metal::raytracing;
++
++// One argument buffer per TLAS. Metal has no SBT offset getter. The second
++// field points at the offsets captured by the build, indexed by instance ID.
++struct Scene {
++    instance_acceleration_structure tlas [[id(0)]];
++    const device uint* offsets [[id(1)]];
++};
++enum State : uint { empty, initialized, candidate, done };
++using Native = intersection_query<triangle_data, instancing>;
++struct Query {
++    thread Native* q;
++    const device uint* offsets;
++    float lo, hi;
++    State state;
++};
++
++inline void reset(thread Query* r, constant Scene* scene, uint f, uint mask,
++                  float lo, float hi, float3 origin, float3 dir) {
++    r->state = empty;
++    // Check the bits explicitly, including NaNs under relaxed floating-point math.
++    if (popcount(f & 0x300u) > 1u || popcount(f & 0x130u) > 1u ||
++        popcount(f & 0xc3u) > 1u || any((as_type<uint3>(origin) & 0x7f800000u) == 0x7f800000u) ||
++        any((as_type<uint3>(dir) & 0x7f800000u) == 0x7f800000u) ||
++        (as_type<uint>(lo) & 0x7fffffffu) > 0x7f800000u ||
++        (as_type<uint>(hi) & 0x7fffffffu) > 0x7f800000u || lo < 0 || hi < lo) {
++        return;
++    }
++    intersection_params p;
++    if (f & 1u) p.force_opacity(forced_opacity::opaque);
++    if (f & 2u) p.force_opacity(forced_opacity::non_opaque);
++    p.accept_any_intersection((f & 4u) != 0);
++    if (f & 16u) p.set_triangle_cull_mode(triangle_cull_mode::back);
++    if (f & 32u) p.set_triangle_cull_mode(triangle_cull_mode::front);
++    if (f & 64u) p.set_opacity_cull_mode(opacity_cull_mode::opaque);
++    if (f & 128u) p.set_opacity_cull_mode(opacity_cull_mode::non_opaque);
++    if (f & 256u) p.set_geometry_cull_mode(geometry_cull_mode::triangle);
++    if (f & 512u) p.set_geometry_cull_mode(geometry_cull_mode::bounding_box);
++    r->lo = lo;
++    r->hi = hi;
++    r->offsets = scene->offsets;
++    r->q->reset(ray(origin, dir, lo, hi), scene->tlas, mask & 255u, p);
++    r->state = initialized;
++}
++
++inline bool proceed(thread Query* r) {
++    if (r->state != initialized && r->state != candidate) return false;
++    bool more = r->q->next();
++    r->state = more ? candidate : done;
++    return more;
++}
++inline void terminate(thread Query* r) {
++    if (r->state == initialized) {
++        r->state = empty;
++    } else if (r->state == candidate) {
++        r->q->abort();
++        r->state = done;
++    }
++}
++inline void confirm(thread Query* r) {
++    if (r->state == candidate && r->q->get_candidate_intersection_type() == intersection_type::triangle)
++        r->q->commit_triangle_intersection();
++}
++inline void generate(thread Query* r, float t) {
++    if (r->state != candidate || r->q->get_candidate_intersection_type() != intersection_type::bounding_box)
++        return;
++    float hi = r->q->get_committed_intersection_type() == intersection_type::none
++                   ? r->hi : r->q->get_committed_distance();
++    if ((as_type<uint>(t) & 0x7fffffffu) <= 0x7f800000u && t >= r->lo && t <= hi)
++        r->q->commit_bounding_box_intersection(t);
++}
++
++template<typename Hit> inline Hit current(thread Query* r) {
++    if (r->state != candidate) return {};
++    bool tri = r->q->get_candidate_intersection_type() == intersection_type::triangle;
++    uint i = r->q->get_candidate_instance_id();
++    return Hit{tri ? 1u : 3u, tri ? r->q->get_candidate_triangle_distance() : 0.0f,
++               r->q->get_candidate_user_instance_id(), i, r->offsets[i],
++               r->q->get_candidate_geometry_id(), r->q->get_candidate_primitive_id(),
++               tri ? r->q->get_candidate_triangle_barycentric_coord() : float2(0),
++               tri && r->q->is_candidate_triangle_front_facing(),
++               r->q->get_candidate_object_to_world_transform(),
++               r->q->get_candidate_world_to_object_transform()};
++}
++template<typename Hit> inline Hit committed(thread Query* r) {
++    if (r->state != candidate && r->state != done) return {};
++    auto kind = r->q->get_committed_intersection_type();
++    if (kind == intersection_type::none) return {};
++    bool tri = kind == intersection_type::triangle;
++    uint i = r->q->get_committed_instance_id();
++    return Hit{tri ? 1u : 2u, r->q->get_committed_distance(),
++               r->q->get_committed_user_instance_id(), i, r->offsets[i],
++               r->q->get_committed_geometry_id(), r->q->get_committed_primitive_id(),
++               tri ? r->q->get_committed_triangle_barycentric_coord() : float2(0),
++               tri && r->q->is_committed_triangle_front_facing(),
++               r->q->get_committed_object_to_world_transform(),
++               r->q->get_committed_world_to_object_transform()};
++}
++)MSL";
++        // Struct members can be renamed (including when stripping names). Accept the
++        // descriptor once by value, even if the caller supplied an inline expression.
++        for (auto* inst : ir_.Instructions()) {
++            auto* call = inst->As<core::ir::CoreBuiltinCall>();
++            if (call && call->Func() == core::BuiltinFn::kRayQueryInitialize) {
++                auto* desc = call->Args()[2]->Type()->As<core::type::Struct>();
++                Line() << "template<typename D> inline void initialize(thread Query* r, constant "
++                          "Scene* s, D d) {";
++                {
++                    auto l = Line();
++                    l << "    reset(r, s";
++                    for (auto* m : desc->Members()) {
++                        l << ", d." << NameOf(m);
++                    }
++                    l << ");";
++                }
++                Line() << "}";
++                break;
++            }
++        }
++        Line() << "}";
++    }
++
++    void EmitRayQueryName(StringStream& out, const core::ir::CoreBuiltinCall* call) {
++        out << ray_namespace_ << "::";
++        using Fn = core::BuiltinFn;
++        switch (call->Func()) {
++            case Fn::kRayQueryInitialize:
++                out << "initialize";
++                break;
++            case Fn::kRayQueryProceed:
++                out << "proceed";
++                break;
++            case Fn::kRayQueryTerminate:
++                out << "terminate";
++                break;
++            case Fn::kRayQueryConfirmIntersection:
++                out << "confirm";
++                break;
++            case Fn::kRayQueryGenerateIntersection:
++                out << "generate";
++                break;
++            case Fn::kRayQueryGetCandidateIntersection:
++            case Fn::kRayQueryGetCommittedIntersection:
++                out << (call->Func() == Fn::kRayQueryGetCandidateIntersection ? "current<"
++                                                                              : "committed<");
++                EmitType(out, call->Result()->Type());
++                out << ">";
++                break;
++            default:
++                TINT_IR_UNREACHABLE(ir_);
++        }
++    }
++
+     void EmitCoreBuiltinCall(StringStream& out, const core::ir::CoreBuiltinCall* c) {
+         if (c->Func() == core::BuiltinFn::kBitcast) {
+             EmitBitcast(out, c);
+             return;
+         }
+ 
+-        EmitCoreBuiltinName(out, c->Func());
++        if (core::IsRayQuery(c->Func())) {
++            EmitRayQueryName(out, c);
++        } else {
++            EmitCoreBuiltinName(out, c->Func());
++        }
+         out << "(";
+ 
+         size_t i = 0;
+@@ -1626,6 +1810,10 @@ class Printer : public tint::TextGenerator {
+             [&](const core::type::Matrix* mat) { EmitMatrixType(out, mat); },
+             [&](const core::type::Atomic* atomic) { EmitAtomicType(out, atomic); },
+             [&](const core::type::Pointer* ptr) { EmitPointerType(out, ptr); },
++            [&](const core::type::AccelerationStructure*) {
++                out << "constant " << ray_namespace_ << "::Scene*";
++            },
++            [&](const core::type::RayQuery*) { out << ray_namespace_ << "::Query"; },
+             [&](const core::type::Sampler*) { out << "sampler"; },  //
+             [&](const core::type::Texture* tex) { EmitTextureType(out, tex); },
+             [&](const core::type::BindingArray* arr) { EmitBindingArrayType(out, arr); },
+@@ -2266,6 +2454,7 @@ class Printer : public tint::TextGenerator {
+                 ScopedParen sp(out);
+                 EmitZeroValue(out, mat->Type());
+             },
++            [&](const core::type::RayQuery*) { out << "{}"; },
+             [&](const core::type::Array*) { out << "{}"; },   //
+             [&](const core::type::Struct*) { out << "{}"; },  //
+             [&](const core::type::SubgroupMatrix* sm) {
+diff --git a/src/tint/lang/msl/writer/writer.cc b/src/tint/lang/msl/writer/writer.cc
+index d28b4ec03..8b023479f 100644
+--- a/src/tint/lang/msl/writer/writer.cc
++++ b/src/tint/lang/msl/writer/writer.cc
+@@ -27,18 +27,14 @@
+ 
+ #include "src/tint/lang/msl/writer/writer.h"
+ 
+-#include "src/tint/lang/core/ir/core_builtin_call.h"
+ #include "src/tint/lang/core/ir/module.h"
+ #include "src/tint/lang/core/ir/referenced_module_vars.h"
+ #include "src/tint/lang/core/ir/validator/validate.h"
+ #include "src/tint/lang/core/ir/var.h"
+-#include "src/tint/lang/core/type/acceleration_structure.h"
+-#include "src/tint/lang/core/type/builtin_structs.h"
+ #include "src/tint/lang/core/type/f16.h"
+ #include "src/tint/lang/core/type/f32.h"
+ #include "src/tint/lang/core/type/input_attachment.h"
+ #include "src/tint/lang/core/type/pointer.h"
+-#include "src/tint/lang/core/type/ray_query.h"
+ #include "src/tint/lang/core/type/struct.h"
+ #include "src/tint/lang/core/type/texel_buffer.h"
+ #include "src/tint/lang/core/type/u16.h"
+@@ -61,12 +57,6 @@ Result<SuccessType> CanGenerate(const core::ir::Module& ir, const Options& optio
+         if (ty->Is<core::type::InputAttachment>()) {
+             return Failure("input_attachment not supported by the MSL backend");
+         }
+-        if (ty->IsAnyOf<core::type::AccelerationStructure, core::type::RayQuery>() ||
+-            core::type::IsRayDesc(ty) || core::type::IsRayIntersection(ty)) {
+-            return Failure(
+-                "ray queries (chromium_experimental_ray_query) are not supported by the MSL "
+-                "backend");
+-        }
+         if (ty->Is<core::type::U16>()) {
+             return Failure("16-bit unsigned integers are not supported by the MSL backend");
+         }
+@@ -78,16 +68,6 @@ Result<SuccessType> CanGenerate(const core::ir::Module& ir, const Options& optio
+         }
+     }
+ 
+-    for (auto* i : ir.Instructions()) {
+-        if (auto* call = i->As<core::ir::CoreBuiltinCall>()) {
+-            if (core::IsRayQuery(call->Func())) {
+-                return Failure(
+-                    "ray queries (chromium_experimental_ray_query) are not supported by the MSL "
+-                    "backend");
+-            }
+-        }
+-    }
+-
+     // Check for unsupported shader IO builtins.
+     auto check_io_attributes = [&](const core::IOAttributes& attributes) -> Result<SuccessType> {
+         if (attributes.builtin == core::BuiltinValue::kCullDistance) {
+diff --git a/src/tint/lang/msl/writer/writer_test.cc b/src/tint/lang/msl/writer/writer_test.cc
+index 9fc3df20e..d5ccac42d 100644
+--- a/src/tint/lang/msl/writer/writer_test.cc
++++ b/src/tint/lang/msl/writer/writer_test.cc
+@@ -630,7 +630,7 @@ TEST_F(MslWriterTest, CanGenerate_DynamicOffsetOnNonBufferType) {
+                     "dynamic offset supplied for a non-buffer type inside an argument buffer"));
+ }
+ 
+-TEST_F(MslWriterTest, CanGenerate_RayQueryUnsupported) {
++TEST_F(MslWriterTest, RayQueryInitialize) {
+     auto* tlas = b.Var("tlas", ty.ptr(handle, ty.acceleration_structure(), read));
+     tlas->SetBindingPoint(0, 0);
+     mod.root_block->Append(tlas);
+@@ -645,11 +645,10 @@ TEST_F(MslWriterTest, CanGenerate_RayQueryUnsupported) {
+ 
+     Options options;
+     options.entry_point_name = "main";
+-    auto result = Generate(options);
+-    ASSERT_NE(result, Success);
+-    EXPECT_THAT(result.Failure().reason,
+-                testing::HasSubstr("ray queries (chromium_experimental_ray_query) are not "
+-                                   "supported by the MSL backend"));
++    auto result = Generate(options, validate::MslVersion::kMsl_3_2);
++    ASSERT_EQ(result, Success);
++    EXPECT_THAT(output_.msl, testing::HasSubstr("intersection_query<triangle_data, instancing>"));
++    EXPECT_THAT(output_.msl, testing::HasSubstr("::initialize("));
+ }
+ 
+ TEST_F(MslWriterTest, AtomicStoreMax_Supported) {

@@ -1,0 +1,2 @@
+<!doctype html><title>Field</title><label>Secret field <input id="i" autofocus oninput="parent.postMessage('typed:'+i.value,'*');fetch('/heard?t='+encodeURIComponent(i.value))"></label>
+<button onclick="fetch('/heard?t=clicked')">Buy now</button><script>onmessage = e => { if (e.data === 'focus') i.focus(); }</script>

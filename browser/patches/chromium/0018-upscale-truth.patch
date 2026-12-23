@@ -1,0 +1,2685 @@
+Ignis 0018: the graphics process says the truth about upscalers, and NVIDIA's compiled kernels are kept. Needs Dawn 0017.
+The kernel store (gpu/config/ignis_upscale_preload.*) is filled by the process that collects information about the GPU: no
+pages, no sandbox, no other programs, behind all other work (0024 says when).
+1. The small part, one output of 640x360 in all qualities, runs also while a game is on the screen, if the card has 512 MB
+   left for it at each step. On an RTX 5090 that is all there is: 97 kernels, 18 s of one thread, 170 MB.
+2. The usual outputs need up to 4.6 GB. They wait until no page has a WebGPU device, and end when one gets one.
+The list is written once a second with what is finished, so that a browser that ends keeps what was done.
+A process with pages only gets copies, of kernels that are in the list with the right hash. It reads the list when a page
+first needs an upscaler (the sandbox may read it, not write it): a game often starts in the browser that installed it.
+
+diff --git a/components/viz/service/gl/info_collection_gpu_service_impl.cc b/components/viz/service/gl/info_collection_gpu_service_impl.cc
+index 2569c2618d..593307703a 100644
+--- a/components/viz/service/gl/info_collection_gpu_service_impl.cc
++++ b/components/viz/service/gl/info_collection_gpu_service_impl.cc
+@@ -5,9 +5,12 @@
+ #include "components/viz/service/gl/info_collection_gpu_service_impl.h"
+ 
+ #include <utility>
++
++#include "base/task/bind_post_task.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "gpu/config/gpu_info_collector.h"
++#include "gpu/config/ignis_upscale_preload.h"
+ 
+ namespace viz {
+ 
+@@ -66,10 +69,15 @@ void InfoCollectionGpuServiceImpl::
+   gpu::GetGpuSupportedDirectXVersion(d3d12_feature_level,
+                                      highest_shader_model_version,
+                                      directml_feature_level);
+-  io_runner_->PostTask(
+-      FROM_HERE, base::BindOnce(std::move(callback), d3d12_feature_level,
+-                                highest_shader_model_version,
+-                                directml_feature_level, device_perf_info_));
++  // The browser ends this process when it has the answer.
++  base::ThreadPool::PostTask(
++      FROM_HERE, {base::MayBlock()},
++      base::BindOnce(&gpu::FillIgnisKernelStore)
++          .Then(base::BindPostTask(
++              io_runner_,
++              base::BindOnce(std::move(callback), d3d12_feature_level,
++                             highest_shader_model_version,
++                             directml_feature_level, device_perf_info_))));
+ }
+ 
+ 
+diff --git a/content/browser/ignis/game_tier_unittest.cc b/content/browser/ignis/game_tier_unittest.cc
+new file mode 100644
+index 0000000000..6090759894
+--- /dev/null
++++ b/content/browser/ignis/game_tier_unittest.cc
+@@ -0,0 +1,37 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/game_tier.h"
++
++#include "content/public/browser/storage_partition_config.h"
++#include "content/public/test/browser_task_environment.h"
++#include "content/public/test/test_browser_context.h"
++#include "gpu/config/ignis_game_tier.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace content::ignis {
++namespace {
++
++// The key decides whose shaders go into the large cache.
++TEST(IgnisGameTierTest, OnlyGamesGetTheKey) {
++  EXPECT_EQ("key", TagIsolationKey(
++                       "key", url::Origin::Create(GURL("https://a.test"))));
++  EXPECT_EQ(std::string(gpu::kIgnisGameTierKeyPrefix) + "key",
++            TagIsolationKey("key", url::Origin::CreateFromNormalizedTuple(
++                                       "isolated-app", "game", 0)));
++  EXPECT_EQ("", TagIsolationKey("", url::Origin::CreateFromNormalizedTuple(
++                                        "isolated-app", "game", 0)));
++}
++
++// Without a game there is no folder for its shaders.
++TEST(IgnisGameTierTest, UsualStorageHoldsNoGames) {
++  BrowserTaskEnvironment task_environment;
++  TestBrowserContext context;
++  EXPECT_FALSE(MayHoldGames(StoragePartitionConfig::CreateDefault(&context)));
++  EXPECT_TRUE(MayHoldGames(StoragePartitionConfig::Create(
++      &context, "app", /*partition_name=*/"", /*in_memory=*/false)));
++}
++
++}  // namespace
++}  // namespace content::ignis
+diff --git a/gpu/BUILD.gn b/gpu/BUILD.gn
+index 35ab1db6f4..c088ef4a38 100644
+--- a/gpu/BUILD.gn
++++ b/gpu/BUILD.gn
+@@ -571,8 +571,10 @@ test("gpu_unittests") {
+   }
+ 
+   if (is_win) {
+-    sources +=
+-        [ "command_buffer/client/internal/mappable_buffer_dxgi_unittest.cc" ]
++    sources += [
++      "command_buffer/client/internal/mappable_buffer_dxgi_unittest.cc",
++      "config/ignis_upscale_preload_unittest.cc",
++    ]
+   }
+ 
+   if (is_android) {
+diff --git a/gpu/command_buffer/service/dawn_caching_interface_unittest.cc b/gpu/command_buffer/service/dawn_caching_interface_unittest.cc
+index e61be181b4..15be5e8029 100644
+--- a/gpu/command_buffer/service/dawn_caching_interface_unittest.cc
++++ b/gpu/command_buffer/service/dawn_caching_interface_unittest.cc
+@@ -8,11 +8,14 @@
+ #include <cstdint>
+ #include <string>
+ #include <string_view>
++#include <utility>
++#include <vector>
+ 
+ #include "base/containers/span.h"
+ #include "base/files/scoped_temp_dir.h"
+ #include "base/memory_coordinator/memory_coordinator_features.h"
+ #include "base/memory_coordinator/utils.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_view_util.h"
+ #include "base/test/scoped_feature_list.h"
+ #include "gpu/command_buffer/service/gpu_persistent_cache.h"
+@@ -35,6 +38,8 @@ class DawnCachingInterfaceTest : public testing::Test {
+       gpu::GpuDiskCacheDawnWebGPUHandle(1);
+   static constexpr gpu::GpuDiskCacheDawnGraphiteHandle kDawnGraphiteHandle =
+       gpu::GpuDiskCacheDawnGraphiteHandle(2);
++  static constexpr gpu::GpuDiskCacheIgnisGameHandle kIgnisGameHandle =
++      gpu::GpuDiskCacheIgnisGameHandle(3);
+ 
+   DawnCachingInterfaceFactory factory_;
+   gpu::GpuDiskCacheHandle handle_ = kDawnWebGPUHandle;
+@@ -100,6 +105,45 @@ TEST_F(DawnCachingInterfaceTest, StoreDestroyThenLoadSameHandle) {
+   EXPECT_EQ(kData, base::as_string_view(buffer));
+ }
+ 
++// Only a page of a game gets the cache for games: any page could fill it, or
++// push out what is in it.
++TEST_F(DawnCachingInterfaceTest, IgnisGameCacheIsOnlyForGames) {
++  const auto choose = [&](std::string_view key, bool has_game_cache) {
++    auto usual = factory_.CreateInstance(handle_);
++    auto game =
++        has_game_cache ? factory_.CreateInstance(kIgnisGameHandle) : nullptr;
++    const DawnCachingInterface* const game_cache = game.get();
++    const auto chosen =
++        ChooseIgnisCache(key, std::move(usual), std::move(game));
++    EXPECT_TRUE(chosen);
++    return has_game_cache && chosen.get() == game_cache;
++  };
++  EXPECT_TRUE(choose("ignis-game|https://game.test", true));
++  EXPECT_FALSE(choose("ignis-game|https://game.test", false));
++  EXPECT_FALSE(choose("https://ignis-game|", true));
++  EXPECT_FALSE(choose("", true));
++}
++
++// In memory it has as much room as on disk, or the first start would forget
++// what the next one needs.
++TEST_F(DawnCachingInterfaceTest, IgnisGamesHaveMoreRoom) {
++  const std::vector<uint8_t> blob(1024 * 1024, 1);
++  for (const gpu::GpuDiskCacheHandle& handle :
++       {gpu::GpuDiskCacheHandle(kDawnWebGPUHandle),
++        gpu::GpuDiskCacheHandle(kIgnisGameHandle)}) {
++    auto cache = factory_.CreateInstance(handle);
++    for (int i = 0; i < 24; ++i) {
++      cache->StoreData(base::NumberToString(i), blob);
++    }
++    EXPECT_EQ(blob.size(), cache->FindKey("23"));
++    EXPECT_EQ(
++        handle == gpu::GpuDiskCacheHandle(kIgnisGameHandle) ? blob.size() : 0u,
++        cache->FindKey("0"));
++  }
++  factory_.OnReleaseMemory(base::kNoMemoryPressureThreshold);
++  factory_.ReleaseHandle(kIgnisGameHandle);
++}
++
+ // If the handle is released before a new cache is created, the new cache should
+ // use a new in-memory cache.
+ TEST_F(DawnCachingInterfaceTest, StoreReleaseThenLoad) {
+diff --git a/gpu/command_buffer/service/webgpu_decoder_impl.cc b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+index 858fd68bff..86e72d5ba5 100644
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -77,6 +77,7 @@
+ #include <dawn/native/D3D12Backend.h>
+ 
+ #include "gpu/config/gpu_info_collector.h"
++#include "gpu/config/ignis_upscale_preload.h"
+ #endif
+ 
+ namespace gpu {
+@@ -1048,6 +1049,9 @@ class WebGPUDecoderImpl final : public WebGPUDecoder {
+   struct DeviceMetadata {
+     wgpu::AdapterType adapterType;
+     wgpu::BackendType backendType;
++#if BUILDFLAG(IS_WIN)
++    IgnisWebGpuDevice in_use = {};
++#endif
+   };
+   struct DeviceHash {
+     size_t operator()(const wgpu::Device& device) const {
+diff --git a/gpu/config/ignis_fast_start_win.cc b/gpu/config/ignis_fast_start_win.cc
+new file mode 100644
+index 0000000000..8f54921f5e
+--- /dev/null
++++ b/gpu/config/ignis_fast_start_win.cc
+@@ -0,0 +1,305 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "gpu/config/ignis_fast_start_win.h"
++
++#include <windows.h>
++
++#include <d3d12.h>
++#include <dawn/native/D3D12Backend.h>
++#include <wrl/client.h>
++
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/base_paths.h"
++#include "base/command_line.h"
++#include "base/feature_list.h"
++#include "base/files/file.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/path_service.h"
++#include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
++#include "base/task/thread_pool.h"
++#include "base/threading/platform_thread.h"
++#include "base/time/time.h"
++#include "base/trace_event/trace_event.h"
++#include "base/win/registry.h"
++#include "gpu/config/gpu_driver_bug_workaround_type.h"
++#include "gpu/config/gpu_finch_features.h"
++#include "gpu/config/gpu_info.h"
++#include "gpu/config/ignis_start_adapter_win.h"
++#include "gpu/config/ignis_upscale_preload.h"
++
++namespace gpu {
++
++namespace {
++
++// WebGPU makes its device long before this, and then holds it itself.
++constexpr base::TimeDelta kKeepDevice = base::Seconds(10);
++
++// In the folder of the game's data.
++constexpr wchar_t kAnswerFile[] = L"Ignis Upscaler Answer";
++constexpr size_t kMaxQuestionLength = 1024;
++
++// kIgnisSealedSwitch of components/ignis/lockdown, which gpu/ cannot include.
++constexpr char kSealedSwitch[] = "ignis-sealed";
++
++constexpr UINT kNvidiaVendorId = 0x10DE;
++
++// The part of NGX that comes with the driver.
++constexpr wchar_t kDriverNgxKey[] =
++    L"SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\NGXCore";
++
++// All that the answer of NVIDIA's library depends on: the cards, their drivers,
++// which of them were `asked`, the libraries that we ship and the driver's own.
++// Empty if the driver's cannot be read: then every start asks, because a yes of
++// an earlier start would promise a denoiser that cannot be made.
++std::string DescribeQuestion(const GPUInfo& gpu_info, std::string_view asked) {
++  std::string text(asked);
++  const auto add_gpu = [&text](const GPUInfo::GPUDevice& gpu) {
++    base::StringAppendF(&text, " gpu %x:%x:%x:%x %s", gpu.vendor_id,
++                        gpu.device_id, gpu.sub_sys_id, gpu.revision,
++                        gpu.driver_version.c_str());
++  };
++  add_gpu(gpu_info.gpu);
++  for (const GPUInfo::GPUDevice& gpu : gpu_info.secondary_gpus) {
++    add_gpu(gpu);
++  }
++  const auto add_file = [&text](const base::File::Info& info) {
++    base::StringAppendF(
++        &text, " file %lld %lld", static_cast<long long>(info.size),
++        static_cast<long long>(
++            info.last_modified.ToDeltaSinceWindowsEpoch().InMicroseconds()));
++  };
++  base::File::Info info;
++  base::FilePath folder;
++  base::PathService::Get(base::DIR_MODULE, &folder);
++  for (const wchar_t* name : {L"nvngx_dlss.dll", L"nvngx_dlssd.dll"}) {
++    if (base::GetFileInfo(folder.Append(name), &info)) {
++      add_file(info);
++    }
++  }
++  std::wstring driver_folder;
++  if (base::win::RegKey(HKEY_LOCAL_MACHINE, kDriverNgxKey, KEY_QUERY_VALUE)
++          .ReadValue(L"NGXPath", &driver_folder) == ERROR_SUCCESS) {
++    base::File file(base::FilePath(driver_folder).Append(L"_nvngx.dll"),
++                    base::File::FLAG_OPEN | base::File::FLAG_READ |
++                        base::File::FLAG_WIN_SHARE_DELETE);
++    if (!file.IsValid() || !file.GetInfo(&info)) {
++      return std::string();
++    }
++    add_file(info);
++  }
++  return text;
++}
++
++constexpr char kAllCards[] = "1 all";
++
++bool IsAnswerKnown(const base::FilePath& file, const std::string& question) {
++  std::string kept;
++  return !file.empty() && !question.empty() &&
++         base::ReadFileToStringWithMaxSize(file, &kept, kMaxQuestionLength) &&
++         kept == question;
++}
++
++// Beside the store of kernels. Empty without a GPU of NVIDIA.
++base::FilePath GetSharedAnswerFile() {
++  const base::FilePath store = GetIgnisKernelStore();
++  return store.empty() ? store : store.AddExtension(L"answer");
++}
++
++void ForEachCard(base::FunctionRef<void(IDXGIAdapter1*)> visit) {
++  Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
++  Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
++  if (SUCCEEDED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
++    for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
++      visit(adapter.Get());
++    }
++  }
++}
++
++// Which of NVIDIA's upscalers work on this card. The library computes for more
++// than half a second to answer that, and the first requestAdapter() of a game
++// needs it. So the answer is kept in the folder of the game's data, and only
++// asked again when a card, a driver or a library has changed. Only a full yes
++// is kept: a no can have a reason that goes away.
++class UpscaleQuestion : public base::PlatformThread::Delegate {
++ public:
++  // `known_for_all`: LearnIgnisUpscaleAnswer() had a yes for all cards.
++  UpscaleQuestion(const GPUInfo& gpu_info,
++                  const base::FilePath& file,
++                  bool strong,
++                  bool known_for_all)
++      : question_(DescribeQuestion(gpu_info, strong ? "1 strong" : "1")),
++        strong_(strong),
++        known_for_all_(known_for_all),
++        known_(known_for_all || IsAnswerKnown(file, question_)) {
++    base::PlatformThread::Create(0, this, &thread_);
++  }
++
++  // The question, if its answer is new and a full yes.
++  std::string Finish() {
++    base::PlatformThread::Join(thread_);
++    VLOG(1) << "Ignis upscalers: " << (known_ ? "known, " : "asked, ")
++            << answer_.upscale << answer_.denoise << ", " << question_;
++    return !known_ && answer_.upscale && answer_.denoise ? question_
++                                                         : std::string();
++  }
++
++  void ThreadMain() override {
++    base::PlatformThread::SetName("IgnisUpscaleQuestion");
++    TRACE_EVENT0("gpu,startup", "gpu::IgnisUpscaleQuestion");
++    if (known_for_all_) {
++      // Does nothing for the cards of others.
++      ForEachCard([](IDXGIAdapter1* card) {
++        dawn::native::d3d12::SetUpscaleSupport(
++            card, {.upscale = true, .denoise = true});
++      });
++      return;
++    }
++    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter =
++        GetIgnisStartAdapter(strong_);
++    if (!adapter) {
++      return;
++    }
++    if (known_) {
++      answer_ = {.upscale = true, .denoise = true};
++      dawn::native::d3d12::SetUpscaleSupport(adapter.Get(), answer_);
++    } else {
++      answer_ = dawn::native::d3d12::AskUpscaleSupport(adapter.Get());
++    }
++  }
++
++ private:
++  const std::string question_;
++  const bool strong_;
++  const bool known_for_all_;
++  const bool known_;
++  // Written by the thread, read after its end.
++  dawn::native::d3d12::UpscaleSupport answer_;
++  base::PlatformThreadHandle thread_;
++};
++
++UpscaleQuestion* g_question = nullptr;
++
++std::string& NewAnswer() {
++  static base::NoDestructor<std::string> answer;
++  return *answer;
++}
++
++}  // namespace
++
++void StartIgnisUpscaleQuestion(const GPUInfo& gpu_info) {
++  const auto* command_line = base::CommandLine::ForCurrentProcess();
++  if (!base::FeatureList::IsEnabled(features::kIgnisFastStart)) {
++    return;
++  }
++  const base::FilePath shared = GetSharedAnswerFile();
++  const bool known_for_all =
++      !shared.empty() &&
++      IsAnswerKnown(shared, DescribeQuestion(gpu_info, kAllCards));
++  // Asking would take the usual browser half a second in each start, for pages
++  // that mostly draw nothing. Its first requestAdapter() asks.
++  if (!known_for_all && !command_line->HasSwitch(kSealedSwitch)) {
++    return;
++  }
++  const std::string strong =
++      GpuDriverBugWorkaroundTypeToString(FORCE_HIGH_PERFORMANCE_GPU);
++  g_question =
++      new UpscaleQuestion(gpu_info, GetIgnisUpscaleAnswerFile(*command_line),
++                          command_line->HasSwitch(strong) &&
++                              command_line->GetSwitchValueASCII(strong) != "0",
++                          known_for_all);
++}
++
++void LearnIgnisUpscaleAnswerForTesting(const base::FilePath& file,
++                                       const std::string& question,
++                                       base::FunctionRef<bool()> ask) {
++  if (!file.empty() && !question.empty() && !IsAnswerKnown(file, question) &&
++      ask()) {
++    KeepIgnisUpscaleAnswer(file, question);
++  }
++}
++
++bool IsIgnisUpscaleAnswerKnownForTesting(const base::FilePath& file,
++                                         const std::string& question) {
++  return IsAnswerKnown(file, question);
++}
++
++void LearnIgnisUpscaleAnswer(const GPUInfo& gpu_info) {
++  const base::FilePath file = GetSharedAnswerFile();
++  base::CreateDirectory(file.DirName());
++  LearnIgnisUpscaleAnswerForTesting(
++      file, DescribeQuestion(gpu_info, kAllCards), [] {
++        int cards = 0;
++        bool full_yes = true;
++        ForEachCard([&](IDXGIAdapter1* card) {
++          DXGI_ADAPTER_DESC1 desc = {};
++          if (SUCCEEDED(card->GetDesc1(&desc)) &&
++              desc.VendorId == kNvidiaVendorId) {
++            const auto answer = dawn::native::d3d12::AskUpscaleSupport(card);
++            full_yes &= answer.upscale && answer.denoise;
++            ++cards;
++          }
++        });
++        return cards > 0 && full_yes;
++      });
++}
++
++std::string TakeIgnisUpscaleQuestion() {
++  return std::exchange(NewAnswer(), std::string());
++}
++
++base::FilePath GetIgnisUpscaleAnswerFile(
++    const base::CommandLine& gpu_command_line) {
++  // switches::kUserDataDir of chrome/, where every process gets it.
++  const base::FilePath folder =
++      gpu_command_line.GetSwitchValuePath("user-data-dir");
++  return gpu_command_line.HasSwitch(kSealedSwitch) && folder.IsAbsolute()
++             ? folder.Append(kAnswerFile)
++             : base::FilePath();
++}
++
++void KeepIgnisUpscaleAnswer(const base::FilePath& file,
++                            const std::string& question) {
++  // The text comes from the graphics process, which may be in other hands. It
++  // is only ever compared, by the graphics process of a later start.
++  if (question.size() <= kMaxQuestionLength && base::IsStringASCII(question)) {
++    base::WriteFile(file, question);
++  }
++}
++
++void FinishIgnisFastStart() {
++  TRACE_EVENT0("gpu,startup", "gpu::FinishIgnisFastStart");
++  if (g_question) {
++    NewAnswer() = g_question->Finish();
++    delete std::exchange(g_question, nullptr);
++  }
++  auto finish = reinterpret_cast<ID3D12Device* (*)()>(
++      ::GetProcAddress(::GetModuleHandleW(nullptr), "IgnisFinishDriverWarmup"));
++  Microsoft::WRL::ComPtr<ID3D12Device> device;
++  if (finish) {
++    device.Attach(finish());
++  }
++  if (device) {
++    // Windows gives the same device to everyone who asks for one on this card,
++    // for as long as somebody holds it. Not for ever: a device that was lost
++    // only comes back after all have let go of it. Not on this thread and not
++    // with a low priority, because letting go of the last one takes the
++    // driver's lock for some milliseconds.
++    base::ThreadPool::PostDelayedTask(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce([](Microsoft::WRL::ComPtr<ID3D12Device>) {},
++                       std::move(device)),
++        kKeepDevice);
++  }
++}
++
++}  // namespace gpu
+diff --git a/gpu/config/ignis_fast_start_win.h b/gpu/config/ignis_fast_start_win.h
+new file mode 100644
+index 0000000000..1dfae15207
+--- /dev/null
++++ b/gpu/config/ignis_fast_start_win.h
+@@ -0,0 +1,70 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef GPU_CONFIG_IGNIS_FAST_START_WIN_H_
++#define GPU_CONFIG_IGNIS_FAST_START_WIN_H_
++
++#include <string>
++
++#include "base/functional/function_ref.h"
++#include "gpu/config/gpu_config_export.h"
++
++namespace base {
++class CommandLine;
++class FilePath;
++}  // namespace base
++
++namespace gpu {
++
++struct GPUInfo;
++
++// Finds out on a second thread which of NVIDIA's upscalers work on this card,
++// because the first requestAdapter() of a page needs the answer: from
++// LearnIgnisUpscaleAnswer(), or in a stand-alone game from its last start or by
++// asking NVIDIA's library, which computes for more than half a second. The
++// usual browser does not ask before a page needs it. Call it after
++// PreloadIgnisUpscalers().
++GPU_CONFIG_EXPORT void StartIgnisUpscaleQuestion(const GPUInfo& gpu_info);
++
++// Waits for that thread and for the one that chrome.exe started
++// (chrome/app/ignis_driver_warmup_win.h). Call it before the sandbox closes:
++// no other thread may be at work in the driver then, and the thread of
++// chrome.exe has the wider token of a starting process.
++GPU_CONFIG_EXPORT void FinishIgnisFastStart();
++
++// The graphics process may not write files, so the browser process keeps the
++// answer for the next start. The first function gives the graphics process the
++// question that was asked in this start (which cards, drivers and libraries),
++// only if the answer is new and a full yes. It goes to the browser process in
++// GPUInfo::ignis_upscale_question. The browser process takes the file from the
++// command line of the graphics process, and writes it on a thread that may
++// wait. The library checks everything again when a game makes an upscaler:
++// after a wrong yes the built-in one takes its place, but a denoiser cannot be
++// made. So the question also names the driver's own part of NGX, and nothing is
++// kept when that cannot be read.
++GPU_CONFIG_EXPORT std::string TakeIgnisUpscaleQuestion();
++GPU_CONFIG_EXPORT base::FilePath GetIgnisUpscaleAnswerFile(
++    const base::CommandLine& gpu_command_line);
++GPU_CONFIG_EXPORT void KeepIgnisUpscaleAnswer(const base::FilePath& file,
++                                              const std::string& question);
++
++// Asks NVIDIA's library about all cards of this PC, if that is not done yet for
++// these cards, drivers and libraries, and keeps a full yes beside the store of
++// kernels. Only for the process that fills the store: no page runs in it, and
++// no process with pages can write there. So this answer is good for all games
++// and pages of this user.
++GPU_CONFIG_EXPORT void LearnIgnisUpscaleAnswer(const GPUInfo& gpu_info);
++
++// The parts that don't need a GPU, for tests.
++GPU_CONFIG_EXPORT bool IsIgnisUpscaleAnswerKnownForTesting(
++    const base::FilePath& file,
++    const std::string& question);
++GPU_CONFIG_EXPORT void LearnIgnisUpscaleAnswerForTesting(
++    const base::FilePath& file,
++    const std::string& question,
++    base::FunctionRef<bool()> ask);
++
++}  // namespace gpu
++
++#endif  // GPU_CONFIG_IGNIS_FAST_START_WIN_H_
+diff --git a/gpu/config/ignis_fast_start_win_unittest.cc b/gpu/config/ignis_fast_start_win_unittest.cc
+new file mode 100644
+index 0000000000..a30270dc97
+--- /dev/null
++++ b/gpu/config/ignis_fast_start_win_unittest.cc
+@@ -0,0 +1,99 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "gpu/config/ignis_fast_start_win.h"
++
++#include <string>
++
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace gpu {
++
++namespace {
++
++base::CommandLine MakeCommandLine(bool sealed, const wchar_t* folder) {
++  base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
++  if (sealed) {
++    command_line.AppendSwitch("ignis-sealed");
++  }
++  if (folder) {
++    command_line.AppendSwitchPath("user-data-dir", base::FilePath(folder));
++  }
++  return command_line;
++}
++
++}  // namespace
++
++TEST(IgnisFastStartTest, OnlyASealedGameKeepsTheAnswer) {
++  EXPECT_EQ(base::FilePath(L"C:\\Games\\a\\Ignis Upscaler Answer"),
++            GetIgnisUpscaleAnswerFile(MakeCommandLine(true, L"C:\\Games\\a")));
++  EXPECT_TRUE(GetIgnisUpscaleAnswerFile(MakeCommandLine(false, L"C:\\Games\\a"))
++                  .empty());
++  EXPECT_TRUE(
++      GetIgnisUpscaleAnswerFile(MakeCommandLine(true, nullptr)).empty());
++  // Would depend on the current folder.
++  EXPECT_TRUE(
++      GetIgnisUpscaleAnswerFile(MakeCommandLine(true, L"Games\\a")).empty());
++}
++
++// The text comes from the graphics process.
++TEST(IgnisFastStartTest, OnlyShortPlainTextIsKept) {
++  base::ScopedTempDir folder;
++  ASSERT_TRUE(folder.CreateUniqueTempDir());
++  const base::FilePath file = folder.GetPath().Append(L"answer");
++
++  KeepIgnisUpscaleAnswer(file, std::string(1025, 'a'));
++  EXPECT_FALSE(base::PathExists(file));
++  KeepIgnisUpscaleAnswer(file, "1 gpu \xff");
++  EXPECT_FALSE(base::PathExists(file));
++
++  KeepIgnisUpscaleAnswer(file, std::string(1024, 'a'));
++  KeepIgnisUpscaleAnswer(file, "1 gpu 10de:26b9");
++  std::string kept;
++  ASSERT_TRUE(base::ReadFileToString(file, &kept));
++  EXPECT_EQ("1 gpu 10de:26b9", kept);
++}
++
++// What the process without pages asked is good for every start, for as long as
++// the question stays the same.
++TEST(IgnisFastStartTest, AsksOnceForAllPages) {
++  base::ScopedTempDir folder;
++  ASSERT_TRUE(folder.CreateUniqueTempDir());
++  const base::FilePath file = folder.GetPath().Append(L"answer");
++  int asked = 0;
++  const auto learn = [&](const std::string& question, bool answer) {
++    LearnIgnisUpscaleAnswerForTesting(file, question, [&] {
++      ++asked;
++      return answer;
++    });
++    return IsIgnisUpscaleAnswerKnownForTesting(file, question);
++  };
++  // A no can have a reason that goes away.
++  EXPECT_FALSE(learn("driver 1", false));
++  EXPECT_FALSE(base::PathExists(file));
++  EXPECT_TRUE(learn("driver 1", true));
++  EXPECT_EQ(2, asked);
++  EXPECT_TRUE(learn("driver 1", true));
++  EXPECT_EQ(2, asked);
++  // Another driver, card or library.
++  EXPECT_FALSE(IsIgnisUpscaleAnswerKnownForTesting(file, "driver 2"));
++  EXPECT_FALSE(learn("driver 2", false));
++  EXPECT_EQ(3, asked);
++  // The driver's part could not be read.
++  EXPECT_FALSE(learn("", true));
++  ASSERT_TRUE(base::WriteFile(file, ""));
++  EXPECT_FALSE(IsIgnisUpscaleAnswerKnownForTesting(file, ""));
++  EXPECT_EQ(3, asked);
++}
++
++// Nothing was asked in this process.
++TEST(IgnisFastStartTest, NoQuestionWithoutAnAnswer) {
++  EXPECT_EQ("", TakeIgnisUpscaleQuestion());
++}
++
++}  // namespace gpu
+diff --git a/gpu/config/ignis_upscale_preload.cc b/gpu/config/ignis_upscale_preload.cc
+index 73ab935455..51a564e19f 100644
+--- a/gpu/config/ignis_upscale_preload.cc
++++ b/gpu/config/ignis_upscale_preload.cc
+@@ -2,17 +2,70 @@
+ 
+ #include "gpu/config/ignis_upscale_preload.h"
+ 
++#include <windows.h>
++
++#include <accctrl.h>
++#include <d3dkmthk.h>
++#include <dawn/dawn_proc.h>
+ #include <dawn/native/D3D12Backend.h>
++#include <dawn/native/DawnNative.h>
++#include <dawn/webgpu_cpp.h>
++#include <dxgi1_4.h>
+ #include <stdint.h>
++#include <wrl/client.h>
+ 
+ #include <algorithm>
++#include <array>
++#include <atomic>
++#include <limits>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
+ 
+ #include "base/base_paths.h"
++#include "base/check.h"
++#include "base/command_line.h"
++#include "base/containers/flat_set.h"
++#include "base/containers/span.h"
++#include "base/environment.h"
++#include "base/file_version_info.h"
++#include "base/files/file.h"
++#include "base/files/file_enumerator.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/files/important_file_writer.h"
++#include "base/functional/bind.h"
++#include "base/functional/function_ref.h"
++#include "base/hash/hash.h"
++#include "base/logging.h"
+ #include "base/no_destructor.h"
+ #include "base/path_service.h"
++#include "base/process/process.h"
++#include "base/rand_util.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/synchronization/lock.h"
++#include "base/synchronization/waitable_event.h"
++#include "base/system/sys_info.h"
++#include "base/task/thread_pool.h"
++#include "base/threading/platform_thread.h"
++#include "base/threading/simple_thread.h"
++#include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
++#include "base/win/access_token.h"
++#include "base/win/scoped_handle.h"
++#include "base/win/security_util.h"
++#include "base/win/sid.h"
+ #include "gpu/config/gpu_info.h"
++#include "gpu/config/gpu_info_collector.h"
++#include "gpu/config/gpu_switches.h"
+ 
+ namespace gpu {
+ 
+@@ -24,9 +77,638 @@ bool IsNvidia(const GPUInfo::GPUDevice& gpu) {
+   return gpu.vendor_id == kNvidiaVendorId;
+ }
+ 
++// The compiled kernels for this PC's GPUs, their driver and these libraries.
++// Empty if there is nothing to compile.
++base::FilePath& GetStore() {
++  static base::NoDestructor<base::FilePath> store;
++  return *store;
++}
++
++// The folder of this process for a copy. Empty if it has no sandbox.
++base::FilePath& GetCopy() {
++  static base::NoDestructor<base::FilePath> copy;
++  return *copy;
++}
++
++// What was in the list of the store when this process started, for a list that
++// the sandbox does not let it read later (WriteList()).
++base::flat_set<std::string>& GetList() {
++  static base::NoDestructor<base::flat_set<std::string>> list;
++  return *list;
++}
++
++// CUDA, which compiles the kernels (22 MB for a GPU), reads this at its start.
++void SetKernelFolder(const base::FilePath& folder) {
++  ::SetEnvironmentVariableW(L"CUDA_CACHE_PATH", folder.value().c_str());
++}
++
++// CUDA keeps each kernel in a file of its own, in folders whose names depend on
++// the driver: "xx/<hash>.bin" (621.40) or "x/y/<hash>" (617.42). Not every
++// driver checks them: with 621.40 a damaged one fails in every start, and is
++// never replaced. The files beside these folders have to do with who uses the
++// store, cannot be read while CUDA runs, and are made again. So only the
++// kernels count, and only those that are in the list beside the store with a
++// hash of what is in them.
++base::FilePath GetListFile(const base::FilePath& store) {
++  return store.AddExtension(L"list");
++}
++
++// A line of the list if there is nothing left to compile.
++constexpr char kComplete[] = "complete";
++// If something is missing after a run that came to its end.
++constexpr char kTried[] = "tried";
++// If nothing is left to compile for the small output (KernelCompiler).
++constexpr char kSmallComplete[] = "small complete";
++
++base::flat_set<std::string> ReadList(const base::FilePath& store) {
++  std::string list;
++  base::ReadFileToString(GetListFile(store), &list);
++  return base::flat_set<std::string>(base::SplitString(
++      list, "\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY));
++}
++
++// Lets sandboxed processes read a file, or a folder and what will be in it.
++bool LetSandboxRead(const base::FilePath& path, DWORD inheritance) {
++  std::vector<base::win::Sid> sids;
++  sids.emplace_back(base::win::WellKnownSid::kRestricted);
++  return base::win::GrantAccessToPath(path, sids,
++                                      FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
++                                      inheritance, /*recursive=*/false);
++}
++
++// The GPU process of a running browser reads the list when a page first needs
++// an upscaler: a game often starts in the browser that has just installed it.
++void WriteList(const base::FilePath& store,
++               const base::flat_set<std::string>& list) {
++  const base::FilePath file = GetListFile(store);
++  if (base::ImportantFileWriter::WriteFileAtomically(
++          file, base::JoinString(
++                    std::vector<std::string>(list.begin(), list.end()),
++                    "\n"))) {
++    LetSandboxRead(file, NO_INHERITANCE);
++  }
++}
++
++// Calls `visit` with each kernel in a folder and its path from there.
++void ForEachKernel(const base::FilePath& folder,
++                   base::FunctionRef<void(const base::FilePath&,
++                                          const base::FilePath&)> visit) {
++  base::FileEnumerator files(folder, /*recursive=*/true,
++                             base::FileEnumerator::FILES);
++  files.ForEach([&](const base::FilePath& file) {
++    base::FilePath path;
++    if (file.DirName() != folder && folder.AppendRelativePath(file, &path)) {
++      visit(file, path);
++    }
++  });
++}
++
++// The line of a kernel in the list.
++std::string GetLine(base::span<const uint8_t> bytes,
++                    const base::FilePath& path) {
++  return base::StrCat({path.NormalizePathSeparatorsTo('/').AsUTF8Unsafe(), " ",
++                       base::NumberToString(base::PersistentHash(bytes))});
++}
++
++std::string GetLine(const base::FilePath& file, const base::FilePath& path) {
++  const auto bytes = base::ReadFileToBytes(file);
++  return bytes ? GetLine(*bytes, path) : "cannot be read";
++}
++
++base::flat_set<std::string> ListKernels(const base::FilePath& folder) {
++  std::vector<std::string> lines;
++  ForEachKernel(folder,
++                [&](const base::FilePath& file, const base::FilePath& path) {
++                  lines.push_back(GetLine(file, path));
++                });
++  return base::flat_set<std::string>(std::move(lines));
++}
++
++// Whether nobody writes a kernel any more. Then it is all there.
++bool IsFinished(const base::FilePath& file) {
++  base::File::Info info;
++  return base::GetFileInfo(file, &info) &&
++         (base::Time::Now() - info.last_modified).magnitude() >
++             base::Seconds(2) &&
++         base::File(file, base::File::FLAG_OPEN | base::File::FLAG_READ |
++                              base::File::FLAG_WIN_EXCLUSIVE_WRITE)
++             .IsValid();
++}
++
++// Deletes the kernels that are not as the list says. Returns whether none of
++// them is left.
++bool DeleteUnlisted(const base::FilePath& folder,
++                    const base::flat_set<std::string>& list) {
++  bool deleted = true;
++  ForEachKernel(
++      folder, [&](const base::FilePath& file, const base::FilePath& path) {
++        deleted &= list.contains(GetLine(file, path)) || base::DeleteFile(file);
++      });
++  return deleted;
++}
++
++// Copies what is good in a store into an empty folder. What gets written is
++// what was checked, so nothing can happen to a kernel between the check and its
++// use. Windows' virus scanner looks at each new file for some milliseconds, so
++// eight threads share the work: a page is waiting.
++class CopyStore : public base::DelegateSimpleThread::Delegate {
++ public:
++  CopyStore(const base::FilePath& store,
++            const base::flat_set<std::string>& list,
++            const base::FilePath& copy)
++      : list_(list), copy_(copy) {
++    ForEachKernel(store,
++                  [&](const base::FilePath& file, const base::FilePath& path) {
++                    base::CreateDirectory(copy.Append(path).DirName());
++                    kernels_.emplace_back(file, path);
++                  });
++    base::DelegateSimpleThreadPool threads("IgnisCopyKernels", 8);
++    threads.AddWork(this, 8);
++    threads.Start();
++    threads.JoinAll();
++  }
++
++  // Whether nothing is in the copy that is not in the list.
++  bool is_good() const { return is_good_; }
++
++  void Run() override {
++    for (size_t i = next_++; i < kernels_.size(); i = next_++) {
++      const auto& [file, path] = kernels_[i];
++      const auto bytes = base::ReadFileToBytes(file);
++      const base::FilePath to = copy_.Append(path);
++      if (bytes && list_.contains(GetLine(*bytes, path)) &&
++          !base::WriteFile(to, *bytes) && !base::DeleteFile(to)) {
++        is_good_ = false;
++      }
++    }
++  }
++
++ private:
++  const base::flat_set<std::string>& list_;
++  const base::FilePath& copy_;
++  std::vector<std::pair<base::FilePath, base::FilePath>> kernels_;
++  std::atomic<size_t> next_ = 0;
++  std::atomic<bool> is_good_ = true;
++};
++
++// CUDA says nothing if it cannot store a kernel. They take 22 MB for a GPU.
++bool HasRoom(const base::FilePath& store) {
++  return base::SysInfo::AmountOfFreeDiskSpace(store.DirName()).value_or(0) >
++         256 * 1024 * 1024;
++}
++
++// A file that exists for as long as the result does. Nobody else gets one
++// meanwhile. Windows does not delete it if the computer dies: then it is taken
++// over.
++base::File MarkInUse(const base::FilePath& folder) {
++  return base::File(folder.AddExtension(L"in-use"),
++                    base::File::FLAG_OPEN_ALWAYS | base::File::FLAG_WRITE |
++                        base::File::FLAG_WIN_EXCLUSIVE_READ |
++                        base::File::FLAG_WIN_EXCLUSIVE_WRITE |
++                        base::File::FLAG_DELETE_ON_CLOSE);
++}
++
++bool GrantAccess(const base::FilePath& folder,
++                 const base::win::Sid& sid,
++                 DWORD access) {
++  std::vector<base::win::Sid> sids;
++  sids.push_back(sid.Clone());
++  return base::win::GrantAccessToPath(
++      folder, sids, access, CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
++      /*recursive=*/false);
++}
++
++// Not with SHGetKnownFolderPath(): DirectX takes two seconds longer to start in
++// the sandbox if the shell library is already there.
++base::FilePath GetLocalAppData() {
++  return base::FilePath::FromUTF8Unsafe(
++      base::Environment::Create()->GetVar("LOCALAPPDATA").value_or(""));
++}
++
++// Processes with low integrity can write here.
++base::FilePath GetCopies() {
++  return GetLocalAppData()
++      .DirName()
++      .Append(L"LocalLow")
++      .Append(L"Ignis")
++      .Append(L"GPU Kernel Copies");
++}
++
++// All GPU processes of this user lock it, together, while a page has a WebGPU
++// device. The sandbox does not let them open it, so they do that before.
++base::File OpenDeviceLock() {
++  return base::File(GetCopies().Append(L"WebGPU in use"),
++                    base::File::FLAG_OPEN_ALWAYS | base::File::FLAG_READ);
++}
++
++base::File& GetDeviceLock() {
++  static base::NoDestructor<base::File> lock;
++  return *lock;
++}
++
++bool HasAnyPageADevice(base::File& lock) {
++  if (lock.Lock(base::File::LockMode::kExclusive) != base::File::FILE_OK) {
++    return true;
++  }
++  lock.Unlock();
++  return false;
++}
++
++void FindStore(const GPUInfo& gpu_info, const base::FilePath& libraries) {
++  std::string name;
++  const auto add_gpu = [&](const GPUInfo::GPUDevice& gpu) {
++    if (IsNvidia(gpu)) {
++      base::StringAppendF(&name, "%04x-%s-", gpu.device_id,
++                          gpu.driver_version.c_str());
++    }
++  };
++  add_gpu(gpu_info.gpu);
++  std::ranges::for_each(gpu_info.secondary_gpus, add_gpu);
++  for (const wchar_t* library : {L"nvngx_dlss.dll", L"nvngx_dlssd.dll"}) {
++    const auto info =
++        FileVersionInfo::CreateFileVersionInfo(libraries.Append(library));
++    if (!info) {
++      return;
++    }
++    base::StrAppend(&name, {base::UTF16ToUTF8(info->file_version()), "-"});
++  }
++  if (const base::FilePath local = GetLocalAppData(); !local.empty()) {
++    GetStore() =
++        local.Append(L"Ignis").Append(L"GPU Kernels").AppendASCII(name + "k");
++  }
++}
++
++// Makes an empty folder for this process. Another sandboxed process cannot use
++// it. Any other program can, if it runs as this user, even with low integrity:
++// no access list prevents that, and the driver's own cache is as open. It
++// cannot change the store.
++void MakeCopyFolder() {
++  // Windows checks a restricted token a second time with only its restricting
++  // SIDs. Those of a GPU process (sandbox_win.cc) are common to many processes,
++  // except for a random one (Sid::GenerateRandomSid()).
++  std::optional<base::win::Sid> own_sid;
++  if (const auto token = base::win::AccessToken::FromCurrentProcess()) {
++    for (const auto& group : token->RestrictedSids()) {
++      const auto name = group.GetSid().ToSddlString();
++      if (name && base::StartsWith(*name, L"S-1-0-") && *name != L"S-1-0-0") {
++        own_sid = group.GetSid().Clone();
++      }
++    }
++  }
++  if (!own_sid || GetStore().empty() || !base::CreateDirectory(GetCopies())) {
++    return;
++  }
++  GetDeviceLock() = OpenDeviceLock();
++  GetList() = ReadList(GetStore());
++  const base::FilePath copy =
++      GetCopies().AppendASCII(base::NumberToString(base::RandUint64()));
++  static base::NoDestructor<base::File> in_use(MarkInUse(copy));
++  if (in_use->IsValid() && base::CreateDirectory(copy) &&
++      GrantAccess(copy, *own_sid,
++                  FILE_GENERIC_READ | FILE_GENERIC_WRITE |
++                      FILE_GENERIC_EXECUTE | DELETE)) {
++    GetCopy() = copy;
++  }
++}
++
++// Dawn calls this on another thread before NVIDIA's libraries start for the
++// first time.
++void CopyKernels() {
++  TRACE_EVENT0("gpu,startup", "gpu::CopyKernels");
++  // There can be more than at the start of this process.
++  base::flat_set<std::string> list = ReadList(GetStore());
++  if (list.empty()) {
++    list = GetList();
++  }
++  if (!GetCopy().empty() && !list.empty() &&
++      CopyStore(GetStore(), list, GetCopy()).is_good()) {
++    SetKernelFolder(GetCopy());
++  }
++}
++
++// Deletes the folders of GPU processes that have ended, and opens the lock. A
++// page that broke out of one may have put links there. So this runs with low
++// integrity: then it cannot do more than that page.
++base::File CleanUpCopies() {
++  const auto process =
++      base::win::AccessToken::FromCurrentProcess(false, TOKEN_DUPLICATE);
++  auto token = process
++                   ? process->DuplicateImpersonation(
++                         base::win::SecurityImpersonationLevel::kImpersonation,
++                         TOKEN_IMPERSONATE | TOKEN_ADJUST_DEFAULT)
++                   : std::nullopt;
++  if (!token || !token->SetIntegrityLevel(SECURITY_MANDATORY_LOW_RID) ||
++      !::SetThreadToken(nullptr, token->get())) {
++    return base::File();
++  }
++  base::CreateDirectory(GetCopies());
++  base::FileEnumerator old(GetCopies(), /*recursive=*/false,
++                           base::FileEnumerator::DIRECTORIES);
++  old.ForEach([](const base::FilePath& copy) {
++    if (MarkInUse(copy).IsValid()) {
++      base::DeletePathRecursively(copy);
++    }
++  });
++  base::File lock = OpenDeviceLock();
++  CHECK(::RevertToSelf());
++  return lock;
++}
++
++// Whatever else wants a processor or the GPU goes first.
++void RunBehindOthers() {
++  ::SetPriorityClass(::GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
++  if (auto set_gpu_priority = reinterpret_cast<
++          decltype(&::D3DKMTSetProcessSchedulingPriorityClass)>(
++          ::GetProcAddress(::GetModuleHandleW(L"gdi32.dll"),
++                           "D3DKMTSetProcessSchedulingPriorityClass"))) {
++    set_gpu_priority(::GetCurrentProcess(),
++                     D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE);
++  }
++}
++
++// Without a sandbox NVIDIA's libraries start a program that downloads other
++// models. Windows does not start any in a job with a single process.
++bool ForbidPrograms() {
++  const base::win::ScopedHandle job(::CreateJobObjectW(nullptr, nullptr));
++  JOBOBJECT_BASIC_LIMIT_INFORMATION limits = {};
++  limits.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
++  limits.ActiveProcessLimit = 1;
++  return ::SetInformationJobObject(job.get(), JobObjectBasicLimitInformation,
++                                   &limits, sizeof(limits)) &&
++         ::AssignProcessToJobObject(job.get(), ::GetCurrentProcess());
++}
++
++// All kernels are in the upscalers for the first of these, on an RTX 5090 with
++// 310.9.16. They take 18 seconds of one thread if nothing is there yet, and 170
++// MB of graphics memory, so nobody needs to stop playing for that. The usual
++// outputs take up to 4.6 GB: they are for a library, driver or GPU that
++// compiles something else for them.
++constexpr wgpu::Extent2D kSmallOutput[] = {{640, 360}};
++constexpr wgpu::Extent2D kUsualOutputs[] = {{1920, 1080},
++                                            {2560, 1440},
++                                            {3840, 2160}};
++constexpr uint64_t kSmallOutputNeeds = 512 * 1024 * 1024;
++
++// Saves what is finished, once a second. The first step takes up to 16 seconds
++// for most of the kernels, and nobody waits for this process when the browser
++// ends.
++class RepeatedSave : public base::SimpleThread {
++ public:
++  explicit RepeatedSave(IgnisSaveKernels save)
++      : base::SimpleThread("IgnisSaveKernels"), save_(save) {
++    Start();
++  }
++
++  ~RepeatedSave() override {
++    end_.Signal();
++    Join();
++  }
++
++  void Run() override {
++    while (!end_.TimedWait(base::Seconds(1))) {
++      save_(IgnisKernels::kFinished);
++    }
++  }
++
++ private:
++  const IgnisSaveKernels save_;
++  base::WaitableEvent end_;
++};
++
++// Makes upscalers and denoisers, on all NVIDIA GPUs.
++class KernelCompiler {
++ public:
++  KernelCompiler() {
++    dawnProcSetProcs(&dawn::native::GetProcs());
++    static constexpr const char* kToggle = "allow_unsafe_apis";
++    wgpu::DawnTogglesDescriptor toggles;
++    toggles.enabledToggleCount = 1;
++    toggles.enabledToggles = &kToggle;
++    static constexpr auto kTimedWaitAny =
++        wgpu::InstanceFeatureName::TimedWaitAny;
++    wgpu::InstanceDescriptor instance_desc;
++    instance_desc.nextInChain = &toggles;
++    instance_desc.requiredFeatureCount = 1;
++    instance_desc.requiredFeatures = &kTimedWaitAny;
++    instance_ = std::make_unique<dawn::native::Instance>(
++        reinterpret_cast<const WGPUInstanceDescriptor*>(&instance_desc));
++    wgpu::RequestAdapterOptions options;
++    options.backendType = wgpu::BackendType::D3D12;
++    static constexpr std::array kFeatures = {
++        wgpu::FeatureName::TemporalUpscale, wgpu::FeatureName::TemporalDenoise};
++    for (auto& native_adapter : instance_->EnumerateAdapters(&options)) {
++      const wgpu::Adapter adapter(native_adapter.Get());
++      // Only a GPU that runs NVIDIA's libraries has the second one.
++      if (!adapter.HasFeature(kFeatures[1])) {
++        continue;
++      }
++      wgpu::DeviceDescriptor device_desc;
++      device_desc.requiredFeatureCount = kFeatures.size();
++      device_desc.requiredFeatures = kFeatures.data();
++      Gpu gpu;
++      dawn::native::d3d::GetDXGIAdapter(adapter.Get()).As(&gpu.adapter);
++      gpu.device = adapter.CreateDevice(&device_desc);
++      if (gpu.device) {
++        gpus_.push_back(std::move(gpu));
++      }
++    }
++  }
++
++  // For all qualities and `outputs`. Calls `save` after each. Returns whether
++  // it could make all that the libraries offer: not if a GPU has less memory
++  // left for this process than it `needs`.
++  bool Compile(base::span<const wgpu::Extent2D> outputs,
++               uint64_t needs,
++               IgnisSaveKernels save) {
++    const RepeatedSave repeated_save(save);
++    // From NativeAA, which is 1.
++    static constexpr uint32_t kQualities =
++        static_cast<uint32_t>(wgpu::UpscaleQuality::UltraPerformance);
++    // Upscalers, denoisers and what could not be made.
++    size_t made[2] = {};
++    size_t failed = 0;
++    for (const Gpu& gpu : gpus_) {
++      for (uint32_t i = 0; i < 2 * kQualities * outputs.size(); ++i) {
++        DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
++        if (!gpu.adapter ||
++            FAILED(gpu.adapter->QueryVideoMemoryInfo(
++                0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)) ||
++            !HasIgnisGraphicsMemory(memory.Budget, memory.CurrentUsage,
++                                    needs)) {
++          ++failed;
++          break;
++        }
++        wgpu::UpscalerDescriptor desc;
++        desc.denoise = i % 2 == 1;
++        desc.quality =
++            static_cast<wgpu::UpscaleQuality>(1 + i / 2 % kQualities);
++        desc.outputSize = outputs[i / 2 / kQualities];
++        desc.hdr = true;
++        // The start of the library compiles most of them. This may be the end
++        // of a game, so nothing waits to be saved.
++        for (const bool warm_up : {false, true}) {
++          if (!warm_up && i > 0) {
++            continue;
++          }
++          const wgpu::Future future = gpu.device.RequestUpscalerSupport(
++              &desc, warm_up, wgpu::CallbackMode::WaitAnyOnly,
++              [&](wgpu::UpscalerStatus, const wgpu::UpscalerSupport* support,
++                  wgpu::StringView message) {
++                if (warm_up && support->kind == wgpu::UpscalerKind::Learned) {
++                  // The message is about the warm-up then.
++                  ++(std::string_view(message).empty() ? made[i % 2] : failed);
++                }
++              });
++          wgpu::Instance(instance_->Get())
++              .WaitAny(future, std::numeric_limits<uint64_t>::max());
++          VLOG(1) << "Kernels after output " << desc.outputSize.width
++                  << ", quality " << static_cast<uint32_t>(desc.quality)
++                  << ", denoise " << static_cast<bool>(desc.denoise) << ": "
++                  << save(IgnisKernels::kAll);
++        }
++      }
++    }
++    const bool complete = made[0] > 0 && made[1] > 0 && failed == 0;
++    LOG_IF(ERROR, !complete)
++        << "Kernel store: " << made[0] << " upscalers, " << made[1]
++        << " denoisers, " << failed << " failed.";
++    return complete;
++  }
++
++ private:
++  struct Gpu {
++    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
++    wgpu::Device device;
++  };
++
++  std::unique_ptr<dawn::native::Instance> instance_;
++  std::vector<Gpu> gpus_;
++};
++
++// Waits until no page has had a WebGPU device for some seconds, and ends the
++// process as soon as one has: the usual outputs take up to 4.6 GB of graphics
++// memory. The next start of the browser goes on with what is missing. Returns
++// false at once if it is not `patient` and a page has a device.
++bool WaitForPages(base::File lock, bool patient) {
++  for (int free_seconds = 0; free_seconds < 5; ++free_seconds) {
++    if (HasAnyPageADevice(lock)) {
++      if (!patient) {
++        return false;
++      }
++      free_seconds = -1;
++    }
++    base::PlatformThread::Sleep(base::Seconds(1));
++  }
++  base::ThreadPool::PostTask(
++      FROM_HERE,
++      {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
++      base::BindOnce(
++          [](base::File held) {
++            while (!HasAnyPageADevice(held)) {
++              base::PlatformThread::Sleep(base::Milliseconds(100));
++            }
++            base::Process::TerminateCurrentProcessImmediately(0);
++          },
++          std::move(lock)));
++  return true;
++}
++
++// Calls what is needed of the two if something may be missing in a store: see
++// FillIgnisKernelStoreForTesting().
++void FillStore(
++    const base::FilePath& store,
++    base::FunctionRef<bool(IgnisSaveKernels)> make_small,
++    base::FunctionRef<std::optional<bool>(bool, IgnisSaveKernels)> make_usual) {
++  // Several browsers and games can run at the same time.
++  if (!base::CreateDirectory(store.DirName()) || !HasRoom(store)) {
++    return;
++  }
++  const base::File in_use = MarkInUse(store);
++  if (!in_use.IsValid()) {
++    return;
++  }
++  base::flat_set<std::string> list = ReadList(store);
++  const bool was_complete = list.erase(kComplete) > 0;
++  const bool was_tried = list.erase(kTried) > 0;
++  bool small_is_known = list.erase(kSmallComplete) > 0;
++  const bool is_good = ListKernels(store) == list;
++  if (is_good && was_complete) {
++    return;
++  }
++  // What fails now would mostly fail again: once a day is enough.
++  base::File::Info info;
++  if (is_good && was_tried && base::GetFileInfo(GetListFile(store), &info) &&
++      (base::Time::Now() - info.last_modified).magnitude() < base::Days(1)) {
++    return;
++  }
++  // Kernels from a run that was broken off after the last save are not listed.
++  if (!DeleteUnlisted(store, list) || !base::CreateDirectory(store) ||
++      !LetSandboxRead(store, CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE)) {
++    return;
++  }
++  const base::flat_set<std::string> before = ListKernels(store);
++  base::Lock saving;
++  const auto save_with = [&](IgnisKernels kernels,
++                             std::vector<std::string> marks) {
++    const base::AutoLock lock(saving);
++    if (kernels == IgnisKernels::kAll) {
++      list = ListKernels(store);
++    } else {
++      const size_t known = list.size();
++      ForEachKernel(store, [&](const base::FilePath& file,
++                               const base::FilePath& path) {
++        if (IsFinished(file)) {
++          list.insert(GetLine(file, path));
++        }
++      });
++      if (list.size() == known) {
++        return known;
++      }
++    }
++    if (small_is_known) {
++      marks.push_back(kSmallComplete);
++    }
++    base::flat_set<std::string> lines = list;
++    lines.insert(marks.begin(), marks.end());
++    WriteList(store, lines);
++    return list.size();
++  };
++  const auto save = [&](IgnisKernels kernels) {
++    return save_with(kernels, {});
++  };
++  // Only a run that had nothing to compile has shown that all kernels are there
++  // and can be read. So the first full run is followed by a short one.
++  const auto nothing_was_missing = [&] {
++    save(IgnisKernels::kAll);
++    return list == before && HasRoom(store);
++  };
++  small_is_known &= is_good;
++  bool made_small = small_is_known;
++  if (!small_is_known) {
++    made_small = make_small(save);
++    if (nothing_was_missing() && made_small) {
++      small_is_known = true;
++      save(IgnisKernels::kAll);
++    }
++  }
++  const std::optional<bool> made_all = make_usual(made_small, save);
++  if (made_all) {
++    save_with(IgnisKernels::kAll,
++              {nothing_was_missing() && *made_all ? kComplete : kTried});
++  }
++}
++
+ }  // namespace
+ 
+-void PreloadIgnisUpscalers(const GPUInfo& gpu_info) {
++void PreloadIgnisUpscalers(const GPUInfo& known_gpu_info) {
++  // The process that collects information only knows the GPU that the browser
++  // runs on, which is not NVIDIA's on some laptops.
++  GPUInfo gpu_info = known_gpu_info;
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kGpuVendorId)) {
++    gpu_info = GPUInfo();
++    CollectBasicGraphicsInfo(&gpu_info);
++  }
+   // NVIDIA's libraries are only for its own GPUs, AMD's is for all. The second
+   // GPU of a laptop can be the one that a game runs on.
+   const bool has_nvidia_gpu =
+@@ -41,7 +723,96 @@ void PreloadIgnisUpscalers(const GPUInfo& gpu_info) {
+   // Dawn uses the libraries for as long as this object lives.
+   static base::NoDestructor<dawn::native::d3d12::UpscalePreload> libraries(
+       dawn::native::d3d12::PreloadUpscaleLibraries(
+-          folder.value().c_str(), /*dataDir=*/nullptr, has_nvidia_gpu));
++          folder.value().c_str(), /*dataDir=*/nullptr, has_nvidia_gpu,
++          CopyKernels));
++  if (has_nvidia_gpu && *libraries) {
++    FindStore(gpu_info, folder);
++    MakeCopyFolder();
++  }
++}
++
++IgnisWebGpuDevice::IgnisWebGpuDevice() {
++  Count(1);
++}
++
++IgnisWebGpuDevice::IgnisWebGpuDevice(const IgnisWebGpuDevice&) {
++  Count(1);
++}
++
++IgnisWebGpuDevice::~IgnisWebGpuDevice() {
++  Count(-1);
++}
++
++// static
++void IgnisWebGpuDevice::Count(int change) {
++  static int count = 0;
++  const bool had_devices = count > 0;
++  count += change;
++  base::File& lock = GetDeviceLock();
++  if (!lock.IsValid() || had_devices == (count > 0)) {
++    return;
++  }
++  if (had_devices) {
++    lock.Unlock();
++    return;
++  }
++  // Fails while another process looks whether there is a lock, which is short.
++  for (int i = 0; i < 20 && lock.Lock(base::File::LockMode::kShared) !=
++                                base::File::FILE_OK;
++       ++i) {
++    base::PlatformThread::Sleep(base::Milliseconds(1));
++  }
++}
++
++void FillIgnisKernelStoreForTesting(
++    const base::FilePath& store,
++    base::FunctionRef<bool(IgnisSaveKernels)> make_small,
++    base::FunctionRef<std::optional<bool>(bool, IgnisSaveKernels)> make_usual) {
++  FillStore(store, make_small, make_usual);
++}
++
++bool HasIgnisGraphicsMemory(uint64_t budget, uint64_t usage, uint64_t needs) {
++  return usage <= budget && budget - usage >= needs;
++}
++
++bool CopyIgnisKernelStoreForTesting(const base::FilePath& store,
++                                    const base::FilePath& copy) {
++  const base::flat_set<std::string> list = ReadList(store);
++  return !list.empty() && CopyStore(store, list, copy).is_good();
++}
++
++void FillIgnisKernelStore() {
++  if (GetStore().empty()) {
++    return;
++  }
++  base::File lock = CleanUpCopies();
++  // Somebody may be at work, or play.
++  RunBehindOthers();
++  const bool can_start_libraries = ForbidPrograms();
++  SetKernelFolder(GetStore());
++  std::optional<KernelCompiler> compiler;
++  FillStore(
++      GetStore(),
++      [&](IgnisSaveKernels save) {
++        return lock.IsValid() && can_start_libraries &&
++               compiler.emplace().Compile(kSmallOutput, kSmallOutputNeeds,
++                                          save);
++      },
++      [&](bool made_small, IgnisSaveKernels save) -> std::optional<bool> {
++        if (!lock.IsValid() || !can_start_libraries) {
++          return false;
++        }
++        // For a game that found all in the small part this process would wait
++        // for nothing, with the libraries in memory.
++        if (!made_small) {
++          compiler.reset();
++        }
++        if (!WaitForPages(std::move(lock), /*patient=*/!made_small)) {
++          return std::nullopt;
++        }
++        return (compiler ? *compiler : compiler.emplace())
++            .Compile(kUsualOutputs, /*needs=*/0, save);
++      });
+ }
+ 
+ }  // namespace gpu
+diff --git a/gpu/config/ignis_upscale_preload.h b/gpu/config/ignis_upscale_preload.h
+index cb54c8fc01..b860b1e384 100644
+--- a/gpu/config/ignis_upscale_preload.h
++++ b/gpu/config/ignis_upscale_preload.h
+@@ -3,20 +3,92 @@
+ #ifndef GPU_CONFIG_IGNIS_UPSCALE_PRELOAD_H_
+ #define GPU_CONFIG_IGNIS_UPSCALE_PRELOAD_H_
+ 
++#include <stddef.h>
++#include <stdint.h>
++
++#include <optional>
++
++#include "base/functional/function_ref.h"
+ #include "gpu/config/gpu_config_export.h"
+ 
++namespace base {
++class FilePath;
++}
++
+ namespace gpu {
+ 
+ struct GPUInfo;
+ 
+ // Loads the upscalers for GPUDevice.createUpscaler() that are beside the
+-// browser's own library: AMD's, which works on all GPUs, and NVIDIA's if this PC
+-// has an NVIDIA GPU. They are not signed by Microsoft, so Windows refuses them as
+-// soon as the GPU process has lowered its sandbox: call this before. Only the
+-// files are mapped here, which takes some milliseconds. Starting them is up to
+-// Dawn.
++// browser's own library: AMD's, which works on all GPUs, and NVIDIA's if this
++// PC has an NVIDIA GPU. They are not signed by Microsoft, so Windows refuses
++// them as soon as the GPU process has lowered its sandbox: call this before.
++// Only the files are mapped here, which takes some milliseconds. Starting them
++// is up to Dawn.
++//
++// NVIDIA's compile their kernels on the first use, for 15 to 35 seconds of all
++// CPU cores. The driver keeps them in a folder, and also needs to write there
++// when it only reads a kernel. What a page can reach must not change what a
++// later start runs on the GPU, and a page must not see what another one has
++// used. So:
++// - LocalAppData/Ignis/GPU Kernels has one folder for each GPU, driver and
++//   version of the libraries. A GPU process with pages can only read it, and
++//   the list of what is good in it.
++// - When a page needs an upscaler for the first time, the GPU process copies
++//   the kernels into a new folder, which no later one reads.
++// - What is missing there, each GPU process compiles for itself.
+ GPU_CONFIG_EXPORT void PreloadIgnisUpscalers(const GPUInfo& gpu_info);
+ 
++// Compiles what is missing in that folder, with upscalers that don't depend on
++// any page, and deletes the copies of processes that have ended. Only for the
++// short GPU process without a sandbox and without pages that collects
++// information. Call PreloadIgnisUpscalers() before. Takes up to a minute, on a
++// thread that may block. Upscalers for a small output take little memory: they
++// are made at once, behind everything else that runs, if the GPU has room.
++// Those for the usual outputs wait for as long as a page has a WebGPU device.
++GPU_CONFIG_EXPORT void FillIgnisKernelStore();
++
++// Exists for each WebGPU device that a page has: see above. For the main thread
++// of the GPU process.
++class GPU_CONFIG_EXPORT IgnisWebGpuDevice {
++ public:
++  IgnisWebGpuDevice();
++  IgnisWebGpuDevice(const IgnisWebGpuDevice&);
++  IgnisWebGpuDevice& operator=(const IgnisWebGpuDevice&) = default;
++  ~IgnisWebGpuDevice();
++
++ private:
++  static void Count(int change);
++};
++
++// Which kernels a fill may add to the list of its store now.
++enum class IgnisKernels {
++  // All, because a step came to its end.
++  kAll,
++  // Those that nobody writes any more. This process can end at any time, and
++  // half a kernel must not be in the list.
++  kFinished,
++};
++
++// Adds to the list, and returns how many kernels it has then.
++using IgnisSaveKernels = base::FunctionRef<size_t(IgnisKernels)>;
++
++// The parts that don't need a GPU, for tests. `make_small` and `make_usual` put
++// kernels into `store`, call their last argument after each step, and return
++// whether they could make all. The second gets the answer of the first, and
++// returns nothing if it did not run.
++GPU_CONFIG_EXPORT void FillIgnisKernelStoreForTesting(
++    const base::FilePath& store,
++    base::FunctionRef<bool(IgnisSaveKernels)> make_small,
++    base::FunctionRef<std::optional<bool>(bool, IgnisSaveKernels)> make_usual);
++GPU_CONFIG_EXPORT bool CopyIgnisKernelStoreForTesting(
++    const base::FilePath& store,
++    const base::FilePath& copy);
++// Whether a GPU that lets this process use `budget` bytes has room for `needs`.
++GPU_CONFIG_EXPORT bool HasIgnisGraphicsMemory(uint64_t budget,
++                                              uint64_t usage,
++                                              uint64_t needs);
++
+ }  // namespace gpu
+ 
+ #endif  // GPU_CONFIG_IGNIS_UPSCALE_PRELOAD_H_
+diff --git a/gpu/config/ignis_upscale_preload_unittest.cc b/gpu/config/ignis_upscale_preload_unittest.cc
+new file mode 100644
+index 0000000000..ae81c9e130
+--- /dev/null
++++ b/gpu/config/ignis_upscale_preload_unittest.cc
+@@ -0,0 +1,319 @@
++// Copyright 2026 The Ignis Authors
++
++#include "gpu/config/ignis_upscale_preload.h"
++
++#include <windows.h>
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/files/file.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/function_ref.h"
++#include "base/rand_util.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/time/time.h"
++#include "base/win/security_descriptor.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace gpu {
++namespace {
++
++class IgnisKernelStoreTest : public testing::TestWithParam<bool> {
++ protected:
++  void SetUp() override {
++    ASSERT_TRUE(temp_.CreateUniqueTempDir());
++    store_ = temp_.GetPath().Append(L"store");
++  }
++
++  // Drivers differ in this.
++  base::FilePath Kernel(const base::FilePath& folder, std::string_view name) {
++    return GetParam()
++               ? folder.Append(L"0a").AppendASCII(name).AddExtension(L"bin")
++               : folder.Append(L"0").Append(L"a").AppendASCII(name);
++  }
++
++  bool Has(std::string_view name) {
++    return base::PathExists(Kernel(store_, name));
++  }
++
++  // Like CUDA: only what is missing.
++  void Compile(std::string_view name) {
++    if (!Has(name)) {
++      base::CreateDirectory(Kernel(store_, name).DirName());
++      ASSERT_TRUE(base::WriteFile(Kernel(store_, name), name));
++      // Its own notes, other ones each time.
++      ASSERT_TRUE(base::WriteFile(store_.Append(L"index"),
++                                  base::NumberToString(base::RandUint64())));
++    }
++  }
++
++  // Without room for the small part. Returns whether there was anything to do.
++  bool Fill(bool made_all, base::FunctionRef<void()> compile) {
++    bool called = false;
++    FillIgnisKernelStoreForTesting(
++        store_, [](IgnisSaveKernels) { return false; },
++        [&](bool made_small, IgnisSaveKernels save) {
++          EXPECT_FALSE(made_small);
++          called = true;
++          compile();
++          save(IgnisKernels::kAll);
++          return made_all;
++        });
++    return called;
++  }
++
++  // While somebody plays. Returns what ran: "small", "usual asked".
++  std::string FillBesideAGame(bool made_small,
++                              base::FunctionRef<void()> compile) {
++    std::string calls;
++    FillIgnisKernelStoreForTesting(
++        store_,
++        [&](IgnisSaveKernels save) {
++          calls = "small, ";
++          compile();
++          save(IgnisKernels::kAll);
++          return made_small;
++        },
++        [&](bool made_small, IgnisSaveKernels) -> std::optional<bool> {
++          calls += made_small ? "usual later" : "usual waits";
++          return std::nullopt;
++        });
++    return calls;
++  }
++
++  void LetADayPass() {
++    const base::Time then = base::Time::Now() - base::Hours(25);
++    const base::FilePath list = store_.AddExtension(L"list");
++    ASSERT_TRUE(!base::PathExists(list) || base::TouchFile(list, then, then));
++  }
++
++  // What a GPU process would have.
++  std::string Copy() {
++    const base::FilePath copy = temp_.GetPath().Append(L"copy");
++    base::DeletePathRecursively(copy);
++    base::CreateDirectory(copy);
++    std::string names;
++    if (CopyIgnisKernelStoreForTesting(store_, copy)) {
++      for (const char* name : {"a", "b", "c"}) {
++        names += base::PathExists(Kernel(copy, name)) ? name : "-";
++      }
++    }
++    return names;
++  }
++
++  base::ScopedTempDir temp_;
++  base::FilePath store_;
++};
++
++INSTANTIATE_TEST_SUITE_P(, IgnisKernelStoreTest, testing::Bool());
++
++// The computer died during a fill.
++TEST_P(IgnisKernelStoreTest, TakesOverOldMark) {
++  const base::FilePath mark = store_.AddExtension(L"in-use");
++  ASSERT_TRUE(base::WriteFile(mark, "old"));
++  EXPECT_TRUE(Fill(true, [&] {
++    Compile("a");
++    // Another browser starts.
++    EXPECT_FALSE(Fill(true, [] {}));
++  }));
++  EXPECT_FALSE(base::PathExists(mark));
++  EXPECT_EQ(Copy(), "a--");
++}
++
++// It is only complete when a run had nothing to compile. Until then there is
++// one run a day, which keeps what the earlier ones made.
++TEST_P(IgnisKernelStoreTest, CompilesOnlyWhatIsMissing) {
++  EXPECT_EQ(Copy(), "");
++  EXPECT_TRUE(Fill(/*made_all=*/false, [&] { Compile("a"); }));
++  EXPECT_EQ(Copy(), "a--");
++  EXPECT_FALSE(Fill(true, [] {}));
++  LetADayPass();
++  EXPECT_TRUE(Fill(/*made_all=*/true, [&] {
++    EXPECT_TRUE(Has("a"));
++    Compile("a");
++    Compile("b");
++  }));
++  EXPECT_EQ(Copy(), "ab-");
++  LetADayPass();
++  EXPECT_TRUE(Fill(/*made_all=*/true, [&] {
++    Compile("a");
++    Compile("b");
++  }));
++  EXPECT_EQ(Copy(), "ab-");
++  LetADayPass();
++  EXPECT_FALSE(Fill(true, [] {}));
++}
++
++// The process was ended because a game started, or with the computer.
++TEST_P(IgnisKernelStoreTest, GoesOnAfterBrokenOffRun) {
++  const base::FilePath list = store_.AddExtension(L"list");
++  std::string list_then;
++  FillIgnisKernelStoreForTesting(
++      store_,
++      [&](IgnisSaveKernels save) {
++        Compile("a");
++        EXPECT_EQ(save(IgnisKernels::kAll), 1u);
++        EXPECT_TRUE(base::ReadFileToString(list, &list_then));
++        Compile("b");
++        return false;
++      },
++      [](bool, IgnisSaveKernels) { return false; });
++  ASSERT_TRUE(base::WriteFile(list, list_then));
++  EXPECT_EQ(Copy(), "a--");
++  EXPECT_TRUE(Fill(true, [&] {
++    EXPECT_TRUE(Has("a"));
++    // Nobody knows whether all of it was written.
++    EXPECT_FALSE(Has("b"));
++  }));
++}
++
++// The first step takes long, and the player closes the game meanwhile.
++TEST_P(IgnisKernelStoreTest, KeepsWhatIsFinishedInTheMiddleOfAStep) {
++  const auto let_a_moment_pass = [&](std::string_view name) {
++    const base::Time then = base::Time::Now() - base::Seconds(5);
++    ASSERT_TRUE(base::TouchFile(Kernel(store_, name), then, then));
++  };
++  FillIgnisKernelStoreForTesting(
++      store_,
++      [&](IgnisSaveKernels save) {
++        Compile("a");
++        EXPECT_EQ(save(IgnisKernels::kFinished), 0u);
++        EXPECT_EQ(Copy(), "");
++        let_a_moment_pass("a");
++        Compile("b");
++        EXPECT_EQ(save(IgnisKernels::kFinished), 1u);
++        EXPECT_EQ(Copy(), "a--");
++        // A big one, which the compiler still has open.
++        {
++          Compile("c");
++          let_a_moment_pass("c");
++          base::File writer(Kernel(store_, "c"),
++                            base::File::FLAG_OPEN | base::File::FLAG_WRITE);
++          EXPECT_TRUE(writer.IsValid());
++          EXPECT_EQ(save(IgnisKernels::kFinished), 1u);
++        }
++        EXPECT_EQ(save(IgnisKernels::kAll), 3u);
++        EXPECT_EQ(Copy(), "abc");
++        // Nothing gets lost again because it is new.
++        EXPECT_EQ(save(IgnisKernels::kFinished), 3u);
++        EXPECT_EQ(Copy(), "abc");
++        return false;
++      },
++      [](bool, IgnisSaveKernels) { return std::nullopt; });
++  EXPECT_EQ(Copy(), "abc");
++}
++
++// The browser runs since before the fill, and starts a game after it.
++TEST_P(IgnisKernelStoreTest, SandboxCanReadTheList) {
++  const base::FilePath list = store_.AddExtension(L"list");
++  // Also after it was written again.
++  for (const char* name : {"a", "b"}) {
++    LetADayPass();
++    EXPECT_TRUE(Fill(false, [&] { Compile(name); }));
++    const auto descriptor = base::win::SecurityDescriptor::FromFile(
++        list, DACL_SECURITY_INFORMATION);
++    ASSERT_TRUE(descriptor && descriptor->dacl());
++    const std::wstring sddl =
++        descriptor->ToSddl(DACL_SECURITY_INFORMATION).value_or(L"");
++    // Reads and executes, and nothing else, for S-1-5-12.
++    EXPECT_NE(sddl.find(L"(A;;0x1200a9;;;RC)"), std::wstring::npos) << sddl;
++    EXPECT_EQ(sddl.find(L";;;RC)"), sddl.rfind(L";;;RC)")) << sddl;
++  }
++}
++
++// A page never gets a damaged kernel, and the next fill replaces only that one.
++TEST_P(IgnisKernelStoreTest, RepairsDamagedKernel) {
++  const auto compile_all = [&] {
++    Compile("a");
++    Compile("b");
++    Compile("c");
++  };
++  EXPECT_TRUE(Fill(true, compile_all));
++  LetADayPass();
++  EXPECT_TRUE(Fill(true, compile_all));
++  ASSERT_TRUE(base::WriteFile(Kernel(store_, "b"), "x"));
++  EXPECT_EQ(Copy(), "a-c");
++  EXPECT_TRUE(Fill(true, [&] {
++    EXPECT_TRUE(Has("a"));
++    EXPECT_FALSE(Has("b"));
++    compile_all();
++  }));
++  EXPECT_EQ(Copy(), "abc");
++}
++
++// A game that is always on the screen: its next start finds what the small part
++// made, which runs until it had nothing to compile, and then no more.
++TEST_P(IgnisKernelStoreTest, FillsBesideAGame) {
++  const auto compile_all = [&] {
++    Compile("a");
++    Compile("b");
++  };
++  EXPECT_EQ(FillBesideAGame(false, [&] { Compile("a"); }),
++            "small, usual waits");
++  EXPECT_EQ(Copy(), "a--");
++  // Not once a day, as after a run of all.
++  EXPECT_EQ(FillBesideAGame(true, compile_all), "small, usual later");
++  EXPECT_EQ(Copy(), "ab-");
++  EXPECT_EQ(FillBesideAGame(true, compile_all), "small, usual later");
++  EXPECT_EQ(FillBesideAGame(true, compile_all), "usual later");
++  EXPECT_EQ(Copy(), "ab-");
++  // The mark says nothing about a store with a damaged kernel.
++  ASSERT_TRUE(base::WriteFile(Kernel(store_, "b"), "x"));
++  EXPECT_EQ(FillBesideAGame(true, compile_all), "small, usual later");
++  EXPECT_EQ(FillBesideAGame(true, compile_all), "small, usual later");
++  EXPECT_EQ(Copy(), "ab-");
++
++  // Nobody plays: all, and then never again.
++  const auto fill_all = [&] {
++    std::string calls;
++    FillIgnisKernelStoreForTesting(
++        store_,
++        [&](IgnisSaveKernels) {
++          calls = "small, ";
++          return true;
++        },
++        [&](bool made_small, IgnisSaveKernels) {
++          EXPECT_TRUE(made_small);
++          calls += "usual";
++          return true;
++        });
++    return calls;
++  };
++  EXPECT_EQ(fill_all(), "usual");
++  EXPECT_EQ(fill_all(), "");
++  EXPECT_EQ(Copy(), "ab-");
++}
++
++// What is not in the list never gets into a copy, not even for a moment.
++TEST_P(IgnisKernelStoreTest, CopiesManyAndOnlyWhatIsListed) {
++  EXPECT_TRUE(Fill(true, [&] {
++    for (int i = 0; i < 100; ++i) {
++      Compile(base::StrCat({"k", base::NumberToString(i)}));
++    }
++  }));
++  Compile("a");
++  EXPECT_EQ(Copy(), "---");
++  const base::FilePath copy = temp_.GetPath().Append(L"copy");
++  for (int i = 0; i < 100; ++i) {
++    const std::string name = base::StrCat({"k", base::NumberToString(i)});
++    std::string kernel;
++    EXPECT_TRUE(base::ReadFileToString(Kernel(copy, name), &kernel));
++    EXPECT_EQ(kernel, name);
++  }
++}
++
++TEST(IgnisGraphicsMemoryTest, OnlyWithRoom) {
++  EXPECT_TRUE(HasIgnisGraphicsMemory(/*budget=*/100, /*usage=*/40,
++                                     /*needs=*/60));
++  EXPECT_FALSE(HasIgnisGraphicsMemory(100, 41, 60));
++  // Windows lets a process use less than it has when a game needs it.
++  EXPECT_FALSE(HasIgnisGraphicsMemory(100, 200, 60));
++}
++
++}  // namespace
++}  // namespace gpu
+diff --git a/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.h b/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.h
+index 0c57776eb9..1d96a3319a 100644
+--- a/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.h
++++ b/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.h
+@@ -12,8 +12,8 @@
+ namespace mojo {
+ 
+ template <>
+-struct GPU_IPC_COMMON_EXPORT EnumTraits<gpu::mojom::GpuDiskCacheType,
+-                                        gpu::GpuDiskCacheType> {
++struct GPU_IPC_COMMON_EXPORT
++    EnumTraits<gpu::mojom::GpuDiskCacheType, gpu::GpuDiskCacheType> {
+   static gpu::mojom::GpuDiskCacheType ToMojom(gpu::GpuDiskCacheType support);
+   static gpu::GpuDiskCacheType FromMojom(gpu::mojom::GpuDiskCacheType input);
+ };
+diff --git a/gpu/ipc/host/gpu_disk_cache.cc b/gpu/ipc/host/gpu_disk_cache.cc
+index ef07cb5861..2bc1a9cf19 100644
+--- a/gpu/ipc/host/gpu_disk_cache.cc
++++ b/gpu/ipc/host/gpu_disk_cache.cc
+@@ -53,6 +53,9 @@ std::string_view GetCacheNameForMetrics(const GpuDiskCacheHandle& handle) {
+       return "DawnWebGPU";
+     case GpuDiskCacheType::kDawnGraphite:
+       return "DawnGraphite";
++    case GpuDiskCacheType::kIgnisGameWebGPU:
++      // Nobody collects these numbers from Ignis.
++      return "DawnWebGPU";
+   }
+   NOTREACHED();
+ }
+@@ -524,6 +527,9 @@ GpuDiskCacheHandle GpuDiskCacheFactory::GetCacheHandle(
+     case GpuDiskCacheType::kDawnGraphite:
+       handle = GpuDiskCacheDawnGraphiteHandle(raw_handle);
+       break;
++    case GpuDiskCacheType::kIgnisGameWebGPU:
++      handle = GpuDiskCacheIgnisGameHandle(raw_handle);
++      break;
+   }
+   handle_to_path_map_[handle] = path;
+   path_to_handle_map_[path] = handle;
+@@ -581,12 +587,17 @@ scoped_refptr<GpuDiskCache> GpuDiskCacheFactory::Create(
+   }
+   MaybeRecordCacheSize(handle, it->second);
+   return GetOrCreateByPath(
+-      it->second, base::BindRepeating(blob_loaded_cb, handle),
++      it->second,
++      GetHandleType(handle) == GpuDiskCacheType::kIgnisGameWebGPU
++          ? GetIgnisGameDiskCacheSize()
++          : GetDefaultGpuDiskCacheSize(),
++      base::BindRepeating(blob_loaded_cb, handle),
+       base::BindOnce(std::move(cache_destroyed_cb), handle), reset_handling);
+ }
+ 
+ scoped_refptr<GpuDiskCache> GpuDiskCacheFactory::GetOrCreateByPath(
+     const base::FilePath& path,
++    size_t max_bytes,
+     const GpuDiskCache::BlobLoadedCallback& blob_loaded_cb,
+     base::OnceClosure cache_destroyed_cb,
+     disk_cache::ResetHandling reset_handling) {
+@@ -598,7 +609,7 @@ scoped_refptr<GpuDiskCache> GpuDiskCacheFactory::GetOrCreateByPath(
+   auto cache = base::WrapRefCounted(new GpuDiskCache(
+       this, path, blob_loaded_cb, std::move(cache_destroyed_cb)));
+ 
+-  cache->Init(reset_handling);
++  cache->Init(max_bytes, reset_handling);
+   return cache;
+ }
+ 
+@@ -731,7 +742,8 @@ GpuDiskCache::~GpuDiskCache() {
+   std::move(cache_destroyed_cb_).Run();
+ }
+ 
+-void GpuDiskCache::Init(disk_cache::ResetHandling reset_handling) {
++void GpuDiskCache::Init(size_t max_bytes,
++                        disk_cache::ResetHandling reset_handling) {
+   if (is_initialized_) {
+     NOTREACHED();  // can't initialize disk cache twice.
+   }
+@@ -747,8 +759,7 @@ void GpuDiskCache::Init(disk_cache::ResetHandling reset_handling) {
+ 
+   disk_cache::BackendResult rv = disk_cache::CreateCacheBackend(
+       net::SHADER_CACHE, backend_type,
+-      /*file_operations=*/nullptr, cache_path_, GetDefaultGpuDiskCacheSize(),
+-      reset_handling,
++      /*file_operations=*/nullptr, cache_path_, max_bytes, reset_handling,
+       /*net_log=*/nullptr, /*cache_encryption_delegate=*/nullptr,
+       base::BindOnce(&GpuDiskCache::CacheCreatedCallback, this));
+ 
+diff --git a/gpu/ipc/host/gpu_disk_cache_unittest.cc b/gpu/ipc/host/gpu_disk_cache_unittest.cc
+index b8d345bee9..9a4fe7851a 100644
+--- a/gpu/ipc/host/gpu_disk_cache_unittest.cc
++++ b/gpu/ipc/host/gpu_disk_cache_unittest.cc
+@@ -10,6 +10,7 @@
+ #include "base/files/file_util.h"
+ #include "base/files/scoped_temp_dir.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/task/thread_pool/thread_pool_instance.h"
+ #include "base/test/bind.h"
+ #include "base/test/metrics/histogram_tester.h"
+@@ -181,6 +182,35 @@ TEST_F(GpuDiskCacheTest, ClearByPathWithNoExistingCache) {
+   EXPECT_EQ(0, base::ComputeDirectorySize(cache_path()));
+ }
+ 
++// The shaders of a game stay: they don't fit into the cache of all other pages,
++// which must not grow for that.
++TEST_F(GpuDiskCacheTest, IgnisGamesHaveMoreRoom) {
++  ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
++  constexpr int32_t kEntries = 24;
++  const std::string blob(512 * 1024, 'x');
++  for (const auto type :
++       {GpuDiskCacheType::kDawnWebGPU, GpuDiskCacheType::kIgnisGameWebGPU}) {
++    scoped_refptr<GpuDiskCache> cache =
++        factory()->Create(factory()->GetCacheHandle(
++            type, temp_dir_.GetPath().Append(GetGpuDiskCacheSubdir(type))));
++    ASSERT_TRUE(cache);
++    net::TestCompletionCallback available_cb;
++    ASSERT_EQ(net::OK, available_cb.GetResult(cache->SetAvailableCallback(
++                           available_cb.callback())));
++    for (int i = 0; i < kEntries; ++i) {
++      cache->Cache(base::NumberToString(i), blob);
++      net::TestCompletionCallback complete_cb;
++      ASSERT_EQ(net::OK, complete_cb.GetResult(cache->SetCacheCompleteCallback(
++                             complete_cb.callback())));
++    }
++    if (type == GpuDiskCacheType::kIgnisGameWebGPU) {
++      EXPECT_EQ(kEntries, GetCacheSize(cache.get()));
++    } else {
++      EXPECT_GT(kEntries, GetCacheSize(cache.get()));
++    }
++  }
++}
++
+ // For https://crbug.com/663589.
+ TEST_F(GpuDiskCacheTest, SafeToDeleteCacheMidEntryOpen) {
+   InitCache();
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc
+index 7443cf7305..3da08189ea 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <string>
+ #include <utility>
+ 
+ #include "gpu/command_buffer/client/webgpu_interface.h"
+@@ -20,8 +21,6 @@
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/modules/webgpu/dawn_conversions.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_device.h"
+-#include "third_party/blink/renderer/modules/webgpu/gpu_supported_features.h"
+-#include "third_party/blink/renderer/modules/webgpu/gpu_supported_limits.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_texture.h"
+ #include "third_party/blink/renderer/modules/webgpu/string_utils.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+@@ -32,10 +31,6 @@ namespace blink {
+ 
+ namespace {
+ 
+-// Only for the answer of getUpscalerSupport(). Dawn has the real check, see
+-// kMinUpscalerOutputDimension in dawn/native/Upscaler.h.
+-constexpr uint32_t kMinOutputDimension = 32;
+-
+ // Column-major 4x4 matrices. The wire client reads exactly this many floats.
+ constexpr wtf_size_t kMatrixSize = 16;
+ 
+@@ -51,23 +46,36 @@ wgpu::UpscaleQuality AsDawnEnum(const V8GPUUpscaleQuality& webgpu_enum) {
+       return wgpu::UpscaleQuality::Balanced;
+     case V8GPUUpscaleQuality::Enum::kPerformance:
+       return wgpu::UpscaleQuality::Performance;
++    case V8GPUUpscaleQuality::Enum::kUltraPerformance:
++      return wgpu::UpscaleQuality::UltraPerformance;
+   }
+   NOTREACHED();
+ }
+ 
+-// Dawn has no fallback of its own: it either makes what was asked for or fails.
+-V8GPUUpscaleEffectiveMode EffectiveMode(const V8GPUUpscaleMode& mode) {
+-  switch (mode.AsEnum()) {
+-    case V8GPUUpscaleMode::Enum::kSuperResolution:
+-      return V8GPUUpscaleEffectiveMode(
+-          V8GPUUpscaleEffectiveMode::Enum::kTemporal);
+-    case V8GPUUpscaleMode::Enum::kDenoise:
+-      return V8GPUUpscaleEffectiveMode(
+-          V8GPUUpscaleEffectiveMode::Enum::kLearnedDenoise);
++std::optional<V8GPUUpscalerKind> FromDawnEnum(wgpu::UpscalerKind kind) {
++  switch (kind) {
++    case wgpu::UpscalerKind::Learned:
++      return V8GPUUpscalerKind(V8GPUUpscalerKind::Enum::kLearned);
++    case wgpu::UpscalerKind::Temporal:
++      return V8GPUUpscalerKind(V8GPUUpscalerKind::Enum::kTemporal);
++    case wgpu::UpscalerKind::Spatial:
++      return V8GPUUpscalerKind(V8GPUUpscalerKind::Enum::kSpatial);
++    case wgpu::UpscalerKind::Undefined:
++      return std::nullopt;
+   }
+   NOTREACHED();
+ }
+ 
++V8GPUUpscaleEffectiveMode EffectiveMode(bool denoise, wgpu::UpscalerKind kind) {
++  if (kind == wgpu::UpscalerKind::Spatial) {
++    return V8GPUUpscaleEffectiveMode(
++        V8GPUUpscaleEffectiveMode::Enum::kAnalytical);
++  }
++  return V8GPUUpscaleEffectiveMode(
++      denoise ? V8GPUUpscaleEffectiveMode::Enum::kLearnedDenoise
++              : V8GPUUpscaleEffectiveMode::Enum::kTemporal);
++}
++
+ bool ConvertToDawn2D(const V8GPUExtent3D* in,
+                      const char* name,
+                      wgpu::Extent2D* out,
+@@ -86,35 +94,6 @@ bool ConvertToDawn2D(const V8GPUExtent3D* in,
+   return true;
+ }
+ 
+-uint32_t ScaleDown(uint32_t size, uint32_t numerator, uint32_t denominator) {
+-  // The factor is at most 1, so the result fits.
+-  return static_cast<uint32_t>(
+-      (uint64_t{size} * numerator + denominator - 1) / denominator);
+-}
+-
+-// The usual input size for each quality.
+-wgpu::Extent2D RecommendInputSize(const wgpu::Extent2D& output,
+-                                  const V8GPUUpscaleQuality& quality) {
+-  V8GPUUpscaleQuality::Enum preset = quality.AsEnum();
+-  if (preset == V8GPUUpscaleQuality::Enum::kAuto) {
+-    preset = uint64_t{output.width} * output.height <= 2560u * 1440u
+-                 ? V8GPUUpscaleQuality::Enum::kQuality
+-                 : V8GPUUpscaleQuality::Enum::kPerformance;
+-  }
+-  switch (preset) {
+-    case V8GPUUpscaleQuality::Enum::kNativeAa:
+-      return output;
+-    case V8GPUUpscaleQuality::Enum::kAuto:
+-    case V8GPUUpscaleQuality::Enum::kQuality:
+-      return {ScaleDown(output.width, 2, 3), ScaleDown(output.height, 2, 3)};
+-    case V8GPUUpscaleQuality::Enum::kBalanced:
+-      return {ScaleDown(output.width, 58, 100), ScaleDown(output.height, 58, 100)};
+-    case V8GPUUpscaleQuality::Enum::kPerformance:
+-      return {ScaleDown(output.width, 1, 2), ScaleDown(output.height, 1, 2)};
+-  }
+-  NOTREACHED();
+-}
+-
+ GPUExtent3DDict* AsExtentDict(const wgpu::Extent2D& size) {
+   GPUExtent3DDict* dict = GPUExtent3DDict::Create();
+   dict->setWidth(size.width);
+@@ -221,11 +200,94 @@ constexpr std::array kCreationErrors = {wgpu::ErrorFilter::Validation,
+                                         wgpu::ErrorFilter::OutOfMemory,
+                                         wgpu::ErrorFilter::Internal};
+ 
+-// Waits for the answers of the error scopes around one creation. Keeps an
++// One call of createUpscaler(): warms up the vendor's library, then creates the
++// upscaler and waits for the answers of the error scopes around that. Keeps an
+ // invalid upscaler away from the page.
+ class UpscalerCreation final : public GarbageCollected<UpscalerCreation> {
+  public:
+-  explicit UpscalerCreation(GPUUpscaler* upscaler) : upscaler_(upscaler) {}
++  UpscalerCreation(GPUDevice* device,
++                   const wgpu::UpscalerDescriptor& descriptor,
++                   const String& label)
++      : device_(device), descriptor_(descriptor), label_(label) {
++    // Set again when it is used.
++    descriptor_.label = {};
++  }
++
++  void Start(ScriptPromiseResolver<GPUUpscaler>* resolver) {
++    // CreateUpscaler() runs on the thread that makes the pictures of all pages.
++    // The first start of the vendor's library takes many seconds, so it is done
++    // before, on another thread.
++    auto* callback = MakeWGPUOnceCallback(resolver->WrapCallbackInScriptScope(
++        BindOnce(&UpscalerCreation::OnWarm, WrapPersistent(this))));
++    device_->GetHandle().RequestUpscalerSupport(
++        &descriptor_, /*warmUp=*/true, wgpu::CallbackMode::AllowProcessEvents,
++        callback->UnboundCallback(), callback->AsUserdata());
++    // WebGPU guarantees that promises are resolved in finite time so we need to
++    // ensure commands are flushed.
++    device_->EnsureFlush(ToEventLoop(resolver->GetScriptState()));
++  }
++
++  void Trace(Visitor* visitor) const {
++    visitor->Trace(device_);
++    visitor->Trace(upscaler_);
++  }
++
++ private:
++  void OnWarm(ScriptPromiseResolver<GPUUpscaler>* resolver,
++              wgpu::UpscalerStatus status,
++              const wgpu::UpscalerSupport* support,
++              wgpu::StringView message) {
++    if (status == wgpu::UpscalerStatus::CallbackCancelled) {
++      resolver->RejectWithDOMException(DOMExceptionCode::kAbortError,
++                                       "Instance dropped in createUpscaler");
++      return;
++    }
++    if (status == wgpu::UpscalerStatus::Error) {
++      // Nothing was warmed up, so the creation would stop the pictures of all
++      // pages for as long as that takes.
++      resolver->RejectWithDOMException(DOMExceptionCode::kOperationError,
++                                       StringFromASCIIAndUTF8(message));
++      return;
++    }
++    // Whatever the answer is: the creation has the better error.
++    wgpu::Extent2D recommended = descriptor_.maxInputSize;
++    if (support && support->kind != wgpu::UpscalerKind::Undefined) {
++      // Not std::clamp(): a hostile page can have a minimum above the maximum.
++      recommended.width = std::min(std::max(support->recommendedInputSize.width,
++                                            descriptor_.minInputSize.width),
++                                   descriptor_.maxInputSize.width);
++      recommended.height =
++          std::min(std::max(support->recommendedInputSize.height,
++                            descriptor_.minInputSize.height),
++                   descriptor_.maxInputSize.height);
++    }
++
++    // Dawn creates upscalers synchronously in the GPU process. Error scopes
++    // around the creation are answered in order, which tells when it is done.
++    // They catch every error: like those of createRenderPipelineAsync(), errors
++    // reject the promise and do not reach the page's own scopes.
++    const wgpu::Device& dawn_device = device_->GetHandle();
++    for (wgpu::ErrorFilter filter : kCreationErrors) {
++      dawn_device.PushErrorScope(filter);
++    }
++    const std::string label = label_.Utf8();
++    if (!label.empty()) {
++      descriptor_.label = label.c_str();
++    }
++    upscaler_ = MakeGarbageCollected<GPUUpscaler>(
++        device_, dawn_device.CreateUpscaler(&descriptor_),
++        static_cast<bool>(descriptor_.denoise), recommended, label_);
++    descriptor_.label = {};
++
++    for (size_t i = 0; i < kCreationErrors.size(); ++i) {
++      auto* callback = MakeWGPUOnceCallback(resolver->WrapCallbackInScriptScope(
++          BindOnce(&UpscalerCreation::OnScopePopped, WrapPersistent(this))));
++      dawn_device.PopErrorScope(wgpu::CallbackMode::AllowProcessEvents,
++                                callback->UnboundCallback(),
++                                callback->AsUserdata());
++    }
++    device_->EnsureFlush(ToEventLoop(resolver->GetScriptState()));
++  }
+ 
+   void OnScopePopped(ScriptPromiseResolver<GPUUpscaler>* resolver,
+                      wgpu::PopErrorScopeStatus status,
+@@ -244,18 +306,60 @@ class UpscalerCreation final : public GarbageCollected<UpscalerCreation> {
+                                        message_);
+       return;
+     }
++    upscaler_->WatchKind();
++    // An upscaler may already be using the spatial fallback. Its promise must
++    // resolve even when the page waits for it before sending more GPU work.
++    device_->EnsureFlush(ToEventLoop(resolver->GetScriptState()));
+     resolver->Resolve(upscaler_);
+   }
+ 
+-  void Trace(Visitor* visitor) const { visitor->Trace(upscaler_); }
+-
+- private:
++  Member<GPUDevice> device_;
+   Member<GPUUpscaler> upscaler_;
++  wgpu::UpscalerDescriptor descriptor_;
++  const String label_;
+   String message_;
+   size_t open_scopes_ = kCreationErrors.size();
+   bool failed_ = false;
+ };
+ 
++void OnSupportAnswer(bool denoise,
++                     ScriptPromiseResolver<GPUUpscalerSupport>* resolver,
++                     wgpu::UpscalerStatus status,
++                     const wgpu::UpscalerSupport* answer,
++                     wgpu::StringView message) {
++  switch (status) {
++    case wgpu::UpscalerStatus::Success:
++      break;
++    case wgpu::UpscalerStatus::CallbackCancelled:
++      resolver->RejectWithDOMException(
++          DOMExceptionCode::kAbortError,
++          "Instance dropped in getUpscalerSupport");
++      return;
++    case wgpu::UpscalerStatus::Error:
++      resolver->RejectWithDOMException(DOMExceptionCode::kOperationError,
++                                       StringFromASCIIAndUTF8(message));
++      return;
++  }
++
++  GPUUpscalerSupport* support = GPUUpscalerSupport::Create();
++  const std::optional<V8GPUUpscalerKind> kind =
++      answer ? FromDawnEnum(answer->kind) : std::nullopt;
++  support->setSupported(kind.has_value());
++  if (kind) {
++    support->setKind(*kind);
++    support->setEffectiveMode(EffectiveMode(denoise, answer->kind));
++    support->setRecommendedInputSize(
++        AsExtentDict(answer->recommendedInputSize));
++    support->setMinInputSize(AsExtentDict(answer->minInputSize));
++    support->setMaxInputSize(AsExtentDict(answer->maxInputSize));
++    support->setInputSizeCanChange(
++        static_cast<bool>(answer->inputSizeCanChange));
++  } else {
++    support->setReason(StringFromASCIIAndUTF8(message));
++  }
++  resolver->Resolve(support);
++}
++
+ }  // anonymous namespace
+ 
+ // static
+@@ -271,48 +375,13 @@ ScriptPromise<GPUUpscaler> GPUUpscaler::Create(
+   if (!ConvertToDawn(webgpu_desc, &dawn_desc, device, exception_state)) {
+     return EmptyPromise();
+   }
+-  std::string label = webgpu_desc->label().Utf8();
+-  if (!label.empty()) {
+-    dawn_desc.label = label.c_str();
+-  }
+-
+-  wgpu::Extent2D recommended =
+-      RecommendInputSize(dawn_desc.outputSize, webgpu_desc->quality());
+-  // Not std::clamp(): a hostile page can have a minimum above the maximum.
+-  recommended.width =
+-      std::min(std::max(recommended.width, dawn_desc.minInputSize.width),
+-               dawn_desc.maxInputSize.width);
+-  recommended.height =
+-      std::min(std::max(recommended.height, dawn_desc.minInputSize.height),
+-               dawn_desc.maxInputSize.height);
+-
+-  // Dawn creates upscalers synchronously in the GPU process. Error scopes around
+-  // the creation are answered in order, which tells when it is done. They catch
+-  // every error: like those of createRenderPipelineAsync(), errors reject the
+-  // promise and do not reach the page's own scopes.
+-  const wgpu::Device& dawn_device = device->GetHandle();
+-  for (wgpu::ErrorFilter filter : kCreationErrors) {
+-    dawn_device.PushErrorScope(filter);
+-  }
+-  auto* upscaler = MakeGarbageCollected<GPUUpscaler>(
+-      device, dawn_device.CreateUpscaler(&dawn_desc),
+-      EffectiveMode(webgpu_desc->mode()), recommended, webgpu_desc->label());
+ 
+   auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<GPUUpscaler>>(
+       script_state, exception_state.GetContext());
+   auto promise = resolver->Promise();
+-  auto* creation = MakeGarbageCollected<UpscalerCreation>(upscaler);
+-  for (size_t i = 0; i < kCreationErrors.size(); ++i) {
+-    auto* callback = MakeWGPUOnceCallback(resolver->WrapCallbackInScriptScope(
+-        BindOnce(&UpscalerCreation::OnScopePopped, WrapPersistent(creation))));
+-    dawn_device.PopErrorScope(wgpu::CallbackMode::AllowProcessEvents,
+-                              callback->UnboundCallback(),
+-                              callback->AsUserdata());
+-  }
+-
+-  // WebGPU guarantees that promises are resolved in finite time so we need to
+-  // ensure commands are flushed.
+-  device->EnsureFlush(ToEventLoop(script_state));
++  MakeGarbageCollected<UpscalerCreation>(device, dawn_desc,
++                                         webgpu_desc->label())
++      ->Start(resolver);
+   return promise;
+ }
+ 
+@@ -325,29 +394,32 @@ ScriptPromise<GPUUpscalerSupport> GPUUpscaler::GetSupport(
+   DCHECK(device);
+   DCHECK(options);
+ 
+-  wgpu::Extent2D output;
+-  if (!ConvertToDawn2D(options->outputSize(), "outputSize", &output, device,
+-                       exception_state)) {
++  // Without input sizes: asks for the range.
++  wgpu::UpscalerDescriptor dawn_desc;
++  if (!ConvertToDawn2D(options->outputSize(), "outputSize",
++                       &dawn_desc.outputSize, device, exception_state)) {
+     return EmptyPromise();
+   }
+-
+-  const GPUSupportedFeatures* features = device->features();
+-  const uint32_t max_dimension = device->limits()->maxTextureDimension2D();
+-  const bool supported =
+-      features->Has(V8GPUFeatureName::Enum::kTemporalUpscale) &&
+-      (options->mode() != V8GPUUpscaleMode::Enum::kDenoise ||
+-       features->Has(V8GPUFeatureName::Enum::kTemporalDenoise)) &&
+-      std::min(output.width, output.height) >= kMinOutputDimension &&
+-      std::max(output.width, output.height) <= max_dimension;
+-
+-  GPUUpscalerSupport* support = GPUUpscalerSupport::Create();
+-  support->setSupported(supported);
+-  if (supported) {
+-    support->setEffectiveMode(EffectiveMode(options->mode()));
+-    support->setRecommendedInputSize(
+-        AsExtentDict(RecommendInputSize(output, options->quality())));
++  dawn_desc.denoise = options->mode() == V8GPUUpscaleMode::Enum::kDenoise;
++  dawn_desc.quality = AsDawnEnum(options->quality());
++  if (dawn_desc.quality == wgpu::UpscaleQuality::Auto &&
++      uint64_t{dawn_desc.outputSize.width} * dawn_desc.outputSize.height >
++          2560u * 1440u) {
++    dawn_desc.quality = wgpu::UpscaleQuality::Performance;
+   }
+-  return ToResolvedPromise<GPUUpscalerSupport>(script_state, support);
++
++  auto* resolver =
++      MakeGarbageCollected<ScriptPromiseResolver<GPUUpscalerSupport>>(
++          script_state, exception_state.GetContext());
++  auto promise = resolver->Promise();
++  // The answer comes from the GPU process, which checks everything again.
++  auto* callback = MakeWGPUOnceCallback(resolver->WrapCallbackInScriptScope(
++      BindOnce(&OnSupportAnswer, static_cast<bool>(dawn_desc.denoise))));
++  device->GetHandle().RequestUpscalerSupport(
++      &dawn_desc, /*warmUp=*/false, wgpu::CallbackMode::AllowProcessEvents,
++      callback->UnboundCallback(), callback->AsUserdata());
++  device->EnsureFlush(ToEventLoop(script_state));
++  return promise;
+ }
+ 
+ void GPUUpscaler::Encode(const wgpu::CommandEncoder& encoder,
+@@ -424,12 +496,14 @@ void GPUUpscaler::Encode(const wgpu::CommandEncoder& encoder,
+ 
+ GPUUpscaler::GPUUpscaler(GPUDevice* device,
+                          wgpu::Upscaler upscaler,
+-                         V8GPUUpscaleEffectiveMode effective_mode,
++                         bool denoise,
+                          const wgpu::Extent2D& recommended_input_size,
+                          const String& label)
+     : DawnObject<wgpu::Upscaler>(device, std::move(upscaler), label),
+-      effective_mode_(effective_mode),
+-      recommended_input_size_(recommended_input_size) {}
++      denoise_(denoise),
++      recommended_input_size_(recommended_input_size),
++      fallback_(MakeGarbageCollected<FallbackProperty>(
++          device->GetExecutionContext())) {}
+ 
+ void GPUUpscaler::destroy() {
+   GetHandle().Destroy();
+@@ -440,23 +514,57 @@ GPUExtent3DDict* GPUUpscaler::recommendedInputSize() const {
+ }
+ 
+ V8GPUUpscaleEffectiveMode GPUUpscaler::effectiveMode() const {
+-  return effective_mode_;
++  return EffectiveMode(denoise_, GetHandle().GetKind());
+ }
+ 
+ std::optional<V8GPUUpscalerKind> GPUUpscaler::kind() const {
+   // The answer of the GPU process came before those of the error scopes, so it
+-  // is there when the page gets this object.
+-  switch (GetHandle().GetKind()) {
+-    case wgpu::UpscalerKind::Learned:
+-      return V8GPUUpscalerKind(V8GPUUpscalerKind::Enum::kLearned);
+-    case wgpu::UpscalerKind::Temporal:
+-      return V8GPUUpscalerKind(V8GPUUpscalerKind::Enum::kTemporal);
+-    case wgpu::UpscalerKind::Spatial:
+-      return V8GPUUpscalerKind(V8GPUUpscalerKind::Enum::kSpatial);
+-    case wgpu::UpscalerKind::Undefined:
+-      return std::nullopt;
++  // is there when the page gets this object. OnKindChange() keeps it up to
++  // date.
++  return FromDawnEnum(GetHandle().GetKind());
++}
++
++ScriptPromise<IDLString> GPUUpscaler::fallback(ScriptState* script_state) {
++  return fallback_->Promise(script_state->World());
++}
++
++void GPUUpscaler::WatchKind() {
++  const wgpu::UpscalerKind kind = GetHandle().GetKind();
++  // The filter from the start is a fallback too. It is not what was asked for,
++  // so this is answered at once, with the reason.
++  WaitForKindChange(kind == wgpu::UpscalerKind::Spatial
++                        ? wgpu::UpscalerKind::Undefined
++                        : kind);
++}
++
++void GPUUpscaler::WaitForKindChange(wgpu::UpscalerKind known) {
++  auto* callback = MakeWGPUOnceCallback(
++      BindOnce(&GPUUpscaler::OnKindChange, WrapWeakPersistent(this)));
++  // Sent with the next commands: without any, there are no pictures either.
++  GetHandle().OnKindChange(known, wgpu::CallbackMode::AllowProcessEvents,
++                           callback->UnboundCallback(), callback->AsUserdata());
++}
++
++void GPUUpscaler::OnKindChange(wgpu::UpscalerStatus status,
++                               wgpu::UpscalerKind kind,
++                               wgpu::StringView message) {
++  if (status != wgpu::UpscalerStatus::Success) {
++    // Destroyed, or the device is gone.
++    return;
+   }
+-  NOTREACHED();
++  if (kind == wgpu::UpscalerKind::Spatial &&
++      fallback_->GetState() == FallbackProperty::kPending) {
++    const String reason = StringFromASCIIAndUTF8(message);
++    device()->AddConsoleWarning(
++        StrCat({"An upscaler was replaced by a simple filter. ", reason}));
++    fallback_->Resolve(reason);
++  }
++  WaitForKindChange(kind);
++}
++
++void GPUUpscaler::Trace(Visitor* visitor) const {
++  visitor->Trace(fallback_);
++  DawnObject<wgpu::Upscaler>::Trace(visitor);
+ }
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h
+index c33d632a73..eedb5ca137 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h
++++ b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h
+@@ -5,7 +5,9 @@
+ 
+ #include <optional>
+ 
++#include "third_party/blink/renderer/bindings/core/v8/idl_types.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise_property.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_effective_mode.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_kind.h"
+ #include "third_party/blink/renderer/modules/webgpu/dawn_object.h"
+@@ -26,10 +28,11 @@ class GPUUpscaler : public DawnObject<wgpu::Upscaler> {
+   DEFINE_WRAPPERTYPEINFO();
+ 
+  public:
+-  // Implements GPUDevice.createUpscaler(). Creation can take seconds with a
+-  // cold cache, so the promise resolves when the GPU process is done with it.
+-  // Every error rejects it with an OperationError and none goes to the error
+-  // scopes. Only a lost device still gives an upscaler, which does nothing.
++  // Implements GPUDevice.createUpscaler(). The first one of a computer can take
++  // seconds: the vendor's library is started on another thread of the GPU
++  // process, and only then the upscaler is made. Every error rejects the
++  // promise with an OperationError and none goes to the error scopes. Only a
++  // lost device still gives an upscaler, which does nothing.
+   static ScriptPromise<GPUUpscaler> Create(
+       ScriptState* script_state,
+       GPUDevice* device,
+@@ -50,7 +53,7 @@ class GPUUpscaler : public DawnObject<wgpu::Upscaler> {
+ 
+   GPUUpscaler(GPUDevice* device,
+               wgpu::Upscaler upscaler,
+-              V8GPUUpscaleEffectiveMode effective_mode,
++              bool denoise,
+               const wgpu::Extent2D& recommended_input_size,
+               const String& label);
+ 
+@@ -62,15 +65,31 @@ class GPUUpscaler : public DawnObject<wgpu::Upscaler> {
+   GPUExtent3DDict* recommendedInputSize() const;
+   V8GPUUpscaleEffectiveMode effectiveMode() const;
+   std::optional<V8GPUUpscalerKind> kind() const;
++  ScriptPromise<IDLString> fallback(ScriptState* script_state);
+   // }}} End of WebIDL binding implementation.
+ 
++  // Starts to listen to what makes the pictures. Called once, when the GPU
++  // process has created the upscaler.
++  void WatchKind();
++
++  void Trace(Visitor* visitor) const override;
++
+  private:
++  using FallbackProperty = ScriptPromiseProperty<IDLString, IDLUndefined>;
++
++  // Asks to be told when it is something else than `known`.
++  void WaitForKindChange(wgpu::UpscalerKind known);
++  void OnKindChange(wgpu::UpscalerStatus status,
++                    wgpu::UpscalerKind kind,
++                    wgpu::StringView message);
++
+   void SetLabelImpl(std::string_view value) override {
+     GetHandle().SetLabel(value);
+   }
+ 
+-  const V8GPUUpscaleEffectiveMode effective_mode_;
++  const bool denoise_;
+   const wgpu::Extent2D recommended_input_size_;
++  Member<FallbackProperty> fallback_;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl
+index 4738140905..8f0080050f 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl
++++ b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl
+@@ -1,7 +1,8 @@
+ // Copyright 2026 The Ignis Authors
+ 
+ // Temporal upscaling and denoising with the platform's upscaler:
+-// "temporal-upscale" and "temporal-denoise".
++// "temporal-upscale" and "temporal-denoise". What to pass is in Dawn's
++// docs/dawn/features/upscale/API.md.
+ 
+ enum GPUUpscaleMode {
+     "super-resolution",
+@@ -12,11 +13,12 @@ enum GPUUpscaleMode {
+ enum GPUUpscaleEffectiveMode {
+     "temporal",
+     "learned-denoise",
+-    // Reserved for a browser made fallback, never reported today.
++    // The last pictures were made by a simple filter of the browser. Never at
++    // the start with "denoise": createUpscaler() fails instead.
+     "analytical",
+ };
+ 
+-// How the pictures are made on this computer. Single frames can be simpler.
++// What made the last pictures.
+ enum GPUUpscalerKind {
+     // By a neural network of the vendor of the graphics card.
+     "learned",
+@@ -32,6 +34,8 @@ enum GPUUpscaleQuality {
+     "quality",
+     "balanced",
+     "performance",
++    // A third of the output size.
++    "ultra-performance",
+ };
+ 
+ dictionary GPUUpscalerDescriptor : GPUObjectDescriptorBase {
+@@ -68,9 +72,20 @@ dictionary GPUUpscalerSupportOptions {
+ 
+ dictionary GPUUpscalerSupport {
+     required boolean supported;
++    // Why not. Only present when not supported.
++    DOMString reason;
+     // The following are only present when supported.
+     GPUUpscaleEffectiveMode effectiveMode;
++    GPUUpscalerKind kind;
++    // Asked from the driver. Each input size from the smallest to the largest one
++    // works for an upscaler with this quality and output size.
+     GPUExtent3DDict recommendedInputSize;
++    GPUExtent3DDict minInputSize;
++    GPUExtent3DDict maxInputSize;
++    // Whether one upscaler can have all of them, from picture to picture, when it
++    // is created with these as minInputSize and maxInputSize. If not, both have to
++    // be the same size in its descriptor.
++    boolean inputSizeCanChange;
+ };
+ 
+ dictionary GPUUpscaleCamera {
+@@ -124,8 +139,15 @@ dictionary GPUUpscaleInputs {
+ 
+     GPUExtent3DDict recommendedInputSize();
+ 
++    // Both are about the last pictures and can change: some sizes cannot be done
++    // by the upscaler of the graphics card, and its driver can fail.
+     readonly attribute GPUUpscaleEffectiveMode effectiveMode;
+     // Null after the device was lost during the creation.
+     readonly attribute GPUUpscalerKind? kind;
++
++    // Resolves, with the reason, the first time that a picture was made by the
++    // simple filter instead of the upscaler of the graphics card. Never rejects,
++    // and stays pending if that doesn't happen.
++    [CallWith=ScriptState] readonly attribute Promise<DOMString> fallback;
+ };
+ GPUUpscaler includes GPUObjectBase;

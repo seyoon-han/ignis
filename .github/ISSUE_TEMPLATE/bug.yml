@@ -1,0 +1,35 @@
+name: Something is wrong
+description: The kit, the tool, the server for agents or the runtime does something it should not.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "A security hole? Please do not write it here. Use **Security → Report a vulnerability**."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Copy messages as text. Leave out keys and names.
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it too?
+      description: The shortest way you know. A small folder or a link is best.
+    validations: { required: true }
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      options: [Graphics kit, The ignis command, A built program, The runtime, The server for agents, Documentation, I do not know]
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version
+  - type: input
+    id: computer
+    attributes:
+      label: System, browser and graphics card
+      placeholder: "Windows 11, Chrome 159, Radeon RX 7800 XT"
+    validations: { required: true }

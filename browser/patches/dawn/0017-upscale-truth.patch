@@ -1,0 +1,3487 @@
+diff --git a/docs/dawn/features/upscale/API.md b/docs/dawn/features/upscale/API.md
+new file mode 100644
+index 000000000..eedef432e
+--- /dev/null
++++ b/docs/dawn/features/upscale/API.md
+@@ -0,0 +1,64 @@
++# Temporal upscaling and denoising
++
++`wgpu::FeatureName::TemporalUpscale` adds `wgpu::Upscaler`, which makes a larger picture from the last frames of a 3D scene. `wgpu::FeatureName::TemporalDenoise` adds the same for path traced frames with noise. The upscaler of the GPU's vendor does the work:
++
++| | `denoise = false` | `denoise = true` |
++|---|---|---|
++| D3D12, NVIDIA RTX | DLSS Super Resolution: `Learned` | DLSS Ray Reconstruction: `Learned` |
++| D3D12, other GPUs | FSR: `Learned` or `Temporal`, by the GPU | - |
++| Metal | MetalFX temporal scaler: `Temporal` | MetalFX denoised scaler: `Learned` |
++
++An upscaler belongs to one view and has its history. `CommandEncoder::Upscale()` is recorded outside of passes and runs in the order of the commands.
++
++## What to pass
++
++The input textures are all as large as `maxInputSize`. Only the part up to `inputSize` is read, from the top left. "Input pixels" are the pixels of `inputSize`. All textures are 2D, with one sample, one mip level and one array layer.
++
++| Input | What it is | Unit and range | Space and sign | Sky | Formats |
++|---|---|---|---|---|---|
++| `color` | The frame, jittered, before tone mapping. With the noise when denoising. | linear light with `hdr`, at least 0; without `hdr` 0 to 1 | | its color | `hdr`: RGBA16Float, RG11B10Ufloat. Otherwise RGBA8Unorm, BGRA8Unorm, RGB10A2Unorm, RGBA16Float |
++| `depth` | The depth of the projection, of the same jittered frame. Not linear. | 0 to 1 | with `depthInverted` 1 is near | the far value: 0 with `depthInverted`, else 1 | Depth32Float, R32Float |
++| `motion` | Where the surface was, minus where it is now | input pixels, or any unit that `motionScale` turns into them | screen, +x right, +y down, without the jitter of either frame | the motion of a turning camera, not 0 | RG16Float, RG32Float, RGBA16Float |
++| `jitter` | How far the projected geometry was moved in this frame | input pixels, -0.5 to 0.5 (more is an error) | screen, +x right, +y down. In clip space: `(2 x / width, -2 y / height)` | | two floats |
++| `exposure` | What the tone mapper multiplies the color by | above 0 | | | R16Float, 1 x 1 |
++| `autoExposure` | Let the vendor choose exposure | | | | bool |
++| `preExposure` | What `color` already is multiplied by | above 0 | | | float |
++| `reactiveMask` | Where the history is wrong, like particles that have no motion | 0 to 1 | | 0 | R8Unorm, R16Float |
++| `inputSize` | Active top-left part of the input textures | input pixels | | | width, height |
++| `motionScale` | Multiplies motion into input pixels | factor per axis | | | two floats |
++| `frameTimeMs` | Time since the last frame | milliseconds | | | float |
++| `reset` | A cut: the history has nothing to do with this frame | | | | bool |
++| `output` | All of it is written. Needs `StorageBinding`, and must not be an input. | like `color` | | | like `color` |
++| `diffuseAlbedo` | Denoise: reflectance of the first surface | linear, 0 to 1 | | 0.5 | RGBA8Unorm, RGBA16Float, RG11B10Ufloat, RGB10A2Unorm |
++| `specularAlbedo` | Denoise: the same for the specular part, with the Fresnel term for this view direction | linear, 0 to 1 | | 0 | the same |
++| `normalRoughness` | Denoise: normal in RGB, perceptual roughness in A (its square is the alpha of GGX) | normal: -1 to 1, length 1. Roughness: 0 to 1 | world | normal 0 | RGBA16Float |
++| `specularHitDistance` | Denoise: length of the reflected ray, from the first surface to what it hits | world units | | 65504, also for each ray that hits nothing | R16Float, R32Float |
++| `worldToView`, `viewToClip` | Denoise: the camera of this frame, **without the jitter** | world units; clip z 0 to 1 | column-major, for column vectors | | 16 floats each |
++
++* **The aspect ratio in `viewToClip` is the one of `outputSize`.** An input size is rounded to whole pixels, so its ratio is slightly different, and that costs quality.
++* `exposure`, `preExposure` and `autoExposure` are ignored by the denoiser on D3D12, with a warning. Give it the color before exposure and apply the exposure to its output.
++* The jitter has to be another one in each frame, like the Halton sequence of bases 2 and 3. For a scale of `s` use at least `8 s²` places before it starts again.
++* Sample the textures of the scene with a mip bias of `log2(inputSize / outputSize)`.
++
++## Which sizes
++
++`Device::RequestUpscalerSupport()` answers with what the vendor's library says for a mode, a quality and an output size: the recommended input size, and the smallest and the largest one. An upscaler with these two as `minInputSize` and `maxInputSize` takes each size between them in each frame, if `inputSizeCanChange` is set. The answer is per axis: the widths and the heights are independent.
++
++An input can be up to 3 times smaller than the output on each axis, rounded down: 853 x 480 works for 2560 x 1440.
++
++DLSS has gaps in what it can do: below half of the output size only some exact sizes work. With `denoise` a descriptor in a gap is an error that names the nearest size that works. Without `denoise` FSR does these sizes.
++
++With `warmUp` the request also starts the vendor's library and makes what the first upscaler like the descriptor needs, on another thread. The first start on a computer takes 15 to 35 seconds with DLSS, because its kernels are compiled for the GPU. Later starts take one to two seconds, if the driver finds its cache. `CreateUpscaler()` blocks the thread of the device for all that isn't done yet.
++
++## What really happened
++
++`Upscaler::GetKind()` tells what made the last pictures. `Spatial` is Dawn's built-in filter without a history: it is used for `denoise = false` when the vendor's upscaler cannot be made, and for single frames of any upscaler when the vendor's library fails or an input size leaves what it can do. `Upscaler::OnKindChange()` calls back, with the reason, as soon as the kind is not the one that the application knows.
++
++These mistakes give a bad picture without an error. The logging callback of the device gets a warning for each, once per upscaler:
++
++* The same `jitter` for 60 frames.
++* `exposure`, `preExposure` or `autoExposure` for a denoiser that ignores them.
++
++## Limits
++
++An upscaler can be used 8 times in one submit. An instance can have 16 requests of `RequestUpscalerSupport()` with `warmUp` at the same time and 256 without, and an upscaler 16 futures of `OnKindChange()`: extra ones are answered at once, with `Error` and with `CallbackCancelled`. One request runs at a time, and the instances take turns. On a lost device the answer is that there is no upscaler.
+diff --git a/include/dawn/native/D3D12Backend.h b/include/dawn/native/D3D12Backend.h
+index 1e7a19211..f07d984c5 100644
+--- a/include/dawn/native/D3D12Backend.h
++++ b/include/dawn/native/D3D12Backend.h
+@@ -51,6 +51,7 @@
+ #include <dxgi1_4.h>
+ #include <wrl/client.h>
+ 
++#include <functional>
+ #include <memory>
+ 
+ #include "dawn/native/D3DBackend.h"
+@@ -80,17 +81,21 @@ DAWN_NATIVE_EXPORT uint64_t SetExternalMemoryReservation(WGPUDevice device,
+                                                          MemorySegment memorySegment);
+ 
+ // Loads the upscalers of the GPU vendors for wgpu::Upscaler: NVIDIA's (nvngx_dlss.dll and
+-// nvngx_dlssd.dll), and AMD's (amd_fidelityfx_upscaler_dx12.dll), which is for all GPUs. The ones that
+-// are missing are not used. The host has to do this before its sandbox stops the process from loading
+-// libraries, and before the adapters are enumerated because the features of an adapter depend on it.
+-// `installDir` is an absolute path that only trusted code can write to. NGX puts its logs in
+-// `dataDir`, or `installDir` if it is null. Without `hasNvidiaGPU` NVIDIA's are not loaded. Upscalers
+-// can use the libraries as long as the result is alive. It is null if there is no library.
++// nvngx_dlssd.dll), and AMD's (amd_fidelityfx_upscaler_dx12.dll), which is for all GPUs. The ones
++// that are missing are not used. The host has to do this before its sandbox stops the process from
++// loading libraries, and before the adapters are enumerated because the features of an adapter
++// depend on it. `installDir` is an absolute path that only trusted code can write to. NGX puts its
++// logs in `dataDir`, or `installDir` if it is null. Without `hasNvidiaGPU` NVIDIA's are not loaded.
++// `beforeFirstStart` is called once, on any thread, before NVIDIA's start for the first time: the
++// host can put the compiled kernels there where the driver looks for them. Upscalers can use the
++// libraries as long as the result is alive. It is null if there is no library.
+ class UpscaleLibraries;
+ using UpscalePreload = std::shared_ptr<UpscaleLibraries>;
+-DAWN_NATIVE_EXPORT UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir,
+-                                                          const wchar_t* dataDir = nullptr,
+-                                                          bool hasNvidiaGPU = true);
++DAWN_NATIVE_EXPORT UpscalePreload
++PreloadUpscaleLibraries(const wchar_t* installDir,
++                        const wchar_t* dataDir = nullptr,
++                        bool hasNvidiaGPU = true,
++                        std::function<void()> beforeFirstStart = {});
+ 
+ // May be chained on SharedBufferMemoryDescriptor
+ struct DAWN_NATIVE_EXPORT SharedBufferMemoryD3D12ResourceDescriptor : wgpu::ChainedStruct {
+diff --git a/src/dawn/dawn.json b/src/dawn/dawn.json
+index 79dd5ec83..8d16c91aa 100644
+--- a/src/dawn/dawn.json
++++ b/src/dawn/dawn.json
+@@ -1625,6 +1625,17 @@
+                     {"name": "descriptor", "type": "upscaler descriptor", "annotation": "const*"}
+                 ]
+             },
++            {
++                "name": "request upscaler support",
++                "tags": ["dawn"],
++                "no autolock": true,
++                "returns": "future",
++                "args": [
++                    {"name": "descriptor", "type": "upscaler descriptor", "annotation": "const*"},
++                    {"name": "warm up", "type": "bool"},
++                    {"name": "callback info", "type": "upscaler support callback info"}
++                ]
++            },
+             {
+                 "name": "import shared buffer memory",
+                 "returns": "shared buffer memory",
+@@ -3004,7 +3015,8 @@
+             {"value": 1, "name": "native AA"},
+             {"value": 2, "name": "quality"},
+             {"value": 3, "name": "balanced"},
+-            {"value": 4, "name": "performance"}
++            {"value": 4, "name": "performance"},
++            {"value": 5, "name": "ultra performance"}
+         ]
+     },
+     "upscaler kind": {
+@@ -3017,6 +3029,60 @@
+             {"value": 3, "name": "spatial"}
+         ]
+     },
++    "upscaler status": {
++        "category": "enum",
++        "tags": ["dawn"],
++        "values": [
++            {"value": 1, "name": "success"},
++            {"value": 2, "name": "callback cancelled"},
++            {"value": 3, "name": "error"}
++        ]
++    },
++    "upscaler support": {
++        "category": "structure",
++        "tags": ["dawn"],
++        "members": [
++            {"name": "kind", "type": "upscaler kind", "default": "undefined"},
++            {"name": "recommended input size", "type": "extent 2D"},
++            {"name": "min input size", "type": "extent 2D"},
++            {"name": "max input size", "type": "extent 2D"},
++            {"name": "input size can change", "type": "bool", "default": "false"}
++        ]
++    },
++    "upscaler support callback": {
++        "category": "callback function",
++        "tags": ["dawn"],
++        "args": [
++            {"name": "status", "type": "upscaler status"},
++            {"name": "support", "type": "upscaler support", "annotation": "const*"},
++            {"name": "message", "type": "string view"}
++        ]
++    },
++    "upscaler support callback info": {
++        "category": "callback info",
++        "tags": ["dawn"],
++        "members": [
++            {"name": "mode", "type": "callback mode"},
++            {"name": "callback", "type": "upscaler support callback"}
++        ]
++    },
++    "upscaler kind change callback": {
++        "category": "callback function",
++        "tags": ["dawn"],
++        "args": [
++            {"name": "status", "type": "upscaler status"},
++            {"name": "kind", "type": "upscaler kind"},
++            {"name": "message", "type": "string view"}
++        ]
++    },
++    "upscaler kind change callback info": {
++        "category": "callback info",
++        "tags": ["dawn"],
++        "members": [
++            {"name": "mode", "type": "callback mode"},
++            {"name": "callback", "type": "upscaler kind change callback"}
++        ]
++    },
+     "upscaler": {
+         "category": "object",
+         "tags": ["dawn"],
+@@ -3033,6 +3099,14 @@
+                 "no autolock": true,
+                 "returns": "upscaler kind"
+             },
++            {
++                "name": "on kind change",
++                "returns": "future",
++                "args": [
++                    {"name": "known kind", "type": "upscaler kind"},
++                    {"name": "callback info", "type": "upscaler kind change callback info"}
++                ]
++            },
+             {
+                 "name": "destroy"
+             }
+diff --git a/src/dawn/dawn_wire.json b/src/dawn/dawn_wire.json
+index 096e2acd4..2f679a749 100644
+--- a/src/dawn/dawn_wire.json
++++ b/src/dawn/dawn_wire.json
+@@ -80,6 +80,19 @@
+             { "name": "object type", "type": "ObjectType" },
+             { "name": "object id", "type": "ObjectId" }
+         ],
++        "device request upscaler support": [
++            { "name": "device id", "type": "ObjectId", "id_type": "device" },
++            { "name": "instance id", "type": "ObjectId", "id_type": "instance" },
++            { "name": "future", "type": "future" },
++            { "name": "descriptor", "type": "upscaler descriptor", "annotation": "const*" },
++            { "name": "warm up", "type": "bool" }
++        ],
++        "upscaler on kind change": [
++            { "name": "upscaler id", "type": "ObjectId", "id_type": "upscaler" },
++            { "name": "instance id", "type": "ObjectId", "id_type": "instance" },
++            { "name": "future", "type": "future" },
++            { "name": "known kind", "type": "upscaler kind" }
++        ],
+         "upscaler query kind": [
+             { "name": "upscaler id", "type": "ObjectId", "id_type": "upscaler" }
+         ],
+@@ -159,6 +172,21 @@
+         ]
+     },
+     "return commands": {
++        "device request upscaler support callback": [
++            { "name": "instance id", "type": "ObjectId", "id_type": "instance" },
++            { "name": "future", "type": "future" },
++            { "name": "status", "type": "upscaler status" },
++            { "name": "support", "type": "upscaler support", "annotation": "const*" },
++            { "name": "message", "type": "string view" }
++        ],
++        "upscaler on kind change callback": [
++            { "name": "instance id", "type": "ObjectId", "id_type": "instance" },
++            { "name": "future", "type": "future" },
++            { "name": "upscaler", "type": "ObjectHandle", "handle_type": "upscaler" },
++            { "name": "status", "type": "upscaler status" },
++            { "name": "kind", "type": "upscaler kind" },
++            { "name": "message", "type": "string view" }
++        ],
+         "upscaler kind callback": [
+             { "name": "upscaler", "type": "ObjectHandle", "handle_type": "upscaler" },
+             { "name": "kind", "type": "upscaler kind" }
+@@ -289,6 +317,7 @@
+             "DeviceGetLostFuture",
+             "DeviceHasFeature",
+             "DevicePopErrorScope",
++            "DeviceRequestUpscalerSupport",
+             "DeviceSetLoggingCallback",
+             "InstanceGetWGSLLanguageFeatures",
+             "InstanceHasWGSLLanguageFeature",
+@@ -315,7 +344,8 @@
+             "TextureGetFormat",
+             "TextureGetUsage",
+             "TextureGetTextureBindingViewDimension",
+-            "UpscalerGetKind"
++            "UpscalerGetKind",
++            "UpscalerOnKindChange"
+         ],
+         "client_handwritten_commands": [
+             "AdapterGetInstance",
+diff --git a/src/dawn/native/CommandEncoder.cpp b/src/dawn/native/CommandEncoder.cpp
+index 0e3baf9dc..5c95e5a1b 100644
+--- a/src/dawn/native/CommandEncoder.cpp
++++ b/src/dawn/native/CommandEncoder.cpp
+@@ -2770,7 +2770,7 @@ void CommandEncoder::APIWriteBuffer(BufferBase* buffer,
+ }
+ 
+ void CommandEncoder::APIUpscale(UpscalerBase* upscaler, const UpscaleInputs* inputsOrig) {
+-    mEncodingContext.TryEncode(
++    const bool success = mEncodingContext.TryEncode(
+         this,
+         [&](CommandAllocator* allocator) -> MaybeValError {
+             if (GetDevice()->IsValidationEnabled()) {
+@@ -2825,6 +2825,10 @@ void CommandEncoder::APIUpscale(UpscalerBase* upscaler, const UpscaleInputs* inp
+             return {};
+         },
+         "encoding %s.Upscale(%s).", this, upscaler);
++    if (success) {
++        auto deviceGuard = GetDevice()->GetGuard();
++        upscaler->CheckJitter(*inputsOrig);
++    }
+ }
+ 
+ void CommandEncoder::APIWriteTimestamp(QuerySetBase* querySet, uint32_t queryIndexUntyped) {
+diff --git a/src/dawn/native/Device.cpp b/src/dawn/native/Device.cpp
+index 53712ba9c..af9599fa8 100644
+--- a/src/dawn/native/Device.cpp
++++ b/src/dawn/native/Device.cpp
+@@ -574,6 +574,7 @@ void DeviceBase::Destroy(DestroyReason reason) {
+ 
+     // Move away from the Alive state now so that the application cannot use this device anymore.
+     SetDisconnectingIfAlive();
++    *mIsDestroyedForUpscalers = true;
+ 
+     // This function may be called re-entrantly inside APITick(). Tick triggers callbacks
+     // inside which the application may destroy the device. Thus, we should be careful not
+@@ -1415,6 +1416,65 @@ UpscalerBase* DeviceBase::APICreateUpscaler(const UpscalerDescriptor* descriptor
+     }
+     return ReturnToAPI(std::move(result));
+ }
++Future DeviceBase::APIRequestUpscalerSupport(const UpscalerDescriptor* descriptorOrig,
++                                             bool warmUp,
++                                             const WGPUUpscalerSupportCallbackInfo& callbackInfo) {
++    EventManager* eventManager = GetInstance()->GetEventManager();
++    const auto answerNow = [&](wgpu::UpscalerStatus status, std::string message) {
++        Ref<UpscalerSupportEvent> event =
++            AcquireRef(new UpscalerSupportEvent(callbackInfo, /*isReady=*/true));
++        event->SetResult(status, {{}, std::move(message)});
++        return Future{eventManager->TrackEvent(std::move(event))};
++    };
++
++    UpscalerDescriptor descriptor = ApplyUpscalerDescriptorDefaults(*descriptorOrig);
++    descriptor.label = {};
++    // Something impossible is not an error here but not supported.
++    MaybeValError validation = ValidateUpscalerSupportDescriptor(this, &descriptor);
++    if (validation.IsError()) {
++        return answerNow(wgpu::UpscalerStatus::Success,
++                         std::string(validation.AcquireError()->GetMessage()));
++    }
++    static constexpr char kLost[] = "The device is lost.";
++    if (IsLost()) {
++        return answerNow(wgpu::UpscalerStatus::Success, kLost);
++    }
++    // Of the instance, because a page can have many devices.
++    std::atomic<uint32_t>& count = GetInstance()->GetUpscalerRequestCount(warmUp);
++    if (count.fetch_add(1) >= (warmUp ? kMaxUpscalerWarmUps : kMaxUpscalerQuestions)) {
++        count.fetch_sub(1);
++        return answerNow(wgpu::UpscalerStatus::Error, "Too many requests at the same time.");
++    }
++
++    Ref<UpscalerSupportEvent> event =
++        AcquireRef(new UpscalerSupportEvent(callbackInfo, /*isReady=*/false));
++    const Future future = {eventManager->TrackEvent(event)};
++    RunUpscalerTask(GetInstance(), [instance = Ref<InstanceBase>(GetInstance()), event, descriptor,
++                                    mode = static_cast<wgpu::CallbackMode>(callbackInfo.mode),
++                                    isDeviceDestroyed = mIsDestroyedForUpscalers, warmUp,
++                                    task = GetUpscalerSupportTask(descriptor, warmUp)] {
++        UpscalerSupportAnswer answer = {{}, kLost};
++        if (!*isDeviceDestroyed) {
++            answer = task();
++            ClampUpscalerSupport(descriptor, &answer.support);
++        }
++        instance->GetUpscalerRequestCount(warmUp).fetch_sub(1);
++        event->SetResult(wgpu::UpscalerStatus::Success, std::move(answer));
++        const auto setReady = [eventManager = instance->GetEventManager(), event] {
++            eventManager->SetFutureReady(event);
++        };
++        // This is the thread of the queue. The device, and what the application needs for its
++        // callback, may be going away on another one right now. So the callback is only called
++        // where the application lets the instance process its events. Callbacks of the other modes
++        // always are, and for them somebody may wait for the future without doing that.
++        if (mode == wgpu::CallbackMode::AllowSpontaneous) {
++            instance->GetCallbackTaskManager()->AddCallbackTask(setReady);
++        } else {
++            setReady();
++        }
++    });
++    return future;
++}
+ SamplerBase* DeviceBase::APICreateSampler(const SamplerDescriptor* descriptor) {
+     auto deviceGuard = UseGuardForCreateSampler();
+     Ref<SamplerBase> result;
+@@ -2359,6 +2419,12 @@ ResultOrUnknownError<Ref<UpscalerBase>> DeviceBase::CreateUpscaler(
+     return CreateUpscalerImpl(&descriptor);
+ }
+ 
++UpscalerSupportTask DeviceBase::GetUpscalerSupportTask(const UpscalerDescriptor& descriptor,
++                                                       bool warmUp) {
++    return
++        [] { return UpscalerSupportAnswer{{}, "Upscalers are not implemented on this backend."}; };
++}
++
+ ResultOrUnknownError<Ref<UpscalerBase>> DeviceBase::CreateUpscalerImpl(
+     const UpscalerDescriptor* descriptor) {
+     return DAWN_VALIDATION_ERROR("Upscalers are not implemented on this backend.");
+diff --git a/src/dawn/native/Device.h b/src/dawn/native/Device.h
+index cc7d170a0..291dd261f 100644
+--- a/src/dawn/native/Device.h
++++ b/src/dawn/native/Device.h
+@@ -29,6 +29,7 @@
+ #define SRC_DAWN_NATIVE_DEVICE_H_
+ 
+ #include <atomic>
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <shared_mutex>
+@@ -93,6 +94,8 @@ class SharedTextureMemoryBase;
+ struct CallbackTask;
+ struct InternalPipelineStore;
+ struct ShaderModuleParseResult;
++struct UpscalerSupportAnswer;
++using UpscalerSupportTask = std::function<UpscalerSupportAnswer()>;
+ 
+ enum class ValidationMode {
+     Validate,
+@@ -289,6 +292,9 @@ class DeviceBase : public ErrorSink,
+     ExternalTextureBase* APICreateExternalTexture(const ExternalTextureDescriptor* descriptor);
+     ResourceTableBase* APICreateResourceTable(const ResourceTableDescriptor* descriptor);
+     UpscalerBase* APICreateUpscaler(const UpscalerDescriptor* descriptor);
++    Future APIRequestUpscalerSupport(const UpscalerDescriptor* descriptor,
++                                     bool warmUp,
++                                     const WGPUUpscalerSupportCallbackInfo& callbackInfo);
+     SharedBufferMemoryBase* APIImportSharedBufferMemory(
+         const SharedBufferMemoryDescriptor* descriptor);
+     SharedTextureMemoryBase* APIImportSharedTextureMemory(
+@@ -557,6 +563,10 @@ class DeviceBase : public ErrorSink,
+     virtual ResultOrError<Ref<ResourceTableBase>> CreateResourceTableImpl(
+         const ResourceTableDescriptor* descriptor) = 0;
+     // Backends without an upscaler keep the default, which reports a validation error.
++    // `descriptor` is valid for ValidateUpscalerSupportDescriptor. With `warmUp` the task also does
++    // what makes the first upscaler like this take long. The frontend calls ClampUpscalerSupport.
++    virtual UpscalerSupportTask GetUpscalerSupportTask(const UpscalerDescriptor& descriptor,
++                                                       bool warmUp);
+     virtual ResultOrUnknownError<Ref<UpscalerBase>> CreateUpscalerImpl(
+         const UpscalerDescriptor* descriptor);
+     virtual ResultOrError<Ref<SamplerBase>> CreateSamplerImpl(
+@@ -718,6 +728,10 @@ class DeviceBase : public ErrorSink,
+ 
+     // Ensure `mAsyncTaskManager` is always destroyed before mWorkerTaskPool
+     std::unique_ptr<AsyncTaskManager> mAsyncTaskManager;
++    // For the tasks of the upscalers, which may outlive the device: those that didn't start yet
++    // have nothing to do any more.
++    const std::shared_ptr<std::atomic<bool>> mIsDestroyedForUpscalers =
++        std::make_shared<std::atomic<bool>>(false);
+     std::string mLabel;
+ 
+     CacheKey mDeviceCacheKey;
+diff --git a/src/dawn/native/Instance.h b/src/dawn/native/Instance.h
+index 7d5e1972c..434946243 100644
+--- a/src/dawn/native/Instance.h
++++ b/src/dawn/native/Instance.h
+@@ -29,6 +29,7 @@
+ #define SRC_DAWN_NATIVE_INSTANCE_H_
+ 
+ #include <array>
++#include <atomic>
+ #include <memory>
+ #include <mutex>
+ #include <string>
+@@ -162,6 +163,11 @@ class InstanceBase final : public ErrorSink, public RefCounted {
+     const Ref<CallbackTaskManager>& GetCallbackTaskManager() const;
+     EventManager* GetEventManager();
+ 
++    // How many requests of DeviceBase::APIRequestUpscalerSupport run, with and without a warm-up.
++    std::atomic<uint32_t>& GetUpscalerRequestCount(bool warmUp) {
++        return mUpscalerRequestCounts[warmUp];
++    }
++
+     // Get backend-independent libraries that need to be loaded dynamically.
+     const X11Functions* GetOrLoadX11Functions();
+ 
+@@ -242,6 +248,7 @@ class InstanceBase final : public ErrorSink, public RefCounted {
+ 
+     Ref<CallbackTaskManager> mCallbackTaskManager;
+     EventManager mEventManager;
++    std::array<std::atomic<uint32_t>, 2> mUpscalerRequestCounts = {};
+ 
+     struct DeprecationWarnings;
+     std::unique_ptr<DeprecationWarnings> mDeprecationWarnings;
+diff --git a/src/dawn/native/Toggles.cpp b/src/dawn/native/Toggles.cpp
+index 1312342f3..175f18d7a 100644
+--- a/src/dawn/native/Toggles.cpp
++++ b/src/dawn/native/Toggles.cpp
+@@ -311,7 +311,7 @@ static constexpr ToggleEnumAndInfoList kToggleNameAndInfoList = {{
+      {"d3d12_disable_vendor_upscalers",
+       "Make all upscalers use the built-in filter instead of the upscaler of the GPU vendor. This "
+       "toggle is for testing and to compare.",
+-      "https://github.com/gpuweb/gpuweb/issues/11088", ToggleStage::Device}},
++      "https://github.com/gpuweb/gpuweb/issues/11088", ToggleStage::Adapter}},
+     {Toggle::D3D12DisableDLSS,
+      {"d3d12_disable_dlss",
+       "Upscale on NVIDIA GPUs with the library that is used on all other ones, and don't offer the "
+diff --git a/src/dawn/native/Upscaler.cpp b/src/dawn/native/Upscaler.cpp
+index 3dbefc849..14e556a92 100644
+--- a/src/dawn/native/Upscaler.cpp
++++ b/src/dawn/native/Upscaler.cpp
+@@ -27,14 +27,24 @@
+ 
+ #include "src/dawn/native/Upscaler.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <deque>
++#include <memory>
+ #include <span>
++#include <thread>
++#include <utility>
+ 
++#include "absl/base/no_destructor.h"
+ #include "dawn/native/ObjectType_autogen.h"
+ #include "dawn/native/ValidationUtils_autogen.h"
++#include "src/dawn/common/StringViewUtils.h"
++#include "src/dawn/native/CallbackTaskManager.h"
+ #include "src/dawn/native/CommandValidation.h"
+ #include "src/dawn/native/Device.h"
++#include "src/dawn/native/EventManager.h"
++#include "src/dawn/native/Instance.h"
+ #include "src/dawn/native/Texture.h"
+ 
+ namespace dawn::native {
+@@ -127,8 +137,8 @@ UpscalerDescriptor ApplyUpscalerDescriptorDefaults(const UpscalerDescriptor& des
+     return result;
+ }
+ 
+-MaybeValError ValidateUpscalerDescriptor(const DeviceBase* device,
+-                                         const UpscalerDescriptor* descriptor) {
++MaybeValError ValidateUpscalerSupportDescriptor(const DeviceBase* device,
++                                                const UpscalerDescriptor* descriptor) {
+     DAWN_INVALID_IF(descriptor->nextInChain != nullptr, "nextInChain must be nullptr");
+     DAWN_INVALID_IF(!device->HasFeature(Feature::TemporalUpscale), "%s is not enabled.",
+                     wgpu::FeatureName::TemporalUpscale);
+@@ -148,18 +158,30 @@ MaybeValError ValidateUpscalerDescriptor(const DeviceBase* device,
+     DAWN_INVALID_IF(output.width > maxDimension || output.height > maxDimension,
+                     "outputSize (%u x %u) is larger than maxTextureDimension2D (%u).", output.width,
+                     output.height, maxDimension);
++    if (maxInput.width == 0 && maxInput.height == 0 && minInput.width == 0 &&
++        minInput.height == 0) {
++        return {};
++    }
+     DAWN_INVALID_IF(maxInput.width > output.width || maxInput.height > output.height,
+                     "maxInputSize (%u x %u) is larger than outputSize (%u x %u).", maxInput.width,
+                     maxInput.height, output.width, output.height);
+     DAWN_INVALID_IF(minInput.width > maxInput.width || minInput.height > maxInput.height,
+                     "minInputSize (%u x %u) is larger than maxInputSize (%u x %u).", minInput.width,
+                     minInput.height, maxInput.width, maxInput.height);
+-    // The output size is bounded above so this cannot overflow.
++    const Extent2D smallest = GetMinUpscaleInputSize(output);
+     DAWN_INVALID_IF(
+-        uint64_t{minInput.width} * kMaxUpscaleRatio < output.width ||
+-            uint64_t{minInput.height} * kMaxUpscaleRatio < output.height,
++        minInput.width < smallest.width || minInput.height < smallest.height,
+         "minInputSize (%u x %u) is more than %u times smaller than outputSize (%u x %u).",
+         minInput.width, minInput.height, kMaxUpscaleRatio, output.width, output.height);
++    return {};
++}
++
++MaybeValError ValidateUpscalerDescriptor(const DeviceBase* device,
++                                         const UpscalerDescriptor* descriptor) {
++    DAWN_TRY(ValidateUpscalerSupportDescriptor(device, descriptor));
++    DAWN_INVALID_IF(descriptor->maxInputSize.width == 0 || descriptor->maxInputSize.height == 0,
++                    "maxInputSize (%u x %u) is empty.", descriptor->maxInputSize.width,
++                    descriptor->maxInputSize.height);
+ 
+     if (descriptor->hdr) {
+         DAWN_TRY(ValidateUpscalerFormat("colorFormat", descriptor->colorFormat, kHdrColorFormats));
+@@ -200,6 +222,62 @@ MaybeValError ValidateUpscalerDescriptor(const DeviceBase* device,
+     return {};
+ }
+ 
++Extent2D GetMinUpscaleInputSize(const Extent2D& outputSize) {
++    return {std::max(outputSize.width / kMaxUpscaleRatio, 1u),
++            std::max(outputSize.height / kMaxUpscaleRatio, 1u)};
++}
++
++Extent2D GetDefaultUpscaleInputSize(const Extent2D& outputSize, wgpu::UpscaleQuality quality) {
++    // In thousandths, so that the sizes are the same on all compilers.
++    uint32_t scale = 0;
++    switch (quality) {
++        case wgpu::UpscaleQuality::NativeAA:
++            scale = 1000;
++            break;
++        case wgpu::UpscaleQuality::Auto:
++        case wgpu::UpscaleQuality::Quality:
++            scale = 667;
++            break;
++        case wgpu::UpscaleQuality::Balanced:
++            scale = 580;
++            break;
++        case wgpu::UpscaleQuality::Performance:
++            scale = 500;
++            break;
++        case wgpu::UpscaleQuality::UltraPerformance:
++            return GetMinUpscaleInputSize(outputSize);
++    }
++    const auto apply = [scale](uint32_t size) {
++        // At most the largest texture dimension, so this cannot overflow.
++        return std::clamp((size * scale + 500) / 1000, std::max(size / kMaxUpscaleRatio, 1u), size);
++    };
++    return {apply(outputSize.width), apply(outputSize.height)};
++}
++
++void ClampUpscalerSupport(const UpscalerDescriptor& descriptor, UpscalerSupport* support) {
++    if (support->kind == wgpu::UpscalerKind::Undefined) {
++        *support = {};
++        return;
++    }
++    const Extent2D smallest = GetMinUpscaleInputSize(descriptor.outputSize);
++    const auto clamp = [](uint32_t low, uint32_t high, uint32_t* min, uint32_t* max,
++                          uint32_t* recommended) {
++        *min = std::max(*min, low);
++        *max = std::min(*max, high);
++        if (*min > *max) {
++            return false;
++        }
++        *recommended = std::clamp(*recommended, *min, *max);
++        return true;
++    };
++    if (!clamp(smallest.width, descriptor.outputSize.width, &support->minInputSize.width,
++               &support->maxInputSize.width, &support->recommendedInputSize.width) ||
++        !clamp(smallest.height, descriptor.outputSize.height, &support->minInputSize.height,
++               &support->maxInputSize.height, &support->recommendedInputSize.height)) {
++        *support = {};
++    }
++}
++
+ UpscaleInputs ApplyUpscaleInputsDefaults(const UpscalerBase* upscaler,
+                                          const UpscaleInputs& inputs) {
+     UpscaleInputs result = inputs;
+@@ -294,6 +372,116 @@ MaybeValError ValidateUpscaleInputs(const DeviceBase* device,
+     return {};
+ }
+ 
++void RunUpscalerTask(const InstanceBase* instance, std::function<void()> task) {
++    using Tasks = std::deque<std::function<void()>>;
++    struct Queue {
++        // The first one has the next turn. None is empty.
++        std::deque<std::pair<const InstanceBase*, Tasks>> instances;
++        bool hasThread = false;
++    };
++    static absl::NoDestructor<MutexProtected<Queue>> sQueue;
++    const bool needsThread = sQueue->Use([&](auto queue) {
++        auto it = std::ranges::find(queue->instances, instance,
++                                    [](const auto& entry) { return entry.first; });
++        if (it == queue->instances.end()) {
++            it = queue->instances.insert(it, {instance, Tasks()});
++        }
++        it->second.push_back(std::move(task));
++        return !std::exchange(queue->hasThread, true);
++    });
++    if (!needsThread) {
++        return;
++    }
++    // Not a thread of the platform: its pools wait for their tasks when they are destroyed.
++    std::thread([] {
++        // Taken out, so that what the task holds isn't destroyed under the lock.
++        while (std::function<void()> next = sQueue->Use([](auto queue) -> std::function<void()> {
++            if (queue->instances.empty()) {
++                queue->hasThread = false;
++                return nullptr;
++            }
++            auto [turn, tasks] = std::move(queue->instances.front());
++            queue->instances.pop_front();
++            std::function<void()> first = std::move(tasks.front());
++            tasks.pop_front();
++            if (!tasks.empty()) {
++                queue->instances.emplace_back(turn, std::move(tasks));
++            }
++            return first;
++        })) {
++            next();
++        }
++    }).detach();
++}
++
++UpscalerSupportEvent::UpscalerSupportEvent(const WGPUUpscalerSupportCallbackInfo& callbackInfo,
++                                           bool isReady)
++    : TrackedEvent(static_cast<wgpu::CallbackMode>(callbackInfo.mode), isReady),
++      mCallback(callbackInfo.callback),
++      mUserdata1(callbackInfo.userdata1),
++      mUserdata2(callbackInfo.userdata2) {}
++
++UpscalerSupportEvent::~UpscalerSupportEvent() {
++    EnsureComplete(EventCompletionType::Shutdown);
++}
++
++void UpscalerSupportEvent::SetResult(wgpu::UpscalerStatus status, UpscalerSupportAnswer answer) {
++    mStatus = status;
++    mAnswer = std::move(answer);
++}
++
++void UpscalerSupportEvent::Complete(EventCompletionType completionType) {
++    if (completionType == EventCompletionType::Shutdown) {
++        SetResult(wgpu::UpscalerStatus::CallbackCancelled, {});
++    }
++    void* userdata1 = mUserdata1.ExtractAsDangling();
++    void* userdata2 = mUserdata2.ExtractAsDangling();
++    if (mCallback != nullptr) {
++        mCallback(ToAPI(mStatus), ToAPI(&mAnswer.support), ToOutputStringView(mAnswer.message),
++                  userdata1, userdata2);
++    }
++}
++
++// The future of UpscalerBase::APIOnKindChange. It may never be ready, so it doesn't keep the
++// instance from being idle.
++class UpscalerBase::KindChangeEvent final : public EventManager::TrackedEvent {
++  public:
++    explicit KindChangeEvent(const WGPUUpscalerKindChangeCallbackInfo& callbackInfo)
++        : TrackedEvent(static_cast<wgpu::CallbackMode>(callbackInfo.mode), NonProgressing{}),
++          mCallback(callbackInfo.callback),
++          mUserdata1(callbackInfo.userdata1),
++          mUserdata2(callbackInfo.userdata2) {}
++
++    ~KindChangeEvent() override { EnsureComplete(EventCompletionType::Shutdown); }
++
++    // Must be called before the future is made ready.
++    void SetResult(wgpu::UpscalerStatus status, wgpu::UpscalerKind kind, std::string message) {
++        mStatus = status;
++        mKind = kind;
++        mMessage = std::move(message);
++    }
++
++  private:
++    void Complete(EventCompletionType completionType) override {
++        if (completionType == EventCompletionType::Shutdown) {
++            SetResult(wgpu::UpscalerStatus::CallbackCancelled, wgpu::UpscalerKind::Undefined, "");
++        }
++        void* userdata1 = mUserdata1.ExtractAsDangling();
++        void* userdata2 = mUserdata2.ExtractAsDangling();
++        if (mCallback != nullptr) {
++            mCallback(ToAPI(mStatus), ToAPI(mKind), ToOutputStringView(mMessage), userdata1,
++                      userdata2);
++        }
++    }
++
++    WGPUUpscalerKindChangeCallback mCallback;
++    raw_ptr<void> mUserdata1;
++    raw_ptr<void> mUserdata2;
++    wgpu::UpscalerStatus mStatus = wgpu::UpscalerStatus::CallbackCancelled;
++    wgpu::UpscalerKind mKind = wgpu::UpscalerKind::Undefined;
++    std::string mMessage;
++};
++
+ UpscalerBase::UpscalerBase(DeviceBase* device, const UpscalerDescriptor* descriptor)
+     : ApiObjectBase(device, descriptor->label), mDescriptor(*descriptor) {
+     mDescriptor.nextInChain = nullptr;
+@@ -308,7 +496,24 @@ UpscalerBase::UpscalerBase(DeviceBase* device,
+ 
+ UpscalerBase::~UpscalerBase() = default;
+ 
+-void UpscalerBase::DestroyImpl(DestroyReason reason) {}
++void UpscalerBase::DestroyImpl(DestroyReason reason) {
++    std::vector<Ref<KindChangeEvent>> events;
++    mKindState.Use([&](auto state) {
++        state->isDestroyed = true;
++        events.swap(state->events);
++    });
++    for (Ref<KindChangeEvent>& event : events) {
++        // It has no result, which means cancelled.
++        SetFutureReadyLater(std::move(event));
++    }
++}
++
++void UpscalerBase::SetFutureReadyLater(Ref<KindChangeEvent> event) {
++    // The device may be locked now, and the callback may use it.
++    EventManager* eventManager = GetDevice()->GetInstance()->GetEventManager();
++    GetDevice()->GetCallbackTaskManager()->AddCallbackTask(
++        [eventManager, event = std::move(event)] { eventManager->SetFutureReady(event); });
++}
+ 
+ // static
+ Ref<UpscalerBase> UpscalerBase::MakeError(DeviceBase* device,
+@@ -331,8 +536,42 @@ MaybeValError UpscalerBase::ValidateCanUseInSubmitNow() const {
+     return {};
+ }
+ 
+-void UpscalerBase::SetKind(wgpu::UpscalerKind kind) {
+-    mKind = kind;
++void UpscalerBase::SetKind(wgpu::UpscalerKind kind, std::string_view reason) {
++    if (mKind == kind) {
++        return;
++    }
++    std::vector<Ref<KindChangeEvent>> events;
++    mKindState.Use([&](auto state) {
++        mKind = kind;
++        state->reason = reason;
++        events.swap(state->events);
++    });
++    for (Ref<KindChangeEvent>& event : events) {
++        event->SetResult(wgpu::UpscalerStatus::Success, kind, std::string(reason));
++        SetFutureReadyLater(std::move(event));
++    }
++}
++
++void UpscalerBase::WarnOnce(Warning warning, std::string_view message) {
++    const uint32_t bit = static_cast<uint32_t>(warning);
++    if ((mWarnings.fetch_or(bit) & bit) == 0) {
++        GetDevice()->EmitLog(wgpu::LoggingType::Warning, message);
++    }
++}
++
++void UpscalerBase::CheckJitter(const UpscaleInputs& inputs) {
++    constexpr uint32_t kFrames = 60;
++    const bool isSame =
++        !inputs.reset && inputs.jitterX == mLastJitterX && inputs.jitterY == mLastJitterY;
++    mFramesWithSameJitter = isSame ? mFramesWithSameJitter + 1 : 1;
++    mLastJitterX = inputs.jitterX;
++    mLastJitterY = inputs.jitterY;
++    if (mFramesWithSameJitter == kFrames) {
++        WarnOnce(Warning::Jitter,
++                 "An upscaler got the same jitter for 60 pictures. Shift the projection by another "
++                 "part of a pixel in each picture and pass the same shift as `jitter`, or the "
++                 "output has no more detail than the input.");
++    }
+ }
+ 
+ void UpscalerBase::APIDestroy() {
+@@ -343,4 +582,26 @@ wgpu::UpscalerKind UpscalerBase::APIGetKind() const {
+     return mKind;
+ }
+ 
++Future UpscalerBase::APIOnKindChange(wgpu::UpscalerKind knownKind,
++                                     const WGPUUpscalerKindChangeCallbackInfo& callbackInfo) {
++    Ref<KindChangeEvent> event = AcquireRef(new KindChangeEvent(callbackInfo));
++    EventManager* eventManager = GetDevice()->GetInstance()->GetEventManager();
++    const FutureID futureID = eventManager->TrackEvent(event);
++
++    mKindState.Use([&](auto state) {
++        const wgpu::UpscalerKind kind = mKind;
++        if (!IsError() && !state->isDestroyed && kind != knownKind) {
++            event->SetResult(wgpu::UpscalerStatus::Success, kind, state->reason);
++        } else if (!IsError() && !state->isDestroyed &&
++                   state->events.size() < kMaxUpscalerKindChangeEvents) {
++            state->events.push_back(std::move(event));
++        }
++    });
++    // Still here: answered now. It is cancelled if it has no result.
++    if (event != nullptr) {
++        SetFutureReadyLater(std::move(event));
++    }
++    return {futureID};
++}
++
+ }  // namespace dawn::native
+diff --git a/src/dawn/native/Upscaler.h b/src/dawn/native/Upscaler.h
+index a87b46f55..07f455f90 100644
+--- a/src/dawn/native/Upscaler.h
++++ b/src/dawn/native/Upscaler.h
+@@ -28,7 +28,18 @@
+ #ifndef SRC_DAWN_NATIVE_UPSCALER_H_
+ #define SRC_DAWN_NATIVE_UPSCALER_H_
+ 
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "partition_alloc/pointers/raw_ptr.h"
++#include "src/dawn/common/MutexProtected.h"
+ #include "src/dawn/native/Error.h"
++#include "src/dawn/native/EventManager.h"
+ #include "src/dawn/native/Forward.h"
+ #include "src/dawn/native/ObjectBase.h"
+ #include "src/dawn/native/UsageValidationMode.h"
+@@ -40,8 +51,15 @@ namespace dawn::native {
+ // created, never when it is used.
+ // - The platform upscalers abort or fail on tiny outputs.
+ inline constexpr uint32_t kMinUpscalerOutputDimension = 32;
+-// - Largest output / input ratio, on each axis.
++// - Largest output / input ratio, on each axis. The input of a third may be rounded down, as in
++//   853 x 480 for 2560 x 1440.
+ inline constexpr uint32_t kMaxUpscaleRatio = 3;
++// - Requests for the support of upscalers that an instance can have at the same time, with and
++//   without a warm-up. Those without are fast, and a menu may ask for all that there is.
++inline constexpr uint32_t kMaxUpscalerWarmUps = 16;
++inline constexpr uint32_t kMaxUpscalerQuestions = 256;
++// - Futures of OnKindChange that one upscaler can have at the same time.
++inline constexpr size_t kMaxUpscalerKindChangeEvents = 16;
+ // - Uses of one upscaler in one submit. A frame needs one. MTLFXTemporalScaler (macOS 27.0) hangs
+ //   the GPU when a command buffer has more than about 20 of them.
+ inline constexpr uint32_t kMaxUpscalesPerSubmit = 8;
+@@ -49,6 +67,51 @@ inline constexpr uint32_t kMaxUpscalesPerSubmit = 8;
+ UpscalerDescriptor ApplyUpscalerDescriptorDefaults(const UpscalerDescriptor& descriptor);
+ MaybeValError ValidateUpscalerDescriptor(const DeviceBase* device,
+                                          const UpscalerDescriptor* descriptor);
++// The same for DeviceBase::APIRequestUpscalerSupport: formats are not needed, nor is maxInputSize.
++MaybeValError ValidateUpscalerSupportDescriptor(const DeviceBase* device,
++                                                const UpscalerDescriptor* descriptor);
++
++// What the vendors recommend for a quality when they don't say it themselves. Never smaller than
++// what kMaxUpscaleRatio allows.
++Extent2D GetDefaultUpscaleInputSize(const Extent2D& outputSize, wgpu::UpscaleQuality quality);
++Extent2D GetMinUpscaleInputSize(const Extent2D& outputSize);
++// Finishes the answer of a backend: keeps the range inside of what the frontend accepts and what
++// the descriptor asked for. With an empty range the kind becomes Undefined.
++void ClampUpscalerSupport(const UpscalerDescriptor& descriptor, UpscalerSupport* support);
++
++// The answer to DeviceBase::APIRequestUpscalerSupport.
++struct UpscalerSupportAnswer {
++    UpscalerSupport support = {};
++    // Why there is no support, or that the warm-up failed, for developers.
++    std::string message;
++};
++// Takes up to seconds, runs on another thread and may outlive the device: it must not use it.
++using UpscalerSupportTask = std::function<UpscalerSupportAnswer()>;
++
++// Runs `task` on another thread, after the earlier ones of this instance. The process has one
++// thread for all, and the instances take turns: each page has its own. Unlike an AsyncTask no
++// device waits for it when it is destroyed: the first start of a vendor's library can take more
++// than ten seconds. So a callback of the application must not be called in `task`, only in a task
++// of the instance's CallbackTaskManager. `task` must keep alive what it uses, and the instance.
++void RunUpscalerTask(const InstanceBase* instance, std::function<void()> task);
++
++class UpscalerSupportEvent final : public EventManager::TrackedEvent {
++  public:
++    UpscalerSupportEvent(const WGPUUpscalerSupportCallbackInfo& callbackInfo, bool isReady);
++    ~UpscalerSupportEvent() override;
++
++    // Must be called before the future is made ready.
++    void SetResult(wgpu::UpscalerStatus status, UpscalerSupportAnswer answer);
++
++  private:
++    void Complete(EventCompletionType completionType) override;
++
++    WGPUUpscalerSupportCallback mCallback;
++    raw_ptr<void> mUserdata1;
++    raw_ptr<void> mUserdata2;
++    wgpu::UpscalerStatus mStatus = wgpu::UpscalerStatus::Error;
++    UpscalerSupportAnswer mAnswer;
++};
+ 
+ UpscaleInputs ApplyUpscaleInputsDefaults(const UpscalerBase* upscaler, const UpscaleInputs& inputs);
+ // `upscaler` must already have been validated to belong to `device` and not be an error.
+@@ -71,11 +134,16 @@ class UpscalerBase : public ApiObjectBase {
+ 
+     MaybeValError ValidateCanUseInSubmitNow() const;
+ 
++    // Warns once if the jitter stays the same. Needs the lock of the device.
++    void CheckJitter(const UpscaleInputs& inputs);
++
+     // Dawn API
+     void APIDestroy();
+-    // How the output is made. Doesn't change, but a backend may do single frames in a simpler way.
+-    // Undefined for errors.
++    // What made the last submitted output, or what will make the first one. Undefined for errors.
+     wgpu::UpscalerKind APIGetKind() const;
++    // The future is ready as soon as the kind is not `knownKind`.
++    Future APIOnKindChange(wgpu::UpscalerKind knownKind,
++                           const WGPUUpscalerKindChangeCallbackInfo& callbackInfo);
+ 
+   protected:
+     UpscalerBase(DeviceBase* device, const UpscalerDescriptor* descriptor);
+@@ -86,12 +154,35 @@ class UpscalerBase : public ApiObjectBase {
+ 
+     void DestroyImpl(DestroyReason reason) override;
+ 
+-    // Must be called by the backends when they create the upscaler.
+-    void SetKind(wgpu::UpscalerKind kind);
++    // Must be called by the backends when they create the upscaler, and for each output that they
++    // make. `reason` is for developers and is used when the kind changes.
++    void SetKind(wgpu::UpscalerKind kind, std::string_view reason = {});
++    // Shows a warning to the developer the first time that it is called with this bit.
++    enum class Warning : uint32_t {
++        Jitter = 1,
++        Exposure = 2,
++    };
++    void WarnOnce(Warning warning, std::string_view message);
+ 
+   private:
++    class KindChangeEvent;
++    void SetFutureReadyLater(Ref<KindChangeEvent> event);
++
+     UpscalerDescriptor mDescriptor;
+-    wgpu::UpscalerKind mKind = wgpu::UpscalerKind::Undefined;
++    std::atomic<wgpu::UpscalerKind> mKind = wgpu::UpscalerKind::Undefined;
++    std::atomic<uint32_t> mWarnings = 0;
++
++    struct KindState {
++        std::string reason;
++        std::vector<Ref<KindChangeEvent>> events;
++        bool isDestroyed = false;
++    };
++    MutexProtected<KindState> mKindState;
++
++    // The rest is protected by the lock of the device.
++    uint32_t mFramesWithSameJitter = 0;
++    float mLastJitterX = 0.0f;
++    float mLastJitterY = 0.0f;
+ };
+ 
+ }  // namespace dawn::native
+diff --git a/src/dawn/native/d3d12/DeviceD3D12.cpp b/src/dawn/native/d3d12/DeviceD3D12.cpp
+index 33e119955..cc19d8ce6 100644
+--- a/src/dawn/native/d3d12/DeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/DeviceD3D12.cpp
+@@ -222,22 +222,23 @@ MaybeError Device::Initialize(const UnpackedPtr<DeviceDescriptor>& descriptor) {
+ 
+     SetLabelImpl();
+ 
+-    // Starting NGX takes seconds, and FSR one second. Do it now on another thread, so that the first
+-    // upscaler has less to wait for.
++    // Starting NGX takes a second, and more than ten the first time on a computer. FSR takes one
++    // second. Do it now on another thread, so that the first upscaler has less to wait for. The
++    // device can be destroyed meanwhile, without waiting for it.
+     if (HasFeature(Feature::TemporalUpscale) &&
+         !IsToggleEnabled(Toggle::D3D12DisableVendorUpscalers)) {
+-        PhysicalDevice* physicalDevice = ToBackend(GetPhysicalDevice());
++        Ref<PhysicalDevice> physicalDevice = ToBackend(GetPhysicalDevice());
++        Ref<InstanceBase> instance = GetInstance();
+         const NGXSupport support = IsToggleEnabled(Toggle::D3D12DisableDLSS)
+                                        ? NGXSupport{}
+                                        : physicalDevice->GetNGXSupport();
+-        // The device waits for its tasks before it drops the physical device.
+         if (support.upscale || support.denoise) {
+-            GetAsyncTaskManager()->PostTask<AsyncTask>(
+-                [physicalDevice] { physicalDevice->GetOrStartNGXRuntime(); });
++            RunUpscalerTask(instance.Get(),
++                            [instance, physicalDevice] { physicalDevice->GetOrStartNGXRuntime(); });
+         }
+-        if (!support.upscale && HasFSR(physicalDevice)) {
+-            GetAsyncTaskManager()->PostTask<AsyncTask>(
+-                [physicalDevice] { WarmUpFSR(physicalDevice); });
++        if (!support.upscale && HasFSR(physicalDevice.Get())) {
++            RunUpscalerTask(instance.Get(),
++                            [instance, physicalDevice] { WarmUpFSR(physicalDevice.Get()); });
+         }
+     }
+ 
+@@ -481,6 +482,10 @@ ResultOrError<Ref<ResourceTableBase>> Device::CreateResourceTableImpl(
+     const ResourceTableDescriptor* descriptor) {
+     return ResourceTable::Create(this, descriptor);
+ }
++UpscalerSupportTask Device::GetUpscalerSupportTask(const UpscalerDescriptor& descriptor,
++                                                   bool warmUp) {
++    return Upscaler::GetSupportTask(this, descriptor, warmUp);
++}
+ ResultOrUnknownError<Ref<UpscalerBase>> Device::CreateUpscalerImpl(
+     const UpscalerDescriptor* descriptor) {
+     return Upscaler::Create(this, descriptor);
+diff --git a/src/dawn/native/d3d12/DeviceD3D12.h b/src/dawn/native/d3d12/DeviceD3D12.h
+index 9fbc93392..17cf0619c 100644
+--- a/src/dawn/native/d3d12/DeviceD3D12.h
++++ b/src/dawn/native/d3d12/DeviceD3D12.h
+@@ -226,6 +226,8 @@ class Device final : public d3d::Device {
+         const QuerySetDescriptor* descriptor) override;
+     ResultOrError<Ref<ResourceTableBase>> CreateResourceTableImpl(
+         const ResourceTableDescriptor* descriptor) override;
++    UpscalerSupportTask GetUpscalerSupportTask(const UpscalerDescriptor& descriptor,
++                                               bool warmUp) override;
+     ResultOrUnknownError<Ref<UpscalerBase>> CreateUpscalerImpl(
+         const UpscalerDescriptor* descriptor) override;
+     ResultOrError<Ref<SamplerBase>> CreateSamplerImpl(const SamplerDescriptor* descriptor) override;
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+index 6212fd755..db81ec9c5 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+@@ -572,7 +572,8 @@ FeatureValidationResult PhysicalDevice::ValidateFeatureSupportedWithTogglesImpl(
+         }
+         // Not reached without the toggle AllowUnsafeAPIs, see InitializeSupportedFeaturesImpl.
+         case wgpu::FeatureName::TemporalDenoise:
+-            if (toggles.IsEnabled(Toggle::D3D12DisableDLSS) || !GetNGXSupport().denoise) {
++            if (toggles.IsEnabled(Toggle::D3D12DisableVendorUpscalers) ||
++                toggles.IsEnabled(Toggle::D3D12DisableDLSS) || !GetNGXSupport().denoise) {
+                 return FeatureValidationResult(
+                     absl::StrFormat("There is no denoiser for feature %s.", feature));
+             }
+diff --git a/src/dawn/native/d3d12/UpscaleFSRD3D12.cpp b/src/dawn/native/d3d12/UpscaleFSRD3D12.cpp
+index 8cd92dc91..0a3bbd7f4 100644
+--- a/src/dawn/native/d3d12/UpscaleFSRD3D12.cpp
++++ b/src/dawn/native/d3d12/UpscaleFSRD3D12.cpp
+@@ -34,7 +34,8 @@
+ #include <utility>
+ 
+ #include "absl/base/no_destructor.h"
+-#include "absl/container/flat_hash_set.h"
++#include "absl/container/flat_hash_map.h"
++#include "src/dawn/common/GPUInfo.h"
+ #include "src/dawn/native/Commands.h"
+ #include "src/dawn/native/d3d12/CommandRecordingContext.h"
+ #include "src/dawn/native/d3d12/DeviceD3D12.h"
+@@ -76,8 +77,10 @@ struct GlobalState {
+     uint32_t liveContexts = 0;
+     // The library threw an exception, see Call().
+     bool isBroken = false;
+-    // LUIDs of the adapters.
+-    absl::flat_hash_set<uint64_t> warmedUp;
++    // Held while an adapter is warmed up, and protects the next member. Taken before `mutex`.
++    std::mutex warmUpMutex;
++    // What FSR is on each adapter, by its LUID. Undefined if no context could be made.
++    absl::flat_hash_map<uint64_t, wgpu::UpscalerKind> kinds;
+ };
+ 
+ GlobalState& GetGlobalState() {
+@@ -302,6 +305,38 @@ class FSRContext final : public UpscaleObject {
+     bool mUsesReactiveMask = false;
+ };
+ 
++wgpu::UpscalerKind GetContextKind(const FSRContext& context) {
++    return context.IsLearned() ? wgpu::UpscalerKind::Learned : wgpu::UpscalerKind::Temporal;
++}
++
++// Returns the kind of the contexts on this GPU, or Undefined if there cannot be any. The first call
++// for a GPU takes a second.
++wgpu::UpscalerKind GetOrWarmUpKind(const PhysicalDevice* physicalDevice) {
++    DXGI_ADAPTER_DESC adapterDesc = {};
++    if (FAILED(physicalDevice->GetHardwareAdapter()->GetDesc(&adapterDesc))) {
++        return wgpu::UpscalerKind::Undefined;
++    }
++    const LUID& luid = adapterDesc.AdapterLuid;
++    const uint64_t key =
++        (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) | luid.LowPart;
++    GlobalState& state = GetGlobalState();
++    std::lock_guard<std::mutex> lock(state.warmUpMutex);
++    if (auto it = state.kinds.find(key); it != state.kinds.end()) {
++        return it->second;
++    }
++    UpscalerDescriptor desc = {};
++    desc.maxInputSize = {64, 64};
++    desc.minInputSize = {64, 64};
++    desc.outputSize = {128, 128};
++    desc.hdr = true;
++    // Deleted right away. Nothing was recorded with it.
++    ComPtr<FSRContext> context = FSRContext::Create(physicalDevice, desc);
++    const wgpu::UpscalerKind kind =
++        context != nullptr ? GetContextKind(*context.Get()) : wgpu::UpscalerKind::Undefined;
++    state.kinds[key] = kind;
++    return kind;
++}
++
+ struct Camera {
+     float nearPlane;
+     float farPlane;
+@@ -336,9 +371,7 @@ class FSRUpscaleEngine final : public UpscaleEngine {
+ 
+     ~FSRUpscaleEngine() override { DropContext(); }
+ 
+-    wgpu::UpscalerKind GetKind() const override {
+-        return mContext->IsLearned() ? wgpu::UpscalerKind::Learned : wgpu::UpscalerKind::Temporal;
+-    }
++    wgpu::UpscalerKind GetKind() const override { return mKind; }
+ 
+     bool HandlesReactiveMask() const override { return mHandlesReactiveMask; }
+ 
+@@ -381,6 +414,7 @@ class FSRUpscaleEngine final : public UpscaleEngine {
+ 
+         if (!mContext->Dispatch(desc)) {
+             // What it refuses once it would refuse again.
++            mFailure = "The GPU's library refused a picture.";
+             DropContext();
+             return false;
+         }
+@@ -416,6 +450,7 @@ class FSRUpscaleEngine final : public UpscaleEngine {
+     ComPtr<FSRContext> mContext;
+     const UpscalerDescriptor mDesc;
+     const bool mHandlesReactiveMask = mContext->UsesReactiveMask();
++    const wgpu::UpscalerKind mKind = GetContextKind(*mContext.Get());
+     std::deque<ExecutionSerial> mUnfinishedDispatches;
+     bool mHasHistory = false;
+ };
+@@ -423,8 +458,9 @@ class FSRUpscaleEngine final : public UpscaleEngine {
+ }  // namespace
+ 
+ bool HasFSR(const PhysicalDevice* physicalDevice) {
+-    // FSR 3.1.6 crashes in its first dispatch on WARP.
+-    if (physicalDevice->GetAdapterType() == wgpu::AdapterType::CPU) {
++    // FSR 3.1.6 crashes in its first dispatch on WARP, which some servers don't call software.
++    if (physicalDevice->GetAdapterType() == wgpu::AdapterType::CPU ||
++        gpu_info::IsMicrosoftWARP(physicalDevice->GetVendorId(), physicalDevice->GetDeviceId())) {
+         return false;
+     }
+     UpscalePreload libraries = GetUpscaleLibraries();
+@@ -432,27 +468,71 @@ bool HasFSR(const PhysicalDevice* physicalDevice) {
+ }
+ 
+ void WarmUpFSR(const PhysicalDevice* physicalDevice) {
+-    DXGI_ADAPTER_DESC adapterDesc = {};
+-    if (FAILED(physicalDevice->GetHardwareAdapter()->GetDesc(&adapterDesc))) {
+-        return;
++    GetOrWarmUpKind(physicalDevice);
++}
++
++bool GetFSRUpscalerSupport(const PhysicalDevice* physicalDevice,
++                           const UpscalerDescriptor& descriptor,
++                           UpscalerSupportAnswer* answer) {
++    if (descriptor.denoise || descriptor.outputSize.width > kMaxOutputDimension ||
++        descriptor.outputSize.height > kMaxOutputDimension || !HasFSR(physicalDevice)) {
++        return false;
+     }
+-    {
+-        GlobalState& state = GetGlobalState();
+-        std::lock_guard<std::mutex> lock(state.mutex);
+-        const LUID& luid = adapterDesc.AdapterLuid;
+-        const uint64_t key =
+-            (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) | luid.LowPart;
+-        if (!state.warmedUp.insert(key).second) {
+-            return;
+-        }
++    const wgpu::UpscalerKind kind = GetOrWarmUpKind(physicalDevice);
++    if (kind == wgpu::UpscalerKind::Undefined) {
++        return false;
+     }
+-    UpscalerDescriptor desc = {};
+-    desc.maxInputSize = {64, 64};
+-    desc.minInputSize = {64, 64};
+-    desc.outputSize = {128, 128};
+-    desc.hdr = true;
+-    // Deleted right away. Nothing was recorded with it.
+-    FSRContext::Create(physicalDevice, desc);
++
++    ffxQueryDescUpscaleGetRenderResolutionFromQualityMode query = {};
++    query.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE;
++    query.displayWidth = descriptor.outputSize.width;
++    query.displayHeight = descriptor.outputSize.height;
++    switch (descriptor.quality) {
++        case wgpu::UpscaleQuality::NativeAA:
++            query.qualityMode = FFX_UPSCALE_QUALITY_MODE_NATIVEAA;
++            break;
++        case wgpu::UpscaleQuality::Auto:
++        case wgpu::UpscaleQuality::Quality:
++            query.qualityMode = FFX_UPSCALE_QUALITY_MODE_QUALITY;
++            break;
++        case wgpu::UpscaleQuality::Balanced:
++            query.qualityMode = FFX_UPSCALE_QUALITY_MODE_BALANCED;
++            break;
++        case wgpu::UpscaleQuality::Performance:
++            query.qualityMode = FFX_UPSCALE_QUALITY_MODE_PERFORMANCE;
++            break;
++        case wgpu::UpscaleQuality::UltraPerformance:
++            query.qualityMode = FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE;
++            break;
++    }
++    UpscalePreload libraries = GetUpscaleLibraries();
++    FSRFunctions functions;
++    if (libraries == nullptr || !GetFunctions(*libraries, &functions)) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++    const auto getSize = [&](uint32_t quality, Extent2D* size) {
++        query.qualityMode = quality;
++        query.pOutRenderWidth = &size->width;
++        query.pOutRenderHeight = &size->height;
++        return Call("tell its input size", functions.query, static_cast<ffxContext*>(nullptr),
++                    &query.header) == FFX_API_RETURN_OK &&
++               size->width != 0 && size->height != 0;
++    };
++    Extent2D recommended = {};
++    Extent2D min = {};
++    Extent2D max = {};
++    if (!getSize(query.qualityMode, &recommended) ||
++        !getSize(FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE, &min) ||
++        !getSize(FFX_UPSCALE_QUALITY_MODE_NATIVEAA, &max)) {
++        return false;
++    }
++    answer->support.kind = kind;
++    answer->support.recommendedInputSize = recommended;
++    answer->support.minInputSize = min;
++    answer->support.maxInputSize = max;
++    answer->support.inputSizeCanChange = true;
++    return true;
+ }
+ 
+ std::unique_ptr<UpscaleEngine> CreateFSRUpscaleEngine(Device* device,
+@@ -462,6 +542,12 @@ std::unique_ptr<UpscaleEngine> CreateFSRUpscaleEngine(Device* device,
+         descriptor.outputSize.height > kMaxOutputDimension || !HasFSR(physicalDevice)) {
+         return nullptr;
+     }
++    // Do not create an FSR engine when its support query could only promise
++    // the built-in filter. The two answers must describe the same backend.
++    UpscalerSupportAnswer support;
++    if (!GetFSRUpscalerSupport(physicalDevice, descriptor, &support)) {
++        return nullptr;
++    }
+     ComPtr<FSRContext> context = FSRContext::Create(physicalDevice, descriptor);
+     if (context == nullptr) {
+         return nullptr;
+@@ -477,6 +563,12 @@ bool HasFSR(const PhysicalDevice* physicalDevice) {
+ 
+ void WarmUpFSR(const PhysicalDevice* physicalDevice) {}
+ 
++bool GetFSRUpscalerSupport(const PhysicalDevice* physicalDevice,
++                           const UpscalerDescriptor& descriptor,
++                           UpscalerSupportAnswer* answer) {
++    return false;
++}
++
+ std::unique_ptr<UpscaleEngine> CreateFSRUpscaleEngine(Device* device,
+                                                       const UpscalerDescriptor& descriptor) {
+     return nullptr;
+diff --git a/src/dawn/native/d3d12/UpscaleFSRD3D12.h b/src/dawn/native/d3d12/UpscaleFSRD3D12.h
+index 0253fdc59..1f20e4588 100644
+--- a/src/dawn/native/d3d12/UpscaleFSRD3D12.h
++++ b/src/dawn/native/d3d12/UpscaleFSRD3D12.h
+@@ -48,6 +48,12 @@ bool HasFSR(const PhysicalDevice* physicalDevice);
+ // does it ahead of time, once for each GPU. Can be called on any thread.
+ void WarmUpFSR(const PhysicalDevice* physicalDevice);
+ 
++// Asks FSR for the input sizes. Does what WarmUpFSR does if that wasn't done. Returns false if FSR
++// cannot do it.
++bool GetFSRUpscalerSupport(const PhysicalDevice* physicalDevice,
++                           const UpscalerDescriptor& descriptor,
++                           UpscalerSupportAnswer* answer);
++
+ // Returns null if FSR cannot do it.
+ std::unique_ptr<UpscaleEngine> CreateFSRUpscaleEngine(Device* device,
+                                                       const UpscalerDescriptor& descriptor);
+diff --git a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp
+index f5ebce830..b103c399b 100644
+--- a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp
++++ b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include <memory>
+ #include <mutex>
++#include <utility>
+ 
+ #include "absl/base/no_destructor.h"
+ 
+@@ -64,12 +65,17 @@ UpscaleLibraries::~UpscaleLibraries() {
+ 
+ UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir,
+                                        const wchar_t* dataDir,
+-                                       bool hasNvidiaGPU) {
++                                       bool hasNvidiaGPU,
++                                       std::function<void()> beforeFirstStart) {
+     auto libraries = std::make_shared<UpscaleLibraries>();
++    libraries->beforeFirstStart = std::move(beforeFirstStart);
+     libraries->installDir = installDir;
+     libraries->dataDir = dataDir != nullptr ? dataDir : installDir;
+ #if defined(DAWN_UPSCALE_NGX)
+     if (hasNvidiaGPU) {
++        // The driver's part of NGX reads this when it is loaded. Without it, NGX downloads other
++        // models if it can, and searches for them in every start, which takes a second.
++        SetEnvironmentVariableW(L"__NGX_DISABLE_UPDATER", L"1");
+         libraries->dlss = Load(libraries->installDir, L"nvngx_dlss.dll");
+         libraries->dlssd = Load(libraries->installDir, L"nvngx_dlssd.dll");
+     }
+diff --git a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h
+index 440e86350..13eb58ed2 100644
+--- a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h
++++ b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h
+@@ -28,6 +28,7 @@
+ #ifndef SRC_DAWN_NATIVE_D3D12_UPSCALELIBRARIESD3D12_H_
+ #define SRC_DAWN_NATIVE_D3D12_UPSCALELIBRARIESD3D12_H_
+ 
++#include <functional>
+ #include <string>
+ 
+ #include "dawn/native/D3D12Backend.h"
+@@ -43,6 +44,8 @@ class UpscaleLibraries {
+ 
+     std::wstring installDir;
+     std::wstring dataDir;
++    // Null when it was called. Protected by the mutex of UpscaleNGXD3D12.cpp.
++    std::function<void()> beforeFirstStart;
+     // NVIDIA's DLSS Super Resolution and Ray Reconstruction, see UpscaleNGXD3D12.h.
+     HMODULE dlss = nullptr;
+     HMODULE dlssd = nullptr;
+diff --git a/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp b/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
+index 0598498f7..dee7f5634 100644
+--- a/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
++++ b/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
+@@ -37,6 +37,7 @@
+ 
+ #include "absl/base/no_destructor.h"
+ #include "absl/container/flat_hash_map.h"
++#include "absl/strings/str_format.h"
+ #include "dawn/native/D3D12Backend.h"
+ #include "src/dawn/common/GPUInfo.h"
+ #include "src/dawn/native/Commands.h"
+@@ -82,8 +83,11 @@ bool Succeeded(NVSDK_NGX_Result result) {
+ 
+ struct GlobalState {
+     // NGX is not thread safe, not even for different devices. Protects all calls to it and the
+-    // members below. Always the last mutex to be taken.
++    // members below that have no other one. Always the last mutex to be taken.
+     std::mutex mutex;
++    // Protects the next two members, and is taken before `mutex`. So that the answer is there also
++    // while another thread waits for NGX to compile its kernels.
++    std::mutex supportMutex;
+     // By the LUID of the adapter. NGX is only asked once, because it takes a second and because it no
+     // longer answers after it was shut down for some device.
+     absl::flat_hash_map<uint64_t, NGXSupport> support;
+@@ -110,6 +114,9 @@ class NGXRuntime {
+     // The mutex must be held.
+     NGXRuntime(ComPtr<ID3D12Device> device, UpscalePreload preload)
+         : mDevice(std::move(device)), mLibraries(std::move(preload)) {
++        if (auto beforeFirstStart = std::exchange(mLibraries->beforeFirstStart, nullptr)) {
++            beforeFirstStart();
++        }
+         const wchar_t* path = mLibraries->installDir.c_str();
+         NVSDK_NGX_FeatureCommonInfo info = {};
+         info.PathListInfo.Path = &path;
+@@ -157,6 +164,8 @@ class NGXRuntime {
+     const NGXSupport& GetSupport() const { return mSupport; }
+     NVSDK_NGX_Parameter* GetCapabilities() const { return mCapabilities; }
+ 
++    ID3D12Device* GetDevice() const { return mDevice.Get(); }
++
+     // Only used with the mutex held.
+     uint32_t liveFeatures = 0;
+ 
+@@ -184,6 +193,7 @@ struct SizeRange {
+ struct QualityMode {
+     NVSDK_NGX_PerfQuality_Value value;
+     SizeRange range;
++    Extent2D optimal;
+ };
+ 
+ // Returns the modes that can make `outputSize`, the preferred ones first.
+@@ -204,6 +214,9 @@ std::vector<QualityMode> GetQualityModes(NVSDK_NGX_Parameter* capabilities,
+         case wgpu::UpscaleQuality::Performance:
+             order.push_back(NVSDK_NGX_PerfQuality_Value_MaxPerf);
+             break;
++        case wgpu::UpscaleQuality::UltraPerformance:
++            order.push_back(NVSDK_NGX_PerfQuality_Value_UltraPerformance);
++            break;
+         case wgpu::UpscaleQuality::Auto:
+             break;
+     }
+@@ -232,7 +245,7 @@ std::vector<QualityMode> GetQualityModes(NVSDK_NGX_Parameter* capabilities,
+     std::vector<QualityMode> modes;
+     for (NVSDK_NGX_PerfQuality_Value value : order) {
+         Extent2D optimal = {};
+-        QualityMode mode = {value, {}};
++        QualityMode mode = {value, {}, {}};
+         float sharpness = 0.0f;
+         const auto getSettings =
+             desc.denoise ? NGX_DLSSD_GET_OPTIMAL_SETTINGS : NGX_DLSS_GET_OPTIMAL_SETTINGS;
+@@ -241,12 +254,89 @@ std::vector<QualityMode> GetQualityModes(NVSDK_NGX_Parameter* capabilities,
+             &optimal.height, &mode.range.max.width, &mode.range.max.height, &mode.range.min.width,
+             &mode.range.min.height, &sharpness);
+         if (Succeeded(result) && optimal.width != 0 && optimal.height != 0) {
++            mode.optimal = optimal;
+             modes.push_back(mode);
+         }
+     }
+     return modes;
+ }
+ 
++// Returns the first mode for all the sizes that the application announced, or null.
++const QualityMode* FindModeForAll(const std::vector<QualityMode>& modes,
++                                  const UpscalerDescriptor& desc,
++                                  const Extent2D& inputSize) {
++    const auto mode = std::ranges::find_if(modes, [&](const QualityMode& candidate) {
++        return candidate.range.Contains(inputSize) && candidate.range.Contains(desc.minInputSize) &&
++               candidate.range.Contains(desc.maxInputSize);
++    });
++    return mode != modes.end() ? &*mode : nullptr;
++}
++
++std::string SizeToString(const Extent2D& size) {
++    return absl::StrFormat("%ux%u", size.width, size.height);
++}
++
++// Tells which sizes work instead of the ones in the descriptor, the nearest one first.
++std::string DescribeSizes(std::vector<QualityMode> modes, const UpscalerDescriptor& desc) {
++    const bool isRange = desc.minInputSize.width != desc.maxInputSize.width ||
++                         desc.minInputSize.height != desc.maxInputSize.height;
++    std::string text = absl::StrFormat(
++        "%s cannot make %s from %s", desc.denoise ? "The denoiser" : "The upscaler of the GPU",
++        SizeToString(desc.outputSize),
++        isRange ? "all sizes between " + SizeToString(desc.minInputSize) + " and " +
++                      SizeToString(desc.maxInputSize)
++                : SizeToString(desc.maxInputSize));
++
++    const auto nearest = [&](const QualityMode& mode) {
++        return Extent2D{std::clamp(desc.maxInputSize.width, mode.range.min.width,
++                                   std::max(mode.range.min.width, mode.range.max.width)),
++                        std::clamp(desc.maxInputSize.height, mode.range.min.height,
++                                   std::max(mode.range.min.height, mode.range.max.height))};
++    };
++    const auto distance = [&](const QualityMode& mode) {
++        const Extent2D size = nearest(mode);
++        return std::abs(static_cast<int64_t>(size.width) - int64_t{desc.maxInputSize.width}) +
++               std::abs(static_cast<int64_t>(size.height) - int64_t{desc.maxInputSize.height});
++    };
++    std::ranges::stable_sort(modes, {}, distance);
++
++    std::vector<std::string> parts;
++    for (const QualityMode& mode : modes) {
++        const std::string min = SizeToString(mode.range.min);
++        const std::string max = SizeToString(mode.range.max);
++        std::string part = min == max ? min : min + " to " + max;
++        if (std::ranges::find(parts, part) == parts.end()) {
++            parts.push_back(std::move(part));
++        }
++    }
++    if (parts.empty()) {
++        return text + ", nor from any other size.";
++    }
++    text += isRange ? ". One of these ranges works: " : ". Nearest size that works: ";
++    if (!isRange) {
++        text += SizeToString(nearest(modes.front())) + ". All of them: ";
++    }
++    for (size_t i = 0; i < parts.size(); ++i) {
++        text += (i == 0 ? "" : ", ") + parts[i];
++    }
++    return text + ".";
++}
++
++int GetFeatureFlags(const UpscalerDescriptor& desc) {
++    // Motion vectors are always at the input resolution.
++    int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
++    if (desc.hdr) {
++        flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
++    }
++    if (desc.depthInverted) {
++        flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
++    }
++    if (desc.autoExposure) {
++        flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
++    }
++    return flags;
++}
++
+ // An NGX feature.
+ class NGXFeature final : public UpscaleObject {
+   public:
+@@ -297,18 +387,7 @@ class NGXFeature final : public UpscaleObject {
+             mParameters = nullptr;
+             return false;
+         }
+-        // Motion vectors are always at the input resolution.
+-        int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+-        if (desc.hdr) {
+-            flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
+-        }
+-        if (desc.depthInverted) {
+-            flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+-        }
+-        if (desc.autoExposure) {
+-            flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+-        }
+-
++        const int flags = GetFeatureFlags(desc);
+         constexpr unsigned int kNodeMask = 1;
+         NVSDK_NGX_Result result;
+         if (desc.denoise) {
+@@ -350,6 +429,26 @@ class NGXFeature final : public UpscaleObject {
+     NVSDK_NGX_Parameter* mParameters = nullptr;
+ };
+ 
++// Makes a feature and drops it. The kernels that this compiles stay in the memory of the process,
++// and in the cache of the driver if it can write one. Nothing runs on the GPU. Returns whether the
++// feature could be made.
++bool WarmUp(const std::shared_ptr<NGXRuntime>& runtime,
++            const UpscalerDescriptor& desc,
++            const Extent2D& inputSize,
++            const QualityMode& mode) {
++    ComPtr<ID3D12CommandAllocator> allocator;
++    ComPtr<ID3D12GraphicsCommandList> list;
++    if (FAILED(runtime->GetDevice()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
++                                                            IID_PPV_ARGS(&allocator))) ||
++        FAILED(runtime->GetDevice()->CreateCommandList(
++            0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
++        return false;
++    }
++    ComPtr<NGXFeature> feature = NGXFeature::Create(runtime, list.Get(), desc, inputSize, mode);
++    list->Close();
++    return feature != nullptr;
++}
++
+ class NGXUpscaleEngine final : public UpscaleEngine {
+   public:
+     NGXUpscaleEngine(Device* device,
+@@ -359,12 +458,31 @@ class NGXUpscaleEngine final : public UpscaleEngine {
+ 
+     ~NGXUpscaleEngine() override { DropFeature(); }
+ 
+-    bool Initialize() {
++    bool Initialize(UpscaleFailure* failure) {
++        std::vector<QualityMode> modes;
++        {
++            std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++            modes = GetQualityModes(mRuntime->GetCapabilities(), mDesc, mDesc.maxInputSize);
++        }
++        if (FindModeForAll(modes, mDesc, mDesc.maxInputSize) == nullptr) {
++            failure->message = DescribeSizes(modes, mDesc);
++            failure->isSize = true;
++            // Without a history, a denoised image is worse than an error. For the others, changing
++            // the feature on the way is better than the built-in filter.
++            if (mDesc.denoise) {
++                return false;
++            }
++        }
++
+         CommandRecordingContext* commandContext =
+             ToBackend(mDevice->GetQueue())->GetPendingCommandContext();
+         if (!CreateFeature(commandContext, mDesc.maxInputSize)) {
++            if (!failure->isSize) {
++                failure->message = "There are too many upscalers, or there is not enough memory.";
++            }
+             return false;
+         }
++        *failure = {};
+         // The first frame may have another size than maxInputSize.
+         mFramesSinceCreation = kMinFramesBetweenFeatures;
+         return true;
+@@ -384,8 +502,14 @@ class NGXUpscaleEngine final : public UpscaleEngine {
+             return false;
+         }
+         if (mFeature == nullptr || !mFeature->GetRange().Contains(cmd.inputSize)) {
+-            if (mFramesSinceCreation < kMinFramesBetweenFeatures ||
+-                !CreateFeature(commandContext, cmd.inputSize)) {
++            if (mFramesSinceCreation < kMinFramesBetweenFeatures) {
++                mFailure = "The input size left the range of one mode, and changed too soon again.";
++                mHasHistory = false;
++                return false;
++            }
++            if (!CreateFeature(commandContext, cmd.inputSize)) {
++                mFailure = absl::StrFormat("The GPU's library refused the input size %s.",
++                                           SizeToString(cmd.inputSize));
+                 mHasHistory = false;
+                 return false;
+             }
+@@ -409,6 +533,8 @@ class NGXUpscaleEngine final : public UpscaleEngine {
+         }
+         if (!Succeeded(result)) {
+             LogFailure("upscale", result);
++            mFailure = absl::StrFormat("The GPU's library failed with 0x%x.",
++                                       static_cast<uint32_t>(result));
+             mFailed = true;
+             DropFeature();
+             return false;
+@@ -434,19 +560,15 @@ class NGXUpscaleEngine final : public UpscaleEngine {
+             modes = GetQualityModes(mRuntime->GetCapabilities(), mDesc, inputSize);
+         }
+         // Prefer a mode for all the sizes that the application announced.
+-        const auto supportsSize = [&](const QualityMode& mode) {
+-            return mode.range.Contains(inputSize);
+-        };
+-        const auto supportsAll = [&](const QualityMode& mode) {
+-            return supportsSize(mode) && mode.range.Contains(mDesc.minInputSize) &&
+-                   mode.range.Contains(mDesc.maxInputSize);
+-        };
+-        auto mode = std::ranges::find_if(modes, supportsAll);
+-        if (mode == modes.end()) {
+-            mode = std::ranges::find_if(modes, supportsSize);
+-        }
+-        if (mode == modes.end()) {
+-            return false;
++        const QualityMode* mode = FindModeForAll(modes, mDesc, inputSize);
++        if (mode == nullptr) {
++            const auto first = std::ranges::find_if(modes, [&](const QualityMode& candidate) {
++                return candidate.range.Contains(inputSize);
++            });
++            if (first == modes.end()) {
++                return false;
++            }
++            mode = &*first;
+         }
+         DropFeature();
+         mFramesSinceCreation = 0;
+@@ -520,7 +642,7 @@ class NGXUpscaleEngine final : public UpscaleEngine {
+ 
+ NGXSupport GetNGXSupport(IDXGIAdapter* adapter) {
+     GlobalState& state = GetGlobalState();
+-    std::lock_guard<std::mutex> lock(state.mutex);
++    std::lock_guard<std::mutex> supportLock(state.supportMutex);
+     UpscalePreload libraries = GetUpscaleLibraries();
+     if (libraries == nullptr || (libraries->dlss == nullptr && libraries->dlssd == nullptr)) {
+         return {};
+@@ -540,6 +662,7 @@ NGXSupport GetNGXSupport(IDXGIAdapter* adapter) {
+         return it->second;
+     }
+ 
++    std::lock_guard<std::mutex> lock(state.mutex);
+     const wchar_t* path = libraries->installDir.c_str();
+     NVSDK_NGX_FeatureCommonInfo info = {};
+     info.PathListInfo.Path = &path;
+@@ -588,22 +711,86 @@ std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime(ComPtr<ID3D12Device> d3d12Devic
+     return runtime;
+ }
+ 
+-std::unique_ptr<UpscaleEngine> CreateNGXUpscaleEngine(Device* device,
+-                                                      const UpscalerDescriptor& descriptor) {
+-    const NGXSupport& driverSupport = ToBackend(device->GetPhysicalDevice())->GetNGXSupport();
+-    if (!(descriptor.denoise ? driverSupport.denoise : driverSupport.upscale) ||
+-        descriptor.outputSize.width > kMaxOutputDimension ||
++namespace {
++
++// Returns null, with the reason, if NGX cannot do anything for this output.
++std::shared_ptr<NGXRuntime> GetRuntimeFor(PhysicalDevice* physicalDevice,
++                                          const UpscalerDescriptor& descriptor,
++                                          UpscaleFailure* failure) {
++    const NGXSupport driverSupport = physicalDevice->GetNGXSupport();
++    if (!(descriptor.denoise ? driverSupport.denoise : driverSupport.upscale)) {
++        failure->message = "The driver does not support it on this GPU.";
++        return nullptr;
++    }
++    if (descriptor.outputSize.width > kMaxOutputDimension ||
+         descriptor.outputSize.height > kMaxOutputDimension) {
++        failure->message =
++            absl::StrFormat("The output (%s) is larger than %u on one axis.",
++                            SizeToString(descriptor.outputSize), kMaxOutputDimension);
++        failure->isSize = true;
+         return nullptr;
+     }
+-    std::shared_ptr<NGXRuntime> runtime =
+-        ToBackend(device->GetPhysicalDevice())->GetOrStartNGXRuntime();
++    std::shared_ptr<NGXRuntime> runtime = physicalDevice->GetOrStartNGXRuntime();
+     if (runtime == nullptr ||
+         !(descriptor.denoise ? runtime->GetSupport().denoise : runtime->GetSupport().upscale)) {
++        failure->message = "The library of the GPU vendor did not start.";
++        return nullptr;
++    }
++    return runtime;
++}
++
++}  // namespace
++
++bool GetNGXUpscalerSupport(PhysicalDevice* physicalDevice,
++                           const UpscalerDescriptor& descriptor,
++                           bool warmUp,
++                           UpscalerSupportAnswer* answer) {
++    UpscaleFailure failure;
++    std::shared_ptr<NGXRuntime> runtime = GetRuntimeFor(physicalDevice, descriptor, &failure);
++    if (runtime == nullptr) {
++        answer->message = failure.message;
++        return false;
++    }
++
++    const bool hasInputSize = descriptor.maxInputSize.width != 0;
++    const Extent2D wanted =
++        hasInputSize ? descriptor.maxInputSize
++                     : GetDefaultUpscaleInputSize(descriptor.outputSize, descriptor.quality);
++    std::vector<QualityMode> modes;
++    {
++        std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++        modes = GetQualityModes(runtime->GetCapabilities(), descriptor, wanted);
++    }
++    // Without a size, the first mode is the one of the quality that was asked for.
++    const QualityMode* mode = hasInputSize     ? FindModeForAll(modes, descriptor, wanted)
++                              : !modes.empty() ? &modes.front()
++                                               : nullptr;
++    if (mode == nullptr) {
++        answer->message = DescribeSizes(modes, descriptor);
++        return false;
++    }
++    answer->support.kind = wgpu::UpscalerKind::Learned;
++    answer->support.recommendedInputSize = mode->optimal;
++    answer->support.minInputSize = mode->range.min;
++    answer->support.maxInputSize = mode->range.max;
++    answer->support.inputSizeCanChange = true;
++    if (warmUp && !WarmUp(runtime, descriptor, hasInputSize ? wanted : mode->optimal, *mode)) {
++        // Creating the upscaler tries it again: there may be more memory then.
++        answer->message = "The warm-up failed.";
++    }
++    return true;
++}
++
++std::unique_ptr<UpscaleEngine> CreateNGXUpscaleEngine(Device* device,
++                                                      const UpscalerDescriptor& descriptor,
++                                                      UpscaleFailure* failure) {
++    std::shared_ptr<NGXRuntime> runtime =
++        GetRuntimeFor(ToBackend(device->GetPhysicalDevice()), descriptor, failure);
++    if (runtime == nullptr) {
+         return nullptr;
+     }
+     auto engine = std::make_unique<NGXUpscaleEngine>(device, std::move(runtime), descriptor);
+-    if (!engine->Initialize()) {
++    if (!engine->Initialize(failure)) {
+         return nullptr;
+     }
+     return engine;
+@@ -621,8 +808,17 @@ std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime(ComPtr<ID3D12Device> d3d12Devic
+     return nullptr;
+ }
+ 
++bool GetNGXUpscalerSupport(PhysicalDevice* physicalDevice,
++                           const UpscalerDescriptor& descriptor,
++                           bool warmUp,
++                           UpscalerSupportAnswer* answer) {
++    return false;
++}
++
+ std::unique_ptr<UpscaleEngine> CreateNGXUpscaleEngine(Device* device,
+-                                                      const UpscalerDescriptor& descriptor) {
++                                                      const UpscalerDescriptor& descriptor,
++                                                      UpscaleFailure* failure) {
++    failure->message = "This build has no upscaler for this GPU.";
+     return nullptr;
+ }
+ 
+diff --git a/src/dawn/native/d3d12/UpscaleNGXD3D12.h b/src/dawn/native/d3d12/UpscaleNGXD3D12.h
+index d66a7e9c0..a403cb34c 100644
+--- a/src/dawn/native/d3d12/UpscaleNGXD3D12.h
++++ b/src/dawn/native/d3d12/UpscaleNGXD3D12.h
+@@ -35,6 +35,8 @@
+ 
+ namespace dawn::native::d3d12 {
+ 
++class PhysicalDevice;
++
+ // NVIDIA's DLSS Super Resolution and, to denoise, DLSS Ray Reconstruction. All of this does nothing
+ // in builds without DAWN_UPSCALE_NGX, or in processes that did not call PreloadUpscaleLibraries.
+ 
+@@ -52,9 +54,20 @@ class NGXRuntime;
+ // null if it isn't possible.
+ std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime(ComPtr<ID3D12Device> d3d12Device);
+ 
+-// Returns null if NGX cannot do it.
++// Returns null if NGX cannot do it, and why if that is of interest for the application.
+ std::unique_ptr<UpscaleEngine> CreateNGXUpscaleEngine(Device* device,
+-                                                      const UpscalerDescriptor& descriptor);
++                                                      const UpscalerDescriptor& descriptor,
++                                                      UpscaleFailure* failure);
++
++// Asks NGX for the input sizes. If the descriptor has input sizes, they must work. With `warmUp` it
++// also makes a feature like the one that the descriptor needs, which compiles its kernels, and
++// drops it. Starts NGX if that wasn't done, so it can take seconds. Can be called on any thread.
++// Returns false if NGX cannot do it, with the message set if that is of interest for the
++// application.
++bool GetNGXUpscalerSupport(PhysicalDevice* physicalDevice,
++                           const UpscalerDescriptor& descriptor,
++                           bool warmUp,
++                           UpscalerSupportAnswer* answer);
+ 
+ }  // namespace dawn::native::d3d12
+ 
+diff --git a/src/dawn/native/d3d12/UpscalerD3D12.cpp b/src/dawn/native/d3d12/UpscalerD3D12.cpp
+index f10bcdb06..12f03230e 100644
+--- a/src/dawn/native/d3d12/UpscalerD3D12.cpp
++++ b/src/dawn/native/d3d12/UpscalerD3D12.cpp
+@@ -40,6 +40,7 @@
+ #include "src/dawn/native/d3d12/BufferD3D12.h"
+ #include "src/dawn/native/d3d12/CommandRecordingContext.h"
+ #include "src/dawn/native/d3d12/DeviceD3D12.h"
++#include "src/dawn/native/d3d12/PhysicalDeviceD3D12.h"
+ #include "src/dawn/native/d3d12/TextureD3D12.h"
+ #include "src/dawn/native/d3d12/UpscaleFSRD3D12.h"
+ #include "src/dawn/native/d3d12/UpscaleNGXD3D12.h"
+@@ -51,19 +52,36 @@ namespace {
+ 
+ // Tries the engines in order of preference: DLSS on NVIDIA's RTX GPUs, FSR on all others and for what
+ // DLSS cannot do.
+-std::unique_ptr<UpscaleEngine> CreateEngine(Device* device, const UpscalerDescriptor& descriptor) {
++std::unique_ptr<UpscaleEngine> CreateEngine(Device* device,
++                                            const UpscalerDescriptor& descriptor,
++                                            UpscaleFailure* failure) {
+     if (device->IsToggleEnabled(Toggle::D3D12DisableVendorUpscalers)) {
++        failure->message = "The upscalers of the GPU vendors are disabled.";
+         return nullptr;
+     }
+     if (device->IsToggleEnabled(Toggle::D3D12DisableDLSS)) {
++        failure->message = "There is no upscaler of the GPU vendor for this descriptor.";
+         return CreateFSRUpscaleEngine(device, descriptor);
+     }
+-    if (std::unique_ptr<UpscaleEngine> engine = CreateNGXUpscaleEngine(device, descriptor)) {
++    if (std::unique_ptr<UpscaleEngine> engine =
++            CreateNGXUpscaleEngine(device, descriptor, failure)) {
+         return engine;
+     }
+     return CreateFSRUpscaleEngine(device, descriptor);
+ }
+ 
++// The kind when nothing but the built-in filter is left.
++UpscalerSupport GetFilterSupport(const UpscalerDescriptor& descriptor) {
++    UpscalerSupport support = {};
++    support.kind = wgpu::UpscalerKind::Spatial;
++    support.recommendedInputSize =
++        GetDefaultUpscaleInputSize(descriptor.outputSize, descriptor.quality);
++    support.minInputSize = GetMinUpscaleInputSize(descriptor.outputSize);
++    support.maxInputSize = descriptor.outputSize;
++    support.inputSizeCanChange = true;
++    return support;
++}
++
+ // The built-in filter: bilinear, or with `denoise` a 3x3 filter that preserves depth edges.
+ // FORMAT, DENOISE and Finish() are defined in front of it.
+ constexpr char kFilterShader[] = R"(
+@@ -253,16 +271,43 @@ UpscaleFilterDispatch& UpscaleFilterDispatch::operator=(UpscaleFilterDispatch&&)
+ UpscaleFilterDispatch::~UpscaleFilterDispatch() = default;
+ 
+ // static
+-ResultOrError<Ref<Upscaler>> Upscaler::Create(Device* device,
+-                                              const UpscalerDescriptor* descriptor) {
++ResultOrUnknownError<Ref<Upscaler>> Upscaler::Create(Device* device,
++                                                     const UpscalerDescriptor* descriptor) {
+     Ref<Upscaler> upscaler = AcquireRef(new Upscaler(device, descriptor));
+     DAWN_TRY(upscaler->Initialize());
+     return upscaler;
+ }
+ 
++// static
++UpscalerSupportTask Upscaler::GetSupportTask(Device* device,
++                                             const UpscalerDescriptor& descriptor,
++                                             bool warmUp) {
++    const bool useVendor = !device->IsToggleEnabled(Toggle::D3D12DisableVendorUpscalers);
++    const bool useNGX = useVendor && !device->IsToggleEnabled(Toggle::D3D12DisableDLSS);
++    // The device may be gone when the task runs.
++    return [physicalDevice = Ref<PhysicalDevice>(ToBackend(device->GetPhysicalDevice())),
++            descriptor, warmUp, useVendor, useNGX] {
++        UpscalerSupportAnswer answer;
++        if (useNGX && GetNGXUpscalerSupport(physicalDevice.Get(), descriptor, warmUp, &answer)) {
++            return answer;
++        }
++        if (descriptor.denoise) {
++            if (answer.message.empty()) {
++                answer.message = "There is no denoiser for this GPU.";
++            }
++            return answer;
++        }
++        if (useVendor && GetFSRUpscalerSupport(physicalDevice.Get(), descriptor, &answer)) {
++            return answer;
++        }
++        answer.support = GetFilterSupport(descriptor);
++        return answer;
++    };
++}
++
+ Upscaler::~Upscaler() = default;
+ 
+-MaybeError Upscaler::Initialize() {
++MaybeUnknownError Upscaler::Initialize() {
+     Device* device = ToBackend(GetDevice());
+     const UpscalerDescriptor& desc = GetDescriptor();
+ 
+@@ -272,13 +317,21 @@ MaybeError Upscaler::Initialize() {
+     DAWN_TRY_ASSIGN(pipeline,
+                     GetOrCreateFilterPipeline(device, desc.outputFormat, desc.denoise, false));
+ 
+-    mEngine = CreateEngine(device, desc);
++    UpscaleFailure failure;
++    mEngine = CreateEngine(device, desc, &failure);
++    if (mEngine == nullptr && desc.denoise) {
++        // The filter would show the noise. The application has something better to do then.
++        if (failure.isSize) {
++            return DAWN_VALIDATION_ERROR("%s", failure.message);
++        }
++        return DAWN_OUT_OF_MEMORY_ERROR("Failed to create the denoiser: " + failure.message);
++    }
+     if (mEngine != nullptr && desc.reactiveMaskFormat != wgpu::TextureFormat::Undefined &&
+         !mEngine->HandlesReactiveMask()) {
+         DAWN_TRY_ASSIGN(pipeline,
+                         GetOrCreateFilterPipeline(device, desc.outputFormat, desc.denoise, true));
+     }
+-    SetKind(mEngine != nullptr ? mEngine->GetKind() : wgpu::UpscalerKind::Spatial);
++    SetKind(mEngine != nullptr ? mEngine->GetKind() : wgpu::UpscalerKind::Spatial, failure.message);
+     return {};
+ }
+ 
+@@ -291,10 +344,21 @@ void Upscaler::DestroyImpl(DestroyReason reason) {
+ ResultOrError<std::optional<UpscaleFilterDispatch>> Upscaler::Record(
+     CommandRecordingContext* commandContext,
+     const UpscaleCmd& cmd) {
++    if (GetDescriptor().denoise &&
++        (cmd.exposure != nullptr || cmd.preExposure != 1.0f || GetDescriptor().autoExposure)) {
++        WarnOnce(Warning::Exposure,
++                 "The denoiser of this GPU ignores `exposure`, `preExposure` and `autoExposure`. "
++                 "Pass it the color before exposure, and apply the exposure to the output.");
++    }
++
+     Texture* background = nullptr;
+     if (mEngine != nullptr) {
++        // An engine cannot tell its kind any more after a failure.
++        const wgpu::UpscalerKind kind = mEngine->GetKind();
+         bool done;
+         DAWN_TRY_ASSIGN(done, RecordWithEngine(commandContext, cmd));
++        SetKind(done ? kind : wgpu::UpscalerKind::Spatial,
++                done ? std::string_view() : std::string_view(mEngine->GetFailure()));
+         if (done && !BlendsReactiveMask(cmd)) {
+             return std::optional<UpscaleFilterDispatch>();
+         }
+diff --git a/src/dawn/native/d3d12/UpscalerD3D12.h b/src/dawn/native/d3d12/UpscalerD3D12.h
+index bc87534fb..dadf64c11 100644
+--- a/src/dawn/native/d3d12/UpscalerD3D12.h
++++ b/src/dawn/native/d3d12/UpscalerD3D12.h
+@@ -33,6 +33,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <string>
+ 
+ #include "partition_alloc/pointers/raw_ptr.h"
+ #include "src/dawn/native/Upscaler.h"
+@@ -64,6 +65,13 @@ struct UpscaleResources {
+     raw_ptr<ID3D12Resource> specularHitDistance = nullptr;
+ };
+ 
++// Why there is no engine for a descriptor.
++struct UpscaleFailure {
++    std::string message;
++    // Another input size would work. If not, there are too many upscalers or no memory.
++    bool isSize = false;
++};
++
+ // An upscaler of a GPU vendor. It owns the history of one Upscaler.
+ class UpscaleEngine {
+   public:
+@@ -82,6 +90,12 @@ class UpscaleEngine {
+     virtual ResultOrError<bool> Record(CommandRecordingContext* commandContext,
+                                        const UpscaleCmd& cmd,
+                                        const UpscaleResources& resources) = 0;
++
++    // Why the last Record returned false, for developers.
++    const std::string& GetFailure() const { return mFailure; }
++
++  protected:
++    std::string mFailure;
+ };
+ 
+ // Something of a vendor's library that the GPU uses, as a COM object for
+@@ -117,8 +131,11 @@ struct UpscaleFilterDispatch {
+ // filter without history. Everything is recorded in the command list of the CommandBuffer.
+ class Upscaler final : public UpscalerBase {
+   public:
+-    static ResultOrError<Ref<Upscaler>> Create(Device* device,
+-                                               const UpscalerDescriptor* descriptor);
++    static ResultOrUnknownError<Ref<Upscaler>> Create(Device* device,
++                                                      const UpscalerDescriptor* descriptor);
++    static UpscalerSupportTask GetSupportTask(Device* device,
++                                              const UpscalerDescriptor& descriptor,
++                                              bool warmUp);
+ 
+     // Records the upscale. If it returns a dispatch, it is the work that is left to do. In all cases
+     // the bindings and the pipeline of the command list are undefined after the call.
+@@ -130,7 +147,8 @@ class Upscaler final : public UpscalerBase {
+     using UpscalerBase::UpscalerBase;
+     ~Upscaler() override;
+ 
+-    MaybeError Initialize();
++    // A denoiser that cannot do a size must not cost the page its device.
++    MaybeUnknownError Initialize();
+     void DestroyImpl(DestroyReason reason) override;
+ 
+     ResultOrError<bool> RecordWithEngine(CommandRecordingContext* commandContext,
+@@ -147,7 +165,7 @@ class Upscaler final : public UpscalerBase {
+     // Textures with view formats can be typeless. The engines get a typed copy of them. The index is
+     // the one of the texture in RecordWithEngine. The one of the output is also used when the
+     // reactive mask has to be blended.
+-    static constexpr size_t kTextureCount = 10;
++    static constexpr size_t kTextureCount = 11;
+     static constexpr size_t kOutput = 0;
+     std::array<Ref<TextureBase>, kTextureCount> mCopies;
+ };
+diff --git a/src/dawn/native/metal/DeviceMTL.h b/src/dawn/native/metal/DeviceMTL.h
+index 0ef00bf70..82157a1e4 100644
+--- a/src/dawn/native/metal/DeviceMTL.h
++++ b/src/dawn/native/metal/DeviceMTL.h
+@@ -126,6 +126,8 @@ class Device final : public DeviceBase {
+     ResultOrError<Ref<ResourceTableBase>> CreateResourceTableImpl(
+         const ResourceTableDescriptor* descriptor) override;
+     ResultOrError<Ref<SamplerBase>> CreateSamplerImpl(const SamplerDescriptor* descriptor) override;
++    UpscalerSupportTask GetUpscalerSupportTask(const UpscalerDescriptor& descriptor,
++                                               bool warmUp) override;
+     ResultOrUnknownError<Ref<UpscalerBase>> CreateUpscalerImpl(
+         const UpscalerDescriptor* descriptor) override;
+     ResultOrError<Ref<ShaderModuleBase>> CreateShaderModuleImpl(
+diff --git a/src/dawn/native/metal/DeviceMTL.mm b/src/dawn/native/metal/DeviceMTL.mm
+index 6ac350cda..7abfbff71 100644
+--- a/src/dawn/native/metal/DeviceMTL.mm
++++ b/src/dawn/native/metal/DeviceMTL.mm
+@@ -244,6 +244,11 @@ ResultOrError<Ref<ResourceTableBase>> Device::CreateResourceTableImpl(
+     const ResourceTableDescriptor* descriptor) {
+     return ResourceTable::Create(this, descriptor);
+ }
++UpscalerSupportTask Device::GetUpscalerSupportTask(const UpscalerDescriptor& descriptor,
++                                                   bool warmUp) {
++    // MetalFX has nothing to warm up.
++    return Upscaler::GetSupportTask(this, descriptor);
++}
+ ResultOrUnknownError<Ref<UpscalerBase>> Device::CreateUpscalerImpl(
+     const UpscalerDescriptor* descriptor) {
+     return Upscaler::Create(this, descriptor);
+diff --git a/src/dawn/native/metal/UpscalerMTL.h b/src/dawn/native/metal/UpscalerMTL.h
+index 53b40c611..cd94fc987 100644
+--- a/src/dawn/native/metal/UpscalerMTL.h
++++ b/src/dawn/native/metal/UpscalerMTL.h
+@@ -52,6 +52,8 @@ class Upscaler final : public UpscalerBase {
+ 
+     static ResultOrUnknownError<Ref<Upscaler>> Create(Device* device,
+                                                       const UpscalerDescriptor* descriptor);
++    // Asks MetalFX for the input sizes.
++    static UpscalerSupportTask GetSupportTask(Device* device, const UpscalerDescriptor& descriptor);
+ 
+     // No encoder may be open. The command buffer is left without an open encoder.
+     MaybeError Encode(CommandRecordingContext* commandContext, const UpscaleCmd* cmd);
+diff --git a/src/dawn/native/metal/UpscalerMTL.mm b/src/dawn/native/metal/UpscalerMTL.mm
+index 6999a9720..5d98c135c 100644
+--- a/src/dawn/native/metal/UpscalerMTL.mm
++++ b/src/dawn/native/metal/UpscalerMTL.mm
+@@ -32,8 +32,10 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <cstring>
+ 
++#include "absl/strings/str_format.h"
+ #include "src/dawn/native/Commands.h"
+ #include "src/dawn/native/metal/CommandRecordingContext.h"
+ #include "src/dawn/native/metal/DeviceMTL.h"
+@@ -71,6 +73,67 @@ NSPRef<id<MTLTexture>> CreateRoughnessView(id<MTLTexture> normalRoughness) {
+                                           MTLTextureSwizzleZero, MTLTextureSwizzleOne)]);
+ }
+ 
++// The largest ratio between the output and the input. With an input size that was rounded down to a
++// pixel the ratio can be a little larger, which MetalFX accepts for a fixed size.
++float GetScale(id<MTLDevice> device, bool denoise, bool minimum) {
++    if (denoise) {
++        if (@available(macOS 26.0, iOS 26.0, *)) {
++            return minimum ? [MTLFXTemporalDenoisedScalerDescriptor
++                                 supportedInputContentMinScaleForDevice:device]
++                           : [MTLFXTemporalDenoisedScalerDescriptor
++                                 supportedInputContentMaxScaleForDevice:device];
++        }
++    } else if (@available(macOS 14.4, iOS 17.4, *)) {
++        return minimum
++                   ? [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device]
++                   : [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
++    }
++    return 1.0f;
++}
++
++UpscalerSupportAnswer GetSupport(id<MTLDevice> device, const UpscalerDescriptor& desc) {
++    UpscalerSupportAnswer answer;
++    const float reportedMin = GetScale(device, desc.denoise, true);
++    const float reportedMax = GetScale(device, desc.denoise, false);
++    if (!std::isfinite(reportedMin) || !std::isfinite(reportedMax) || reportedMin <= 0.0f ||
++        reportedMax < reportedMin || reportedMax < 1.0f ||
++        reportedMin > static_cast<float>(kMaxUpscaleRatio)) {
++        answer.message = "MetalFX did not report a usable input scale range.";
++        return answer;
++    }
++    const float maxScale = std::clamp(reportedMax, 1.0f, static_cast<float>(kMaxUpscaleRatio));
++    const float minScale = std::clamp(reportedMin, 1.0f, maxScale);
++    const auto smallest = [maxScale](uint32_t size) {
++        return std::max(static_cast<uint32_t>(static_cast<float>(size) / maxScale), 1u);
++    };
++    UpscalerSupport& support = answer.support;
++    support.minInputSize = {smallest(desc.outputSize.width), smallest(desc.outputSize.height)};
++    const auto largest = [minScale](uint32_t size) {
++        return std::max(static_cast<uint32_t>(static_cast<float>(size) / minScale), 1u);
++    };
++    support.maxInputSize = {largest(desc.outputSize.width), largest(desc.outputSize.height)};
++    const Extent2D& min = support.minInputSize;
++    const Extent2D& max = support.maxInputSize;
++    if (desc.maxInputSize.width != 0 &&
++        (desc.minInputSize.width < min.width || desc.minInputSize.height < min.height ||
++         desc.maxInputSize.width > max.width || desc.maxInputSize.height > max.height)) {
++        answer.message = absl::StrFormat(
++            "MetalFX cannot make %ux%u from %ux%u. Nearest size that works: %ux%u.",
++            desc.outputSize.width, desc.outputSize.height, desc.maxInputSize.width,
++            desc.maxInputSize.height, std::clamp(desc.maxInputSize.width, min.width, max.width),
++            std::clamp(desc.maxInputSize.height, min.height, max.height));
++        support = {};
++        return answer;
++    }
++    const Extent2D wanted = GetDefaultUpscaleInputSize(desc.outputSize, desc.quality);
++    support.kind = desc.denoise ? wgpu::UpscalerKind::Learned : wgpu::UpscalerKind::Temporal;
++    support.recommendedInputSize = {std::clamp(wanted.width, min.width, max.width),
++                                    std::clamp(wanted.height, min.height, max.height)};
++    // The denoiser has one input size, any of the range.
++    support.inputSizeCanChange = !desc.denoise;
++    return answer;
++}
++
+ // The part that is the same in the two kinds of scalers. They have no common protocol for it.
+ template <typename Scaler>
+ void SetCommonProperties(Scaler scaler, const UpscaleCmd* cmd, bool depthInverted) {
+@@ -119,6 +182,15 @@ bool Upscaler::SupportsTemporalDenoise(id<MTLDevice> device) {
+     return false;
+ }
+ 
++// static
++UpscalerSupportTask Upscaler::GetSupportTask(Device* device, const UpscalerDescriptor& descriptor) {
++    return [mtlDevice = NSPRef<id<MTLDevice>>(device->GetMTLDevice()), descriptor] {
++        @autoreleasepool {
++            return GetSupport(mtlDevice.Get(), descriptor);
++        }
++    };
++}
++
+ // static
+ ResultOrUnknownError<Ref<Upscaler>> Upscaler::Create(Device* device,
+                                                      const UpscalerDescriptor* descriptor) {
+@@ -136,6 +208,8 @@ MaybeUnknownError Upscaler::Initialize() {
+                            desc.minInputSize.height != desc.maxInputSize.height;
+ 
+     @autoreleasepool {
++        const UpscalerSupportAnswer answer = GetSupport(device->GetMTLDevice(), desc);
++        DAWN_INVALID_IF(answer.support.kind == wgpu::UpscalerKind::Undefined, "%s", answer.message);
+         if (desc.denoise) {
+             DAWN_INVALID_IF(isDynamic,
+                             "minInputSize is not equal to maxInputSize, which the Metal backend "
+@@ -197,7 +271,16 @@ MaybeUnknownError Upscaler::Initialize() {
+                 mtlDesc.inputHeight = desc.maxInputSize.height;
+                 mtlDesc.outputWidth = desc.outputSize.width;
+                 mtlDesc.outputHeight = desc.outputSize.height;
+-                if (isDynamic) {
++                // A third can be rounded down, as in 853 for 2560. MetalFX refuses more than 3
++                // times for a fixed size, but not for one that is within its largest one.
++                const float maxScale = GetScale(device->GetMTLDevice(), /*denoise=*/false,
++                                                /*minimum=*/false);
++                const bool isRoundedThird =
++                    static_cast<float>(desc.maxInputSize.width) * maxScale <
++                        static_cast<float>(desc.outputSize.width) ||
++                    static_cast<float>(desc.maxInputSize.height) * maxScale <
++                        static_cast<float>(desc.outputSize.height);
++                if (isDynamic || isRoundedThird) {
+                     // The scales are output / input, so the smallest one is for the largest input.
+                     auto Scale = [](uint32_t output, uint32_t input) {
+                         return static_cast<float>(output) / static_cast<float>(input);
+@@ -209,6 +292,8 @@ MaybeUnknownError Upscaler::Initialize() {
+                     mtlDesc.inputContentMaxScale =
+                         std::max(Scale(desc.outputSize.width, desc.minInputSize.width),
+                                  Scale(desc.outputSize.height, desc.minInputSize.height));
++                    mtlDesc.inputContentMinScale = std::min(mtlDesc.inputContentMinScale, maxScale);
++                    mtlDesc.inputContentMaxScale = std::min(mtlDesc.inputContentMaxScale, maxScale);
+                 }
+ 
+                 id<MTLFXTemporalScaler> scaler =
+diff --git a/src/dawn/tests/BUILD.gn b/src/dawn/tests/BUILD.gn
+index 2c8ba7a0f..3f6e01317 100644
+--- a/src/dawn/tests/BUILD.gn
++++ b/src/dawn/tests/BUILD.gn
+@@ -345,6 +345,7 @@ dawn_test("dawn_unittests") {
+     "unittests/native/ShaderModuleTests.cpp",
+     "unittests/native/SkipValidationTests.cpp",
+     "unittests/native/StreamTests.cpp",
++    "unittests/native/UpscalerSupportTests.cpp",
+     "unittests/validation/BindGroupValidationTests.cpp",
+     "unittests/validation/BufferValidationTests.cpp",
+     "unittests/validation/CommandBufferValidationTests.cpp",
+diff --git a/src/dawn/tests/CMakeLists.txt b/src/dawn/tests/CMakeLists.txt
+index ff28c8eb9..3d5105ca2 100644
+--- a/src/dawn/tests/CMakeLists.txt
++++ b/src/dawn/tests/CMakeLists.txt
+@@ -636,6 +636,7 @@ set(unittest_sources
+     "unittests/native/ShaderModuleTests.cpp"
+     "unittests/native/SkipValidationTests.cpp"
+     "unittests/native/StreamTests.cpp"
++    "unittests/native/UpscalerSupportTests.cpp"
+     "unittests/validation/BindGroupValidationTests.cpp"
+     "unittests/validation/BufferValidationTests.cpp"
+     "unittests/validation/CommandBufferValidationTests.cpp"
+diff --git a/src/dawn/tests/end2end/UpscaleTests.cpp b/src/dawn/tests/end2end/UpscaleTests.cpp
+index 97ec811a6..5996204f1 100644
+--- a/src/dawn/tests/end2end/UpscaleTests.cpp
++++ b/src/dawn/tests/end2end/UpscaleTests.cpp
+@@ -27,10 +27,13 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cmath>
+ #include <functional>
+ #include <limits>
+ #include <string>
++#include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include "absl/strings/str_format.h"
+@@ -209,6 +212,62 @@ class UpscaleTests : public DawnTest {
+         return upscaler.GetKind();
+     }
+ 
++    struct Support {
++        bool isAnswered = false;
++        wgpu::UpscalerStatus status = {};
++        wgpu::UpscalerSupport support = {};
++        std::string message;
++
++        bool IsSupported() const { return support.kind != wgpu::UpscalerKind::Undefined; }
++    };
++
++    // `support` must live until it is answered.
++    static void RequestSupport(const wgpu::Device& target,
++                               const wgpu::UpscalerDescriptor& desc,
++                               bool warmUp,
++                               Support* support) {
++        target.RequestUpscalerSupport(
++            &desc, warmUp, wgpu::CallbackMode::AllowProcessEvents,
++            [support](wgpu::UpscalerStatus status, const wgpu::UpscalerSupport* answer,
++                      wgpu::StringView message) {
++                EXPECT_FALSE(support->isAnswered);
++                support->isAnswered = true;
++                support->status = status;
++                if (answer != nullptr) {
++                    support->support = *answer;
++                }
++                support->message = std::string(std::string_view(message));
++            });
++    }
++
++    Support GetSupport(const wgpu::UpscalerDescriptor& desc, bool warmUp = false) {
++        Support support;
++        RequestSupport(device, desc, warmUp, &support);
++        while (!support.isAnswered) {
++            WaitABit();
++        }
++        EXPECT_EQ(support.status, wgpu::UpscalerStatus::Success);
++        // There either is an upscaler or a reason.
++        EXPECT_TRUE(support.IsSupported() || !support.message.empty());
++        return support;
++    }
++
++    // Collects the warnings for the developer until StopLog is called.
++    void StartLog() {
++        device.SetLoggingCallback(
++            [](wgpu::LoggingType, wgpu::StringView message, std::vector<std::string>* log) {
++                log->emplace_back(std::string_view(message));
++            },
++            &mLog);
++    }
++    std::vector<std::string> StopLog() {
++        WaitForAllOperations();
++        device.SetLoggingCallback([](wgpu::LoggingType, wgpu::StringView) {});
++        WaitForAllOperations();
++        return std::exchange(mLog, {});
++    }
++    std::vector<std::string> mLog;
++
+     // How far a channel of a flat image may be off.
+     float GetFlatTolerance(bool denoise) {
+         if (denoise) {
+@@ -350,16 +409,32 @@ TEST_P(UpscaleTests, CreationSizes) {
+             desc.outputSize = output;
+             device.CreateUpscaler(&desc);
+         };
++        // A denoiser that cannot do a size must say so, everything else works with all of them.
++        auto CreateIfSupported = [&](wgpu::Extent2D input, wgpu::Extent2D output) {
++            wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++            desc.maxInputSize = input;
++            desc.outputSize = output;
++            if (GetSupport(desc).IsSupported()) {
++                Create(input, output);
++            } else {
++                EXPECT_TRUE(denoise);
++                ASSERT_DEVICE_ERROR_MSG(Create(input, output), testing::HasSubstr("Nearest size"));
++            }
++        };
+         Create({1920, 1080}, {3840, 2160});
+         Create({2560, 1440}, {3840, 2160});
+         Create({1280, 720}, {3840, 2160});
+-        Create({1477, 831}, {2560, 1440});
+-        Create({64, 64}, {64, 64});
+-        Create({32, 32}, {32, 32});
++        // The size that NGX recommends for a third.
++        Create({853, 480}, {2560, 1440});
++        CreateIfSupported({1477, 831}, {2560, 1440});
++        CreateIfSupported({1000, 562}, {2560, 1440});
++        CreateIfSupported({64, 64}, {64, 64});
++        CreateIfSupported({32, 32}, {32, 32});
+ 
+         // More than 3 times.
+         ASSERT_DEVICE_ERROR(Create({1279, 720}, {3840, 2160}));
+         ASSERT_DEVICE_ERROR(Create({1280, 719}, {3840, 2160}));
++        ASSERT_DEVICE_ERROR(Create({852, 480}, {2560, 1440}));
+         // Downscaling.
+         ASSERT_DEVICE_ERROR(Create({65, 64}, {64, 64}));
+         ASSERT_DEVICE_ERROR(Create({64, 65}, {64, 64}));
+@@ -569,7 +644,8 @@ TEST_P(UpscaleTests, Formats) {
+         Test("autoExposure", [](auto* d) { d->autoExposure = true; });
+         for (wgpu::UpscaleQuality quality :
+              {wgpu::UpscaleQuality::NativeAA, wgpu::UpscaleQuality::Quality,
+-              wgpu::UpscaleQuality::Balanced, wgpu::UpscaleQuality::Performance}) {
++              wgpu::UpscaleQuality::Balanced, wgpu::UpscaleQuality::Performance,
++              wgpu::UpscaleQuality::UltraPerformance}) {
+             // Also the ones that aren't made for this ratio.
+             Test("quality", [&](auto* d) { d->quality = quality; });
+         }
+@@ -820,8 +896,8 @@ TEST_P(UpscaleTests, Reset) {
+         const Pixels fresh = Run(nullptr, false);
+         EXPECT_EQ(fresh, Run(nullptr, true)) << "first use is a reset " << denoise;
+         const Pixels reset = Run(kRed, true);
+-        // DLSS leaves 0.0002 of 0.6.
+-        EXPECT_LE(Worst(reset, Run(kGreen, true)), IsD3D12() ? 0.001f : 0.0f)
++        // DLSS leaves 0.0002 of 0.6 on an RTX 5090, and 0.0015 of 0.8 on an L40S.
++        EXPECT_LE(Worst(reset, Run(kGreen, true)), IsD3D12() ? 0.002f : 0.0f)
+             << "nothing is left of the past " << denoise;
+         if (!IsD3D12()) {
+             // NGX counts the frames also over a reset, which changes the image a little.
+@@ -1368,7 +1444,12 @@ TEST_P(UpscaleTests, SizesAtTheLimits) {
+             wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
+             desc.maxInputSize = sizes.input;
+             desc.outputSize = sizes.output;
+-            wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++            wgpu::Upscaler upscaler;
++            if (denoise && !GetSupport(desc).IsSupported()) {
++                ASSERT_DEVICE_ERROR(upscaler = device.CreateUpscaler(&desc));
++                continue;
++            }
++            upscaler = device.CreateUpscaler(&desc);
+             wgpu::UpscaleInputs inputs = MakeInputs(desc);
+             Submit([&](auto encoder) {
+                 EncodeFill(encoder, inputs.color, "vec4f(0.25, 0.5, 0.75, 1.0)");
+@@ -1477,11 +1558,21 @@ TEST_P(UpscaleTests, CreateAndDrop) {
+         // They leave nothing behind that would make the next one worse.
+         EXPECT_EQ(isSpatial, IsSpatial(device.CreateUpscaler(&desc)));
+ 
+-        // Many at the same time.
++        // Many at the same time. Too many get the built-in filter, but a denoiser has none.
+         std::vector<wgpu::Upscaler> upscalers;
+         for (uint32_t i = 0; i < 24; ++i) {
+-            upscalers.push_back(device.CreateUpscaler(&desc));
++            device.PushErrorScope(wgpu::ErrorFilter::OutOfMemory);
++            wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++            device.PopErrorScope(
++                wgpu::CallbackMode::AllowProcessEvents,
++                [&, upscaler](wgpu::PopErrorScopeStatus, wgpu::ErrorType type, wgpu::StringView) {
++                    if (type == wgpu::ErrorType::NoError) {
++                        upscalers.push_back(upscaler);
++                    }
++                });
+         }
++        WaitForAllOperations();
++        EXPECT_GE(upscalers.size(), denoise ? 8u : 24u);
+         Submit([&](auto encoder) {
+             for (wgpu::Upscaler& upscaler : upscalers) {
+                 encoder.Upscale(upscaler, &inputs);
+@@ -1565,6 +1656,309 @@ TEST_P(UpscaleTests, DeviceLossWithWorkInFlight) {
+     Submit([&](auto encoder) { encoder.Upscale(upscalers[0], &inputs); });
+ }
+ 
++// All the sizes in the answer work, also one after the other, with the kind that it tells.
++TEST_P(UpscaleTests, SupportRange) {
++    constexpr std::array<const char*, 6> kQualities = {
++        "auto", "native", "quality", "balanced", "performance", "ultra performance"};
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        for (uint32_t quality = 0; quality < kQualities.size(); ++quality) {
++            SCOPED_TRACE(absl::StrFormat("denoise %d quality %s", denoise, kQualities[quality]));
++            wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++            desc.outputSize = {1280, 720};
++            desc.quality = static_cast<wgpu::UpscaleQuality>(quality);
++            desc.minInputSize = {};
++            desc.maxInputSize = {};
++            const wgpu::UpscalerSupport support = GetSupport(desc).support;
++            ASSERT_NE(support.kind, wgpu::UpscalerKind::Undefined);
++            const wgpu::Extent2D min = support.minInputSize;
++            const wgpu::Extent2D best = support.recommendedInputSize;
++            const wgpu::Extent2D max = support.maxInputSize;
++            RecordProperty(absl::StrFormat("denoise%d_%u", denoise, quality),
++                           absl::StrFormat("%ux%u <= %ux%u <= %ux%u", min.width, min.height,
++                                           best.width, best.height, max.width, max.height));
++            EXPECT_GE(min.width, desc.outputSize.width / 3);
++            EXPECT_GE(min.height, desc.outputSize.height / 3);
++            EXPECT_LE(min.width, best.width);
++            EXPECT_LE(min.height, best.height);
++            EXPECT_LE(best.width, max.width);
++            EXPECT_LE(best.height, max.height);
++            EXPECT_LE(max.width, desc.outputSize.width);
++            EXPECT_LE(max.height, desc.outputSize.height);
++
++            desc.minInputSize = support.inputSizeCanChange ? min : best;
++            desc.maxInputSize = support.inputSizeCanChange ? max : best;
++            EXPECT_EQ(GetSupport(desc).support.kind, support.kind);
++            wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++            EXPECT_EQ(GetKind(upscaler), support.kind);
++            wgpu::UpscaleInputs inputs = MakeInputs(desc);
++            Submit([&](auto encoder) {
++                EncodeFill(encoder, inputs.color, "vec4f(0.25, 0.5, 0.75, 1.0)");
++                for (wgpu::Extent2D size : {desc.maxInputSize, desc.minInputSize, best}) {
++                    inputs.inputSize = size;
++                    encoder.Upscale(upscaler, &inputs);
++                }
++            });
++            // The denoiser of MetalFX is up to 0.056 off for a third of the size.
++            const float tolerance = denoise && IsMetal() ? 0.075f : GetFlatTolerance(denoise);
++            ExpectUniform(Read(inputs.output), {0.25f, 0.5f, 0.75f}, tolerance,
++                          "after three sizes");
++            EXPECT_EQ(GetKind(upscaler), support.kind);
++        }
++    }
++}
++
++// A denoiser never gets replaced by something else: what doesn't work is refused, with a size that
++// works.
++TEST_P(UpscaleTests, DenoiseSizeErrorsHelp) {
++    DAWN_TEST_UNSUPPORTED_IF(!HasDenoise());
++    uint32_t refused = 0;
++    for (uint32_t percent : {34, 39, 45, 49, 55, 62, 70, 90, 100}) {
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(true);
++        desc.outputSize = {1920, 1080};
++        desc.maxInputSize = {1920 * percent / 100, 1080 * percent / 100};
++        const Support support = GetSupport(desc);
++        if (support.IsSupported()) {
++            EXPECT_EQ(GetKind(device.CreateUpscaler(&desc)), wgpu::UpscalerKind::Learned);
++            continue;
++        }
++        ++refused;
++        ASSERT_DEVICE_ERROR_MSG(device.CreateUpscaler(&desc), testing::HasSubstr(support.message));
++        const std::string kBefore = "Nearest size that works: ";
++        const size_t position = support.message.find(kBefore);
++        ASSERT_NE(position, std::string::npos) << support.message;
++        size_t used = 0;
++        const std::string size = support.message.substr(position + kBefore.size());
++        desc.maxInputSize.width = std::stoul(size, &used);
++        ASSERT_EQ(size[used], 'x');
++        desc.maxInputSize.height = std::stoul(size.substr(used + 1));
++        EXPECT_EQ(GetKind(device.CreateUpscaler(&desc)), wgpu::UpscalerKind::Learned)
++            << support.message;
++    }
++    RecordProperty("refused", std::to_string(refused));
++
++    // More than what one mode of DLSS can do.
++    if (IsD3D12()) {
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(true);
++        desc.outputSize = {1920, 1080};
++        desc.minInputSize = {640, 360};
++        desc.maxInputSize = {1920, 1080};
++        EXPECT_FALSE(GetSupport(desc).IsSupported());
++        ASSERT_DEVICE_ERROR_MSG(device.CreateUpscaler(&desc),
++                                testing::HasSubstr("One of these ranges works"));
++    }
++}
++
++// What cannot work is an answer and not an error of the device.
++TEST_P(UpscaleTests, SupportOfInvalidDescriptors) {
++    auto ExpectUnsupported = [&](std::function<void(wgpu::UpscalerDescriptor*)> change) {
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(false);
++        change(&desc);
++        const Support support = GetSupport(desc, /*warmUp=*/true);
++        EXPECT_FALSE(support.IsSupported());
++        EXPECT_EQ(support.support.maxInputSize.width, 0u);
++    };
++    const uint32_t tooLarge = GetSupportedLimits().maxTextureDimension2D + 1;
++    constexpr uint32_t kMax = std::numeric_limits<uint32_t>::max();
++    ExpectUnsupported([](auto* d) { d->outputSize = {0, 0}; });
++    ExpectUnsupported([](auto* d) { d->outputSize = {31, 64}; });
++    ExpectUnsupported([&](auto* d) { d->outputSize = {tooLarge, 64}; });
++    ExpectUnsupported([](auto* d) { d->outputSize = {kMax, kMax}; });
++    ExpectUnsupported([](auto* d) { d->maxInputSize = {kMax, kMax}; });
++    ExpectUnsupported([](auto* d) { d->maxInputSize = {0, 64}; });
++    ExpectUnsupported([](auto* d) { d->minInputSize = {kMax, 1}; });
++    ExpectUnsupported([](auto* d) { d->minInputSize = {1, 1}; });
++    ExpectUnsupported([](auto* d) { d->quality = static_cast<wgpu::UpscaleQuality>(1234); });
++    if (!HasDenoise()) {
++        ExpectUnsupported([](auto* d) { d->denoise = true; });
++    }
++}
++
++// A device can go away while its warm-ups run.
++TEST_P(UpscaleTests, DestroyDeviceDuringWarmUps) {
++    wgpu::UpscalerDescriptor desc = MakeDescriptor(HasDenoise());
++    std::vector<Support> supports(8);
++    wgpu::Device other = CreateDevice();
++    for (Support& support : supports) {
++        // A size that isn't warm yet.
++        desc.outputSize.width += 2;
++        RequestSupport(other, desc, /*warmUp=*/true, &support);
++    }
++    other.Destroy();
++    other = nullptr;
++    while (!std::ranges::all_of(supports, &Support::isAnswered)) {
++        WaitABit();
++    }
++}
++
++// After a warm-up, making the upscaler doesn't stop the thread for long.
++TEST_P(UpscaleTests, WarmUp) {
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++        desc.maxInputSize = {1280, 720};
++        desc.outputSize = {2560, 1440};
++        const auto start = std::chrono::steady_clock::now();
++        EXPECT_TRUE(GetSupport(desc, /*warmUp=*/true).IsSupported());
++        const auto warm = std::chrono::steady_clock::now();
++        wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++        GetKind(upscaler);
++        const auto end = std::chrono::steady_clock::now();
++        const double warmUp = std::chrono::duration<double>(warm - start).count();
++        const double create = std::chrono::duration<double>(end - warm).count();
++        dawn::InfoLog() << "denoise " << denoise << " warm-up " << warmUp * 1000 << " ms, create "
++                        << create * 1000 << " ms";
++        EXPECT_LT(create, 1.0);
++    }
++}
++
++// The page learns when something else than expected makes the images.
++TEST_P(UpscaleTests, KindChange) {
++    struct Change {
++        uint32_t calls = 0;
++        wgpu::UpscalerStatus status = {};
++        wgpu::UpscalerKind kind = wgpu::UpscalerKind::Undefined;
++        std::string message;
++    };
++    auto OnKindChange = [&](const wgpu::Upscaler& upscaler, wgpu::UpscalerKind known,
++                            Change* change) {
++        upscaler.OnKindChange(known, wgpu::CallbackMode::AllowProcessEvents,
++                              [change](wgpu::UpscalerStatus status, wgpu::UpscalerKind kind,
++                                       wgpu::StringView message) {
++                                  ++change->calls;
++                                  change->status = status;
++                                  change->kind = kind;
++                                  change->message = std::string(std::string_view(message));
++                              });
++    };
++
++    wgpu::UpscalerDescriptor desc = MakeDescriptor(false);
++    // NGX rounds the third up.
++    desc.minInputSize = {kOutputSize.width / 3, kOutputSize.height / 3 + 1};
++    desc.maxInputSize = kOutputSize;
++    wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++    const wgpu::UpscalerKind kind = GetKind(upscaler);
++    wgpu::UpscaleInputs inputs = MakeInputs(desc);
++
++    // Something else is known: answered at once.
++    Change wrong;
++    OnKindChange(upscaler, wgpu::UpscalerKind::Undefined, &wrong);
++    WaitForAllOperations();
++    EXPECT_EQ(wrong.calls, 1u);
++    EXPECT_EQ(wrong.status, wgpu::UpscalerStatus::Success);
++    EXPECT_EQ(wrong.kind, kind);
++
++    // Nothing changes: no answer.
++    Change change;
++    OnKindChange(upscaler, kind, &change);
++    Submit([&](auto encoder) { encoder.Upscale(upscaler, &inputs); });
++    WaitForAllOperations();
++    EXPECT_EQ(change.calls, 0u);
++
++    // DLSS cannot follow an input size that goes from one end to the other in each frame.
++    if (kind == wgpu::UpscalerKind::Learned) {
++        for (uint32_t i = 0; i < 4; ++i) {
++            inputs.inputSize = i % 2 == 0 ? desc.minInputSize : desc.maxInputSize;
++            Submit([&](auto encoder) { encoder.Upscale(upscaler, &inputs); });
++        }
++        WaitForAllOperations();
++        EXPECT_EQ(change.calls, 1u);
++        EXPECT_EQ(change.status, wgpu::UpscalerStatus::Success);
++        EXPECT_EQ(change.kind, wgpu::UpscalerKind::Spatial);
++        EXPECT_THAT(change.message, testing::HasSubstr("size"));
++        EXPECT_EQ(GetKind(upscaler), wgpu::UpscalerKind::Spatial);
++
++        // And that it is back.
++        change = {};
++        OnKindChange(upscaler, wgpu::UpscalerKind::Spatial, &change);
++        for (uint32_t i = 0; i < 70; ++i) {
++            Submit([&](auto encoder) { encoder.Upscale(upscaler, &inputs); });
++        }
++        WaitForAllOperations();
++        EXPECT_EQ(change.calls, 1u);
++        EXPECT_EQ(change.kind, wgpu::UpscalerKind::Learned);
++        change = {};
++        OnKindChange(upscaler, kind, &change);
++    }
++
++    // Too many listeners: the extra ones are cancelled. Then all of them by the end of the
++    // upscaler.
++    std::vector<Change> many(40);
++    for (Change& listener : many) {
++        OnKindChange(upscaler, kind, &listener);
++    }
++    WaitForAllOperations();
++    EXPECT_EQ(change.calls, 0u);
++    EXPECT_EQ(many.front().calls, 0u);
++    EXPECT_EQ(many.back().calls, 1u);
++    upscaler.Destroy();
++    WaitForAllOperations();
++    EXPECT_EQ(change.calls, 1u);
++    EXPECT_EQ(change.status, wgpu::UpscalerStatus::CallbackCancelled);
++    for (const Change& listener : many) {
++        EXPECT_EQ(listener.calls, 1u);
++        EXPECT_EQ(listener.status, wgpu::UpscalerStatus::CallbackCancelled);
++    }
++    change = {};
++    OnKindChange(upscaler, kind, &change);
++    WaitForAllOperations();
++    EXPECT_EQ(change.calls, 1u);
++    EXPECT_EQ(change.status, wgpu::UpscalerStatus::CallbackCancelled);
++
++    // Also on an invalid one, and on one that is dropped.
++    desc.outputSize = {1, 1};
++    ASSERT_DEVICE_ERROR(upscaler = device.CreateUpscaler(&desc));
++    change = {};
++    OnKindChange(upscaler, wgpu::UpscalerKind::Undefined, &change);
++    WaitForAllOperations();
++    EXPECT_EQ(change.calls, 1u);
++    desc.outputSize = kOutputSize;
++    upscaler = device.CreateUpscaler(&desc);
++    change = {};
++    OnKindChange(upscaler, GetKind(upscaler), &change);
++    upscaler = nullptr;
++    WaitForAllOperations();
++    EXPECT_EQ(change.calls, 1u);
++    EXPECT_EQ(change.status, wgpu::UpscalerStatus::CallbackCancelled);
++}
++
++// Mistakes that give a bad image without any error are told, once.
++TEST_P(UpscaleTests, Warnings) {
++    auto Count = [](const std::vector<std::string>& log, const char* text) {
++        return std::ranges::count_if(
++            log, [&](const std::string& line) { return line.find(text) != std::string::npos; });
++    };
++    // The same jitter comes again after so many pictures, and each picture is a new start or not.
++    for (auto [pictures, reset] : {std::pair(8, false), {2, false}, {1, true}, {1, false}}) {
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(false);
++        wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++        wgpu::UpscaleInputs inputs = MakeInputs(desc);
++        inputs.reset = reset;
++        StartLog();
++        for (int i = 0; i < 130; ++i) {
++            inputs.jitterX = static_cast<float>(i % pictures) / 8.0f - 0.45f;
++            Submit([&](auto encoder) { encoder.Upscale(upscaler, &inputs); });
++        }
++        EXPECT_EQ(Count(StopLog(), "same jitter"), pictures == 1 && !reset ? 1 : 0);
++    }
++
++    if (HasDenoise() && IsD3D12()) {
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(true);
++        wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++        wgpu::UpscaleInputs inputs = MakeInputs(desc);
++        inputs.exposure = MakeTexture(wgpu::TextureFormat::R16Float, {1, 1}, kInputUsage);
++        StartLog();
++        for (uint32_t frame = 0; frame < 3; ++frame) {
++            Submit([&](auto encoder) { encoder.Upscale(upscaler, &inputs); });
++        }
++        EXPECT_EQ(Count(StopLog(), "ignores `exposure`"), 1);
++    }
++}
++
+ DAWN_INSTANTIATE_TEST(UpscaleTests,
+                       D3D12Backend(),
+                       D3D12Backend({"d3d12_always_use_typeless_formats_for_castable_texture"}),
+diff --git a/src/dawn/tests/unittests/native/UpscalerSupportTests.cpp b/src/dawn/tests/unittests/native/UpscalerSupportTests.cpp
+new file mode 100644
+index 000000000..02a29dfc3
+--- /dev/null
++++ b/src/dawn/tests/unittests/native/UpscalerSupportTests.cpp
+@@ -0,0 +1,371 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include <gtest/gtest.h>
++
++#include <atomic>
++#include <chrono>
++#include <future>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include "dawn/dawn_proc.h"
++#include "dawn/native/DawnNative.h"
++#include "dawn/wire/WireClient.h"
++#include "dawn/wire/WireServer.h"
++#include "src/dawn/native/Device.h"
++#include "src/dawn/native/Instance.h"
++#include "src/dawn/native/Upscaler.h"
++#include "src/dawn/utils/TerribleCommandBuffer.h"
++
++namespace dawn::native {
++namespace {
++
++// Keeps the queue of the upscalers busy, so that a request surely isn't done before Open.
++class ClosedQueue {
++  public:
++    explicit ClosedQueue(WGPUInstance instance = nullptr) : mInstance(FromAPI(instance)) {
++        RunUpscalerTask(mInstance, [opened = mOpen.get_future().share()] { opened.wait(); });
++    }
++    ~ClosedQueue() { Open(); }
++
++    // Returns when all that the instance has in the queue is done.
++    void Open() {
++        if (!std::exchange(mIsOpen, true)) {
++            mOpen.set_value();
++            std::promise<void> done;
++            RunUpscalerTask(mInstance, [&] { done.set_value(); });
++            done.get_future().wait();
++        }
++    }
++
++  private:
++    // Only compared: it may be gone.
++    const InstanceBase* mInstance;
++    bool mIsOpen = false;
++    std::promise<void> mOpen;
++};
++
++struct Answer {
++    int calls = 0;
++    wgpu::UpscalerStatus status = {};
++    std::string message;
++};
++
++// Native's, but notes on which thread the server gets its answer.
++std::thread::id gServerThread;
++std::atomic<uint32_t> gAnswersOnOtherThreads;
++WGPUFuture ObservedRequest(WGPUDevice device,
++                           const WGPUUpscalerDescriptor* descriptor,
++                           WGPUBool warmUp,
++                           WGPUUpscalerSupportCallbackInfo info) {
++    auto* original = new WGPUUpscalerSupportCallbackInfo(info);
++    info.callback = [](WGPUUpscalerStatus status, const WGPUUpscalerSupport* support,
++                       WGPUStringView message, void* userdata, void*) {
++        std::unique_ptr<WGPUUpscalerSupportCallbackInfo> server(
++            static_cast<WGPUUpscalerSupportCallbackInfo*>(userdata));
++        gAnswersOnOtherThreads += std::this_thread::get_id() != gServerThread;
++        server->callback(status, support, message, server->userdata1, server->userdata2);
++    };
++    info.userdata1 = original;
++    return GetProcs().deviceRequestUpscalerSupport(device, descriptor, warmUp, info);
++}
++
++// A real server of the wire on the null backend, with spontaneous callbacks like in Chromium.
++class UpscalerSupportTests : public testing::Test {
++  protected:
++    void SetUp() override {
++        gServerThread = std::this_thread::get_id();
++        gAnswersOnOtherThreads = 0;
++        DawnProcTable procs = GetProcs();
++        procs.deviceRequestUpscalerSupport = ObservedRequest;
++        wire::WireClientDescriptor clientDesc = {};
++        clientDesc.serializer = &mToServer;
++        mClient = std::make_unique<wire::WireClient>(clientDesc);
++        mToClient.SetHandler(mClient.get());
++        wire::WireServerDescriptor serverDesc = {};
++        serverDesc.procs = &procs;
++        serverDesc.serializer = &mToClient;
++        serverDesc.useSpontaneousCallbacks = true;
++        mServer = std::make_unique<wire::WireServer>(serverDesc);
++        mToServer.SetHandler(mServer.get());
++        dawnProcSetProcs(&wire::client::GetProcs());
++
++        nativeInstance = procs.createInstance(nullptr);
++        auto reserved = mClient->ReserveInstance();
++        instance = wgpu::Instance::Acquire(reserved.instance);
++        ASSERT_TRUE(mServer->InjectInstance(nativeInstance, reserved.handle));
++
++        device = MakeDevice();
++        const wire::Handle handle = mClient->GetWireHandle(device.Get());
++        nativeDevice = mServer->GetDevice(handle.id, handle.generation);
++    }
++
++    // On the null backend, which answers like one whose GPU has no upscaler.
++    wgpu::Device MakeDevice() {
++        // An adapter gives one device.
++        wgpu::RequestAdapterOptions options = {};
++        options.backendType = wgpu::BackendType::Null;
++        wgpu::Adapter adapter;
++        instance.RequestAdapter(&options, wgpu::CallbackMode::AllowSpontaneous,
++                                [&](wgpu::RequestAdapterStatus, wgpu::Adapter result,
++                                    wgpu::StringView) { adapter = std::move(result); });
++        Process();
++        wgpu::Device made;
++        adapter.RequestDevice(static_cast<const wgpu::DeviceDescriptor*>(nullptr),
++                              wgpu::CallbackMode::AllowSpontaneous,
++                              [&](wgpu::RequestDeviceStatus, wgpu::Device result,
++                                  wgpu::StringView) { made = std::move(result); });
++        Process();
++        const wire::Handle handle = mClient->GetWireHandle(made.Get());
++        struct Access : DeviceBase {
++            using DeviceBase::ForceEnableFeatureForTesting;
++        };
++        (FromAPI(mServer->GetDevice(handle.id, handle.generation))
++             ->*&Access::ForceEnableFeatureForTesting)(Feature::TemporalUpscale);
++        return made;
++    }
++
++    void TearDown() override {
++        device = nullptr;
++        instance = nullptr;
++        DestroyServer();
++        mClient = nullptr;
++        if (nativeInstance != nullptr) {
++            GetProcs().instanceRelease(nativeInstance);
++        }
++        dawnProcSetProcs(nullptr);
++    }
++
++    // What the decoder of the GPU process does for each batch of commands, and while it waits.
++    void Process() {
++        ASSERT_TRUE(mToServer.Flush());
++        InstanceProcessEvents(nativeInstance);
++        ASSERT_TRUE(mToClient.Flush());
++    }
++
++    // What the decoder does at its end.
++    void DestroyServer() {
++        if (mServer != nullptr) {
++            GetProcs().deviceDestroy(nativeDevice);
++            mToServer.SetHandler(nullptr);
++            mServer = nullptr;
++        }
++    }
++
++    void Request(Answer* answer, bool warmUp = true) { RequestOn(device, answer, warmUp); }
++
++    void RequestOn(wgpu::Device& target, Answer* answer, bool warmUp) {
++        wgpu::UpscalerDescriptor desc = {};
++        desc.outputSize = {1280, 720};
++        target.RequestUpscalerSupport(
++            &desc, warmUp, wgpu::CallbackMode::AllowSpontaneous,
++            [answer](wgpu::UpscalerStatus status, const wgpu::UpscalerSupport*,
++                     wgpu::StringView message) {
++                *answer = {answer->calls + 1, status, std::string(std::string_view(message))};
++            });
++    }
++
++    // The page goes away while a request runs, or before its answer is sent.
++    void TestDestroyServer(bool isRequestDone) {
++        Answer answer;
++        ClosedQueue queue(nativeInstance);
++        Request(&answer);
++        Process();
++        if (isRequestDone) {
++            queue.Open();
++        }
++        DestroyServer();
++        queue.Open();
++        InstanceProcessEvents(nativeInstance);
++        EXPECT_EQ(gAnswersOnOtherThreads, 0u);
++        EXPECT_EQ(answer.calls, 0);
++        // Only the client answers now, when nothing keeps its instance any more.
++        device = nullptr;
++        instance = nullptr;
++        EXPECT_EQ(answer.calls, 1);
++        EXPECT_EQ(answer.status, wgpu::UpscalerStatus::CallbackCancelled);
++    }
++
++    WGPUInstance nativeInstance = nullptr;
++    WGPUDevice nativeDevice = nullptr;
++    wgpu::Instance instance;
++    wgpu::Device device;
++
++  private:
++    utils::TerribleCommandBuffer mToServer;
++    utils::TerribleCommandBuffer mToClient;
++    std::unique_ptr<wire::WireClient> mClient;
++    std::unique_ptr<wire::WireServer> mServer;
++};
++
++// Everything runs one after the other, in order.
++TEST_F(UpscalerSupportTests, OneQueue) {
++    std::atomic<int> started = 0;
++    std::atomic<int> done = 0;
++    {
++        ClosedQueue queue;
++        for (int i = 0; i < 20; ++i) {
++            RunUpscalerTask(nullptr, [&, i] {
++                EXPECT_EQ(started++, i);
++                std::this_thread::sleep_for(std::chrono::milliseconds(1));
++                EXPECT_EQ(done++, i);
++            });
++        }
++        EXPECT_EQ(started, 0);
++    }
++    EXPECT_EQ(done, 20);
++}
++
++// A settings menu asks for all that there is, and the game creates one meanwhile.
++TEST_F(UpscalerSupportTests, QuestionsDoNotBlockCreation) {
++    std::vector<Answer> answers(31);
++    ClosedQueue queue(nativeInstance);
++    for (Answer& answer : answers) {
++        Request(&answer, /*warmUp=*/&answer == &answers.back());
++    }
++    Process();
++    queue.Open();
++    Process();
++    for (const Answer& answer : answers) {
++        EXPECT_EQ(answer.calls, 1);
++        EXPECT_EQ(answer.status, wgpu::UpscalerStatus::Success);
++    }
++}
++
++// A page with many devices has as many requests as one with a single device, and another page only
++// waits for one of them.
++TEST_F(UpscalerSupportTests, PagesTakeTurns) {
++    std::vector<wgpu::Device> devices;
++    for (int i = 0; i < 16; ++i) {
++        devices.push_back(MakeDevice());
++    }
++    std::vector<Answer> answers(devices.size() * 2);
++    ClosedQueue queue(nativeInstance);
++    for (size_t i = 0; i < answers.size(); ++i) {
++        RequestOn(devices[i % devices.size()], &answers[i], /*warmUp=*/true);
++    }
++    Process();
++    for (size_t i = 0; i < answers.size(); ++i) {
++        EXPECT_EQ(answers[i].calls, i < kMaxUpscalerWarmUps ? 0 : 1);
++    }
++    // The other page comes last, and its turn is after the task that runs.
++    std::atomic<int> tasks = 0;
++    int before = -1;
++    for (int i = 0; i < 20; ++i) {
++        RunUpscalerTask(FromAPI(nativeInstance), [&] { ++tasks; });
++    }
++    WGPUInstance other = GetProcs().createInstance(nullptr);
++    RunUpscalerTask(FromAPI(other), [&] { before = tasks; });
++    queue.Open();
++    Process();
++    EXPECT_EQ(tasks, 20);
++    EXPECT_EQ(before, 0);
++    for (const Answer& answer : answers) {
++        EXPECT_EQ(answer.calls, 1);
++    }
++    GetProcs().instanceRelease(other);
++}
++
++// The decoder can release the last reference to the instance while a request runs.
++TEST_F(UpscalerSupportTests, DropInstanceDuringRequest) {
++    Answer answer;
++    ClosedQueue queue(nativeInstance);
++    Request(&answer);
++    Process();
++    DestroyServer();
++    device = nullptr;
++    instance = nullptr;
++    GetProcs().instanceRelease(nativeInstance);
++    nativeInstance = nullptr;
++    queue.Open();
++    EXPECT_EQ(answer.calls, 1);
++    EXPECT_EQ(answer.status, wgpu::UpscalerStatus::CallbackCancelled);
++}
++
++// A wait for the future needs nobody who processes the events of the instance.
++TEST_F(UpscalerSupportTests, WaitAny) {
++    int calls = 0;
++    WGPUUpscalerDescriptor desc = WGPU_UPSCALER_DESCRIPTOR_INIT;
++    desc.outputSize = {1280, 720};
++    WGPUFutureWaitInfo wait = {};
++    {
++        ClosedQueue queue(nativeInstance);
++        wait.future = GetProcs().deviceRequestUpscalerSupport(
++            nativeDevice, &desc, /*warmUp=*/true,
++            {nullptr, WGPUCallbackMode_WaitAnyOnly,
++             [](WGPUUpscalerStatus, const WGPUUpscalerSupport*, WGPUStringView, void* count,
++                void*) { ++*static_cast<int*>(count); },
++             &calls, nullptr});
++        EXPECT_EQ(GetProcs().instanceWaitAny(nativeInstance, 1, &wait, 0), WGPUWaitStatus_TimedOut);
++    }
++    EXPECT_EQ(GetProcs().instanceWaitAny(nativeInstance, 1, &wait, 0), WGPUWaitStatus_Success);
++    EXPECT_EQ(calls, 1);
++}
++
++// The page destroys its device while requests run. It cannot fill the queue, and what it left there
++// is skipped.
++TEST_F(UpscalerSupportTests, DestroyDeviceDuringRequests) {
++    constexpr uint32_t kMax = kMaxUpscalerWarmUps;
++    std::vector<Answer> answers(kMax + 1);
++    ClosedQueue queue(nativeInstance);
++    for (Answer& answer : answers) {
++        Request(&answer);
++    }
++    Process();
++    EXPECT_EQ(answers[kMax - 1].calls, 0);
++    EXPECT_EQ(answers[kMax].calls, 1);
++    EXPECT_EQ(answers[kMax].status, wgpu::UpscalerStatus::Error);
++    device.Destroy();
++    Process();
++    queue.Open();
++    // The answers wait for the thread of the server.
++    EXPECT_EQ(gAnswersOnOtherThreads, 0u);
++    answers[kMax] = {};
++    Request(&answers[kMax]);
++    Process();
++    for (const Answer& answer : answers) {
++        EXPECT_EQ(answer.calls, 1);
++        EXPECT_EQ(answer.status, wgpu::UpscalerStatus::Success);
++        EXPECT_EQ(answer.message, "The device is lost.");
++    }
++}
++
++TEST_F(UpscalerSupportTests, DestroyServerDuringRequest) {
++    TestDestroyServer(/*isRequestDone=*/false);
++}
++
++TEST_F(UpscalerSupportTests, DestroyServerBeforeAnswerIsSent) {
++    TestDestroyServer(/*isRequestDone=*/true);
++}
++
++}  // anonymous namespace
++}  // namespace dawn::native
+diff --git a/src/dawn/wire/client/Device.cpp b/src/dawn/wire/client/Device.cpp
+index ba72c2d91..12f03422e 100644
+--- a/src/dawn/wire/client/Device.cpp
++++ b/src/dawn/wire/client/Device.cpp
+@@ -87,6 +87,50 @@ class PopErrorScopeEvent final : public TrackedEvent {
+     std::string mMessage;
+ };
+ 
++class RequestUpscalerSupportEvent final : public TrackedEvent {
++  public:
++    static constexpr EventType kType = EventType::RequestUpscalerSupport;
++
++    explicit RequestUpscalerSupportEvent(const WGPUUpscalerSupportCallbackInfo& callbackInfo)
++        : TrackedEvent(callbackInfo.mode),
++          mCallback(callbackInfo.callback),
++          mUserdata1(callbackInfo.userdata1),
++          mUserdata2(callbackInfo.userdata2) {}
++
++    EventType GetType() override { return kType; }
++
++    WireResult ReadyHook(FutureID futureID,
++                         wgpu::UpscalerStatus status,
++                         const UpscalerSupport* support,
++                         StringView message) {
++        mStatus = status;
++        mSupport = *support;
++        mMessage = message;
++        return WireResult::Success;
++    }
++
++  private:
++    void CompleteImpl(FutureID futureID, EventCompletionType completionType) override {
++        if (completionType == EventCompletionType::Shutdown) {
++            mStatus = wgpu::UpscalerStatus::CallbackCancelled;
++            mSupport = {};
++            mMessage = "";
++        }
++        if (mCallback) {
++            mCallback(ToAPI(mStatus), ToAPI(&mSupport), ToOutputStringView(mMessage),
++                      mUserdata1.ExtractAsDangling(), mUserdata2.ExtractAsDangling());
++        }
++    }
++
++    WGPUUpscalerSupportCallback mCallback;
++    raw_ptr<void> mUserdata1;
++    raw_ptr<void> mUserdata2;
++
++    wgpu::UpscalerStatus mStatus = {};
++    UpscalerSupport mSupport = {};
++    std::string mMessage;
++};
++
+ template <typename PipelineT, EventType Type, typename CallbackInfoT, typename CreateErrorCmdT>
+ class CreatePipelineEventBase : public TrackedEvent {
+   public:
+@@ -413,6 +457,35 @@ Upscaler* Device::APICreateUpscaler(const UpscalerDescriptor* descriptor) {
+     return Upscaler::Create(this, descriptor);
+ }
+ 
++Future Device::APIRequestUpscalerSupport(const UpscalerDescriptor* descriptor,
++                                         bool warmUp,
++                                         const WGPUUpscalerSupportCallbackInfo& callbackInfo) {
++    Client* client = GetClient();
++    auto [futureIDInternal, tracked] =
++        GetEventManager().TrackEvent(AcquireRef(new RequestUpscalerSupportEvent(callbackInfo)));
++    if (!tracked) {
++        return {futureIDInternal};
++    }
++
++    DeviceRequestUpscalerSupportCmd cmd;
++    cmd.deviceId = GetWireHandle(client).id;
++    cmd.instanceId = GetInstance()->GetWireHandle(client).id;
++    cmd.future = {futureIDInternal};
++    cmd.descriptor = ToWireCmd(descriptor);
++    cmd.warmUp = warmUp;
++    client->SerializeCommand(std::move(cmd));
++    return {futureIDInternal};
++}
++
++WireResult Client::DoDeviceRequestUpscalerSupportCallback(ObjectId instanceId,
++                                                          Future future,
++                                                          wgpu::UpscalerStatus status,
++                                                          const UpscalerSupport* support,
++                                                          StringView message) {
++    return SetFutureReady<RequestUpscalerSupportEvent>(instanceId, future.id, status, support,
++                                                       message);
++}
++
+ Adapter* Device::APIGetAdapter() const {
+     Ref<Adapter> adapter = mAdapter;
+     return ReturnToAPI2(std::move(adapter));
+diff --git a/src/dawn/wire/client/Device.h b/src/dawn/wire/client/Device.h
+index 9694ecbc0..680cfab64 100644
+--- a/src/dawn/wire/client/Device.h
++++ b/src/dawn/wire/client/Device.h
+@@ -91,6 +91,9 @@ class Device final : public RefCountedWithExternalCount<ObjectWithEventsBase> {
+     Texture* APICreateTexture(const TextureDescriptor* descriptor);
+     Texture* APICreateErrorTexture(const TextureDescriptor* descriptor);
+     Upscaler* APICreateUpscaler(const UpscalerDescriptor* descriptor);
++    Future APIRequestUpscalerSupport(const UpscalerDescriptor* descriptor,
++                                     bool warmUp,
++                                     const WGPUUpscalerSupportCallbackInfo& callbackInfo);
+ 
+     wgpu::Status APIGetLimits(Limits* limits) const;
+     Future APIGetLostFuture();
+diff --git a/src/dawn/wire/client/EventManager.h b/src/dawn/wire/client/EventManager.h
+index 9c4ce6c80..eb3537d84 100644
+--- a/src/dawn/wire/client/EventManager.h
++++ b/src/dawn/wire/client/EventManager.h
+@@ -59,6 +59,8 @@ enum class EventType {
+     PopErrorScope,
+     RequestAdapter,
+     RequestDevice,
++    RequestUpscalerSupport,
++    UpscalerKindChange,
+     WorkDone,
+ };
+ 
+diff --git a/src/dawn/wire/client/Upscaler.cpp b/src/dawn/wire/client/Upscaler.cpp
+index 3e3e3f08d..ae40a8171 100644
+--- a/src/dawn/wire/client/Upscaler.cpp
++++ b/src/dawn/wire/client/Upscaler.cpp
+@@ -27,17 +27,69 @@
+ 
+ #include "src/dawn/wire/client/Upscaler.h"
+ 
++#include <string>
+ #include <utility>
+ 
++#include "partition_alloc/pointers/raw_ptr.h"
++#include "src/dawn/common/StringViewUtils.h"
+ #include "src/dawn/wire/client/Client.h"
+ #include "src/dawn/wire/client/Device.h"
++#include "src/dawn/wire/client/EventManager.h"
+ 
+ namespace dawn::wire::client {
+ 
++namespace {
++
++class UpscalerKindChangeEvent final : public TrackedEvent {
++  public:
++    static constexpr EventType kType = EventType::UpscalerKindChange;
++
++    explicit UpscalerKindChangeEvent(const WGPUUpscalerKindChangeCallbackInfo& callbackInfo)
++        : TrackedEvent(callbackInfo.mode),
++          mCallback(callbackInfo.callback),
++          mUserdata1(callbackInfo.userdata1),
++          mUserdata2(callbackInfo.userdata2) {}
++
++    EventType GetType() override { return kType; }
++
++    WireResult ReadyHook(FutureID futureID,
++                         wgpu::UpscalerStatus status,
++                         wgpu::UpscalerKind kind,
++                         StringView message) {
++        mStatus = status;
++        mKind = kind;
++        mMessage = message;
++        return WireResult::Success;
++    }
++
++  private:
++    void CompleteImpl(FutureID futureID, EventCompletionType completionType) override {
++        if (completionType == EventCompletionType::Shutdown) {
++            mStatus = wgpu::UpscalerStatus::CallbackCancelled;
++            mKind = wgpu::UpscalerKind::Undefined;
++            mMessage = "";
++        }
++        if (mCallback) {
++            mCallback(ToAPI(mStatus), ToAPI(mKind), ToOutputStringView(mMessage),
++                      mUserdata1.ExtractAsDangling(), mUserdata2.ExtractAsDangling());
++        }
++    }
++
++    WGPUUpscalerKindChangeCallback mCallback;
++    raw_ptr<void> mUserdata1;
++    raw_ptr<void> mUserdata2;
++
++    wgpu::UpscalerStatus mStatus = {};
++    wgpu::UpscalerKind mKind = wgpu::UpscalerKind::Undefined;
++    std::string mMessage;
++};
++
++}  // namespace
++
+ // static
+ Upscaler* Upscaler::Create(Device* device, const UpscalerDescriptor* descriptor) {
+     Client* client = device->GetClient();
+-    Ref<Upscaler> upscaler = client->Make<Upscaler>();
++    Ref<Upscaler> upscaler = client->Make<Upscaler>(device->GetInstance());
+ 
+     DeviceCreateUpscalerCmd cmd;
+     cmd.self = ToAPI(device);
+@@ -53,8 +105,6 @@ Upscaler* Upscaler::Create(Device* device, const UpscalerDescriptor* descriptor)
+     return ReturnToAPI2(std::move(upscaler));
+ }
+ 
+-Upscaler::Upscaler(const ObjectBaseParams& params) : ObjectBase(params) {}
+-
+ Upscaler::~Upscaler() = default;
+ 
+ ObjectType Upscaler::GetObjectType() const {
+@@ -65,8 +115,39 @@ wgpu::UpscalerKind Upscaler::APIGetKind() const {
+     return mKind;
+ }
+ 
++Future Upscaler::APIOnKindChange(wgpu::UpscalerKind knownKind,
++                                 const WGPUUpscalerKindChangeCallbackInfo& callbackInfo) {
++    Client* client = GetClient();
++    auto [futureIDInternal, tracked] =
++        GetEventManager().TrackEvent(AcquireRef(new UpscalerKindChangeEvent(callbackInfo)));
++    if (!tracked) {
++        return {futureIDInternal};
++    }
++
++    UpscalerOnKindChangeCmd cmd;
++    cmd.upscalerId = GetWireHandle(client).id;
++    cmd.instanceId = GetInstance()->GetWireHandle(client).id;
++    cmd.future = {futureIDInternal};
++    cmd.knownKind = knownKind;
++    client->SerializeCommand(std::move(cmd));
++    return {futureIDInternal};
++}
++
+ void Upscaler::OnKind(wgpu::UpscalerKind kind) {
+     mKind = kind;
+ }
+ 
++WireResult Client::DoUpscalerOnKindChangeCallback(ObjectId instanceId,
++                                                  Future future,
++                                                  Upscaler* upscaler,
++                                                  wgpu::UpscalerStatus status,
++                                                  wgpu::UpscalerKind kind,
++                                                  StringView message) {
++    // The upscaler might have been released so null isn't an error.
++    if (upscaler != nullptr && status == wgpu::UpscalerStatus::Success) {
++        upscaler->OnKind(kind);
++    }
++    return SetFutureReady<UpscalerKindChangeEvent>(instanceId, future.id, status, kind, message);
++}
++
+ }  // namespace dawn::wire::client
+diff --git a/src/dawn/wire/client/Upscaler.h b/src/dawn/wire/client/Upscaler.h
+index 7480dfbfb..54ba2e614 100644
+--- a/src/dawn/wire/client/Upscaler.h
++++ b/src/dawn/wire/client/Upscaler.h
+@@ -38,11 +38,11 @@ namespace dawn::wire::client {
+ 
+ class Device;
+ 
+-class Upscaler final : public ObjectBase {
++class Upscaler final : public ObjectWithEventsBase {
+   public:
+     static Upscaler* Create(Device* device, const UpscalerDescriptor* descriptor);
+ 
+-    explicit Upscaler(const ObjectBaseParams& params);
++    using ObjectWithEventsBase::ObjectWithEventsBase;
+     ~Upscaler() override;
+ 
+     ObjectType GetObjectType() const override;
+@@ -50,6 +50,8 @@ class Upscaler final : public ObjectBase {
+     // Undefined until the server has answered. The answer comes before the one of an error scope
+     // that is popped after the creation.
+     wgpu::UpscalerKind APIGetKind() const;
++    Future APIOnKindChange(wgpu::UpscalerKind knownKind,
++                           const WGPUUpscalerKindChangeCallbackInfo& callbackInfo);
+ 
+     void OnKind(wgpu::UpscalerKind kind);
+ 
+diff --git a/src/dawn/wire/server/Server.h b/src/dawn/wire/server/Server.h
+index 0a69c3219..8a79de813 100644
+--- a/src/dawn/wire/server/Server.h
++++ b/src/dawn/wire/server/Server.h
+@@ -142,6 +142,21 @@ struct ErrorScopeUserdata : CallbackUserdata {
+     Future future{};
+ };
+ 
++struct RequestUpscalerSupportUserdata : CallbackUserdata {
++    using CallbackUserdata::CallbackUserdata;
++
++    ObjectId instanceId = 0;
++    Future future{};
++};
++
++struct UpscalerOnKindChangeUserdata : CallbackUserdata {
++    using CallbackUserdata::CallbackUserdata;
++
++    ObjectHandle upscaler;
++    ObjectId instanceId = 0;
++    Future future{};
++};
++
+ struct ShaderModuleGetCompilationInfoUserdata : CallbackUserdata {
+     using CallbackUserdata::CallbackUserdata;
+ 
+@@ -279,6 +294,14 @@ class Server : public ServerBase {
+                                wgpu::PopErrorScopeStatus status,
+                                wgpu::ErrorType type,
+                                StringView message);
++    void OnDeviceRequestUpscalerSupport(RequestUpscalerSupportUserdata* userdata,
++                                        wgpu::UpscalerStatus status,
++                                        const UpscalerSupport* support,
++                                        StringView message);
++    void OnUpscalerKindChange(UpscalerOnKindChangeUserdata* userdata,
++                              wgpu::UpscalerStatus status,
++                              wgpu::UpscalerKind kind,
++                              StringView message);
+     void OnBufferMapAsyncCallback(MapUserdata* userdata,
+                                   wgpu::MapAsyncStatus status,
+                                   StringView message);
+diff --git a/src/dawn/wire/server/ServerUpscaler.cpp b/src/dawn/wire/server/ServerUpscaler.cpp
+index 80ec33f8d..a92d83b17 100644
+--- a/src/dawn/wire/server/ServerUpscaler.cpp
++++ b/src/dawn/wire/server/ServerUpscaler.cpp
+@@ -40,4 +40,63 @@ WireResult Server::DoUpscalerQueryKind(Known<WGPUUpscaler> upscaler) {
+     return WireResult::Success;
+ }
+ 
++WireResult Server::DoDeviceRequestUpscalerSupport(Known<WGPUDevice> device,
++                                                  Known<WGPUInstance> instance,
++                                                  Future future,
++                                                  const UpscalerDescriptor* descriptor,
++                                                  wgpu::Bool warmUp) {
++    auto userdata = MakeUserdata<RequestUpscalerSupportUserdata>();
++    userdata->instanceId = instance.id;
++    userdata->future = future;
++
++    mProcs->deviceRequestUpscalerSupport(
++        device->handle, ToAPI(descriptor), warmUp,
++        MakeCallbackInfo<WGPUUpscalerSupportCallbackInfo, &Server::OnDeviceRequestUpscalerSupport>(
++            userdata.release()));
++    return WireResult::Success;
++}
++
++void Server::OnDeviceRequestUpscalerSupport(RequestUpscalerSupportUserdata* userdata,
++                                            wgpu::UpscalerStatus status,
++                                            const UpscalerSupport* support,
++                                            StringView message) {
++    ReturnDeviceRequestUpscalerSupportCallbackCmd cmd;
++    cmd.instanceId = userdata->instanceId;
++    cmd.future = userdata->future;
++    cmd.status = status;
++    cmd.support = support;
++    cmd.message = message;
++    SerializeCommand(std::move(cmd));
++}
++
++WireResult Server::DoUpscalerOnKindChange(Known<WGPUUpscaler> upscaler,
++                                          Known<WGPUInstance> instance,
++                                          Future future,
++                                          wgpu::UpscalerKind knownKind) {
++    auto userdata = MakeUserdata<UpscalerOnKindChangeUserdata>();
++    userdata->upscaler = upscaler.AsHandle();
++    userdata->instanceId = instance.id;
++    userdata->future = future;
++
++    mProcs->upscalerOnKindChange(
++        upscaler->handle, ToAPI(knownKind),
++        MakeCallbackInfo<WGPUUpscalerKindChangeCallbackInfo, &Server::OnUpscalerKindChange>(
++            userdata.release()));
++    return WireResult::Success;
++}
++
++void Server::OnUpscalerKindChange(UpscalerOnKindChangeUserdata* userdata,
++                                  wgpu::UpscalerStatus status,
++                                  wgpu::UpscalerKind kind,
++                                  StringView message) {
++    ReturnUpscalerOnKindChangeCallbackCmd cmd;
++    cmd.instanceId = userdata->instanceId;
++    cmd.future = userdata->future;
++    cmd.upscaler = userdata->upscaler;
++    cmd.status = status;
++    cmd.kind = kind;
++    cmd.message = message;
++    SerializeCommand(std::move(cmd));
++}
++
+ }  // namespace dawn::wire::server

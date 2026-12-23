@@ -1,0 +1,60 @@
+diff --git a/content/browser/child_process_launcher_helper_mac.cc b/content/browser/child_process_launcher_helper_mac.cc
+index 5a61e89d7baadf76737cffc9ab43198c3b490dc3..f12b3e02c0b0242d49cc3181d943f606c0139065 100644
+--- a/content/browser/child_process_launcher_helper_mac.cc
++++ b/content/browser/child_process_launcher_helper_mac.cc
+@@ -7,6 +7,8 @@
+ #include "base/apple/mach_port_rendezvous.h"
+ #include "base/command_line.h"
+ #include "base/containers/flat_map.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/no_destructor.h"
+ #include "base/path_service.h"
+ #include "base/posix/global_descriptors.h"
+@@ -114,6 +116,17 @@ bool ChildProcessLauncherHelper::BeforeLaunchOnLauncherThread(
+   options->enable_cpu_security_mitigations =
+       delegate_->EnableCpuSecurityMitigations();
+   options->process_requirement = delegate_->GetProcessRequirement();
++  if (GetProcessType() == switches::kGpuProcess) {
++    // Ignis: MetalFX crashes when its temporary folder is refused while the
++    // working directory is writable (a game folder, for example).
++    options->current_directory = base::FilePath("/");
++    // Its temporary files must go where gpu.sb allows them, whatever TMPDIR the
++    // browser was started with.
++    options->environment.insert_or_assign(
++        "TMPDIR",
++        base::GetDarwinUserDirectory(base::DarwinUserDirectory::kUserTemp)
++            .value());
++  }
+ 
+   auto sandbox_type =
+       sandbox::policy::SandboxTypeFromCommandLine(*command_line_);
+diff --git a/sandbox/policy/mac/gpu.sb b/sandbox/policy/mac/gpu.sb
+index 9110a1f372620eff40c066243682fd3e546b9948..69bca771fe15e4dc749a4ee0c482b43b094740fd 100644
+--- a/sandbox/policy/mac/gpu.sb
++++ b/sandbox/policy/mac/gpu.sb
+@@ -129,6 +129,24 @@
+     (string-append
+       (param darwin-user-temp-dir) "/com.apple.MetalPerformanceShadersGraph")))
+ 
++; Ignis: MetalFX runs part of its temporal scaler on the Neural Engine and hands
++; that service read access to the network file it made in the folder above.
++; Without this rule every new scaler blocks the GPU queue for about 4 seconds.
++(allow file-issue-extension
++  (require-all
++    (extension-class "com.apple.app-sandbox.read")
++    (subpath
++      (string-append
++        (param darwin-user-temp-dir)
++        "/com.apple.MetalPerformanceShadersGraph"))))
++
++; Ignis: on GPUs with neural accelerators (M5) MetalFX compiles its network on
++; the device and maps <temp>/payload-<hex>.bin while it does. When that file is
++; refused, macOS ends the whole GPU process.
++(allow file-read* file-write-create file-write-unlink
++  (regex (string-append
++    "^" (regex-quote (param darwin-user-temp-dir)) #"/payload-[0-9a-f]+\.bin$")))
++
+ ; Metal issues a sandbox extension to permit MTLCompilerService to read source
+ ; files from disk. It's much broader than we'd like, but is only known to be
+ ; needed on macOS 14 when running under `/Volumes/` (see

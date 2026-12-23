@@ -1,0 +1,381 @@
+diff --git a/chrome/app/theme/ignis/README.md b/chrome/app/theme/ignis/README.md
+index 0f093975f22dba1ba372c6cdfb031d33356d6f61..322ca74cff8cfe2b47b0c549bfc52ea642bf0465 100644
+--- a/chrome/app/theme/ignis/README.md
++++ b/chrome/app/theme/ignis/README.md
+@@ -60,7 +60,9 @@ is a *slot* name, not the product name; it stays when the product is renamed.
+   `App Paths\chrome.exe` (it would overwrite or delete the key of the Chromium or Chrome that owns it).
+ * `kSafeBrowsingName = "chromium"` (a protocol value), `org.chromium.extension` / `org.chromium.shortcut` (macOS file types,
+   identical in Chrome), the `chrome://` scheme, "The Chromium Authors" in the credits.
+-* About 150 shared messages in `generated_resources.grd` say "Chrome" (Chrome Web Store, Chrome Apps, ChromeOS): upstream wording.
++* Shared messages keep "Chrome" only where it names something else (ChromeOS, Chrome Web Store, Chrome Enterprise,
++  Gemini, Google's own Chrome): every other one gets PRODUCT_FULLNAME when the locale `.pak` is put together
++  (`own_name.py`, which holds the whole list of exceptions; `tools/grit/repack.gni`).
+ * The root folder of stand-alone games, `Ignis Games` (`components/ignis/lockdown/start_filter.h`, patch 0005): fixed; the
+   browser's own folder must differ from it (`brand.py check`).
+ * Windows: `Global\ChromeSetupMutex_<hash of the install folder>` (differs per folder), the direct-launch window message
+diff --git a/chrome/app/theme/ignis/own_name.py b/chrome/app/theme/ignis/own_name.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..90945aff17d8e795593f4572e6509ad9c0e8f812
+--- /dev/null
++++ b/chrome/app/theme/ignis/own_name.py
+@@ -0,0 +1,233 @@
++#!/usr/bin/env python3
++# Copyright 2026 The Ignis Authors. All rights reserved.
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++"""The product's name where upstream's shared messages say "Chrome" or "Chromium".
++
++Chromium keeps only some messages apart by brand (ignis_strings.grd, see
++brand_strings.py). Hundreds of others, in files both brands share, say "Chrome".
++Their ids come from the English text, so editing them would lose every
++translation. Instead this step runs in place of tools/grit/pak_util.py when a
++locale .pak is put together, and rewrites the finished pak:
++
++  own_name.py <BRANDING> <en-US source paks ...> -- repack <pak_util.py arguments>
++
++Which messages: decided on the ENGLISH text and the name of a message, the same
++for every language. The name of the product is PRODUCT_FULLNAME of BRANDING.
++"""
++
++import os
++import re
++import sys
++
++sys.dont_write_bytecode = True  # this folder is a source folder: no __pycache__
++
++# --- What keeps the word. These three are the whole list. ---
++# 1. Other things that are really called so, wherever they stand, in every
++#    language (regular expressions; a space also stands for "-", a no-break
++#    space or nothing).
++KEPT_PHRASES = [
++    'Chrome OS', 'Chrome [Ww]eb [Ss]tore', 'Chrome Enterprise',
++    'Chrome Browser Cloud Management', 'Chrome Root Store',
++    'Chrome Root Program', 'Chrome Remote Desktop', 'Chrome [Aa]pps?(?![a-z])',
++    'Chrome Extensions', 'Gemini in Chrome', 'from Google Chrome',
++    # The open source project and its authors.
++    'Chromium OS', 'Chromium Authors', 'Chromium [Pp]rojects?',
++    'Chromium Embedded', 'Chromium open source', 'Chromium</a>',
++]
++# 2. Messages left as they are, by the start of their name.
++KEPT_MESSAGES = [
++    # Gemini in the browser: needs Google's servers, not shipped.
++    'IDS_GLIC_', 'IDS_SETTINGS_GLIC_', 'IDS_ACTOR_', 'IDS_SKILLS_',
++    # Google's own browser: its phone apps, its help pages, its terms.
++    'IDS_NTP_MOBILE_PROMO_', 'IDS_IOS_DESKTOP_',
++    'IDS_SETTINGS_SEARCH_NO_RESULTS_HELP', 'IDS_TOS_',
++    # Speak of the browser AND of a Google thing, in functions we do not have.
++    'IDS_MANAGEMENT_EXTENSION_TELEMETRY_VISIBLE_DATA',
++    'IDS_QUIT_WITH_APPS_EXPLANATION',
++]
++# 3. English that names the store without "Chrome": the "Chrome" some
++#    translations add there is the store's.
++STORE = r'Web Store|\bin store\b'
++
++# "Chrome" standing for the browser; "Google " before it goes too. Not ChromeOS,
++# Chromebook, Chromecast, ...; endings glued on by a language stay.
++_WORD = (r'(?:(?<![A-Za-z0-9_./\\])|(?<=\$\d))(?:(?:Google[ \u00a0])?'
++         r'Chrome(?!OS|os(?![a-z])|[Bb]ook|[Bb]ox|[Cc]ast|Vox|Driver)|'
++         r'Chromium(?![A-Z0-9_]|\.org))')
++# Czech, Slovak and Slovene drop the "e" before an ending (Chromu, Chroma).
++_STEM = (r'(?:(?<![A-Za-z0-9_./\\])|(?<=\$\d))(?:Google[ \u00a0])?'
++         r'(?:Chrom(?=(?:a|u|em|om|ov[a-z]*)(?![^\W\d_]))|'
++         r'Chrome(?!OS|os(?![a-z])|[Bb]ook|[Bb]ox|[Cc]ast|Vox|Driver)|'
++         r'Chromium(?![A-Z0-9_]|\.org))')
++_STEM_LANGUAGES = ('cs', 'sk', 'sl')
++# How some languages write it otherwise: in their own letters, with an ending
++# of "Chromium" (Czech, Slovak), with the menu's "&" inside, or misspelt. These
++# become "Chrome" or "Chromium" first; the rules above then see them.
++_SPELLED = {
++    'af': [('Chromse(?= se)', 'Chrome')],
++    'bn': [('\u0995\u09cd\u09b0\u09cb\u09ae(?![\u0980-\u09ff])', 'Chrome')],
++    'cs': [(r'Chromi[au](?![^\W\d_])', 'Chromu'), (r'Chromiem(?![^\W\d_])', 'Chromem')],
++    'hi': [('\u0915\u094d\u0930\u094b\u092e\u093f\u092f\u092e', 'Chromium')],
++    'ta': [('\u0b95\u0bc1\u0bb0\u0bcb\u0bae\u0bcd(?![\u0b80-\u0bff])', 'Chrome')],
++    'tr': [('Chromi&um', '&Chromium')],
++    'ur': [('\u06a9\u0631\u0648\u0645(?![\u0600-\u06ff])', 'Chrome')],
++}
++_SPELLED['sk'] = _SPELLED['cs']
++_PHRASE = re.compile('|'.join(
++    p.replace(' ', '[ \u00a0-]?') for p in KEPT_PHRASES))
++
++
++def _korean(text, name):
++  """Particles after the name. "Chrome" ends in a consonant sound as spoken,
++  most names do not (Ignis is "이그니스")."""
++  if re.search(r'(?:m|n|ng|me|ne)$', name, re.I):
++    return text
++  after = '(%s[\'"\u2019\u201d)\\]]?)' % re.escape(name)
++  if re.search(r'(?:l|le)$', name, re.I):  # ㄹ: only "으로" changes
++    return re.sub(after + '으로', r'\g<1>로', text)
++  for old, new in ((r'\(으\)로|으로', '로'), (r'은\(는\)', '는'),
++                   (r'이\(가\)', '가'), (r'을\(를\)', '를'),
++                   (r'과\(와\)', '와'), ('이에요', '예요'), ('이었', '였'),
++                   ('이라', '라'), ('이란', '란'), ('이랑', '랑'),
++                   ('이나', '나'), ('이며', '며'), ('이고', '고'),
++                   (r'은(?![가-힣])', '는'), (r'을(?![가-힣])', '를'),
++                   (r'이(?![가-힣])', '가'),
++                   (r'과(?![가-힣])|과(?=[의는도만])', '와')):
++    text = re.sub(after + '(?:' + old + ')', r'\g<1>' + new, text)
++  return text
++
++
++def grammar(text, name, lang):
++  """Small rules that depend on how the name begins or ends. They also serve the
++  messages of ignis_strings.grd, translated with "Chromium" in mind."""
++  n = re.escape(name)
++  vowel = name[:1].lower() in 'aeiou'
++  if lang == 'ko':
++    return _korean(text, name)
++  if lang == 'en' and vowel:
++    return re.sub(r'\b([Aa]) (?=%s)' % n, r'\1n ', text)
++  if lang in ('fr', 'ca') and vowel:
++    return re.sub(r'\b([Dd]|[Qq]u)e (?=%s)' % n, '\\1\u2019', text)
++  if lang == 'es' and name[:1].lower() == 'i':
++    return re.sub(r'\b([Yy]) (?=%s)' % n,
++                  lambda m: 'E ' if m.group(1) == 'Y' else 'e ', text)
++  if lang in ('da', 'nb', 'sv', 'de') and name[-1:] in 'sxz':
++    return re.sub(r'(%s)s(?![^\W\d_])' % n,
++                  r'\1' if lang == 'sv' else '\\1\u2019', text)
++  ends_in_consonant = name[-1:].lower() not in 'aeiouy'
++  if lang == 'fi' and ends_in_consonant:
++    front = not re.search(r'[aou]', name, re.I)
++
++    def finnish(m):
++      end = 'iin' if m.group(2) == 'en' else 'i' + m.group(2).lstrip('i')
++      return m.group(1) + (end.replace('a', '\u00e4') if front else end)
++    return re.sub(r'(%s)(i?(?:ssa|sta|lla|lta|na|a)|lle|ksi|en|n)(?![^\W\d_])' % n,
++                  finnish, text)
++  if lang == 'ta' and not name.lower().endswith('m'):
++    # Tamil glued its ending to the closing "m" sound of "Chrome".
++    for old, new in (('\u0bae\u0bbf', '-\u0b87'), ('\u0bae\u0bc8', '-\u0b90'),
++                     ('\u0bae\u0bbe', '-\u0b86')):
++      text = re.sub('(%s)%s' % (n, old), r'\g<1>' + new, text)
++  return text
++
++
++def rename(text, name, lang):
++  """The message with the name in place of every "Chrome" (and "Chromium") that means us, and
++  the words beside the name fitted to it."""
++  for spelled, plain in _SPELLED.get(lang, ()):
++    text = re.sub(spelled, plain, text)
++  kept = [m.span() for m in _PHRASE.finditer(text)]
++
++  def sub(m):
++    if any(a < m.end() and m.start() < b for a, b in kept):
++      return m.group()
++    return name
++  text = re.sub(_STEM if lang in _STEM_LANGUAGES else _WORD, sub, text)
++  return grammar(text, name, lang)
++
++
++def stays(message_name, english):
++  """True: this message is left alone in every language."""
++  if message_name.startswith(tuple(KEPT_MESSAGES)):
++    return True
++  if 'Chrome' not in english and 'Chromium' not in english:
++    return re.search(STORE, english) is not None
++  # English says it, but only for other things.
++  rest = _PHRASE.sub('', english)
++  return re.search(_WORD, english) is not None and not re.search(_WORD, rest)
++
++
++def _language(pak_path):
++  # .../locales/ko_FEMININE.pak (Windows, Linux), .../zh_CN.lproj/locale.pak (Mac)
++  base = os.path.basename(pak_path)
++  if base == 'locale.pak':
++    base = os.path.basename(os.path.dirname(pak_path))
++  return re.split(r'[-_.]', base)[0]
++
++
++def _read_english(paks, data_pack):
++  """Ids of the messages that keep "Chrome", from the English paks."""
++  names, keep = {}, set()
++  for pak in paks:
++    with open(pak + '.info', encoding='utf-8') as f:
++      for line in f:
++        name, number = line.split(',')[:2]
++        names[int(number)] = name
++  for pak in paks:
++    contents = data_pack.ReadDataPack(pak)
++    for number, value in contents.resources.items():
++      english = value.decode(
++          'utf-16-le' if contents.encoding == data_pack.UTF16 else 'utf-8',
++          'replace')
++      if stays(names.get(number, ''), english):
++        keep.add(number)
++  return keep
++
++
++def apply(pak_path, name, english_paks, data_pack):
++  contents = data_pack.ReadDataPack(pak_path)
++  codec = 'utf-16-le' if contents.encoding == data_pack.UTF16 else 'utf-8'
++  keep = _read_english(english_paks, data_pack)
++  lang = _language(pak_path)
++  resources = dict(contents.resources)
++  changed = 0
++  for number, value in resources.items():
++    if (lang not in _SPELLED and 'Chrom'.encode(codec) not in value and
++        name.encode(codec) not in value):
++      continue
++    fit = grammar if number in keep else rename
++    try:
++      text = value.decode(codec)
++    except UnicodeDecodeError:  # not a text
++      continue
++    new = fit(text, name, lang).encode(codec)
++    if new != value:
++      resources[number] = new
++      changed += 1
++  if changed:
++    data_pack.WriteDataPack(resources, pak_path, contents.encoding)
++
++
++def main(argv):
++  split = argv.index('--')
++  brand_path, english, repack = argv[0], argv[1:split], argv[split + 1:]
++  here = os.path.dirname(os.path.abspath(__file__))
++  sys.path.insert(0, os.path.join(here, '..', '..', '..', '..', 'tools', 'grit'))
++  import brand
++  import pak_util
++  from grit.format import data_pack
++  sys.argv = ['pak_util.py'] + repack
++  pak_util.main()
++  # pak_util writes <output>: the first argument after "repack" that is no option.
++  rest = repack[1:]
++  if '--compress' in rest:
++    raise SystemExit('own_name.py: a compressed locale pak is not expected')
++  output = next(a for a in rest if not a.startswith('-'))
++  apply(output, brand.read_branding(brand_path)['PRODUCT_FULLNAME'], english,
++        data_pack)
++  return 0
++
++
++if __name__ == '__main__':
++  sys.exit(main(sys.argv[1:]))
+diff --git a/chrome/app/theme/ignis/own_name.pydeps b/chrome/app/theme/ignis/own_name.pydeps
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba8070f0f9621e5e5b08ec47fb577d3a5dc88eff
+--- /dev/null
++++ b/chrome/app/theme/ignis/own_name.pydeps
+@@ -0,0 +1,43 @@
++# Written by hand (not by build/print_python_deps.py: the imports are inside main):
++# brand.py, own_name.py and the list of tools/grit/pak_util.pydeps.
++//chrome/app/theme/ignis/brand.py
++//chrome/app/theme/ignis/own_name.py
++//tools/grit/grit/__init__.py
++//tools/grit/grit/clique.py
++//tools/grit/grit/constants.py
++//tools/grit/grit/exception.py
++//tools/grit/grit/extern/FP.py
++//tools/grit/grit/extern/__init__.py
++//tools/grit/grit/extern/tclib.py
++//tools/grit/grit/format/__init__.py
++//tools/grit/grit/format/data_pack.py
++//tools/grit/grit/format/gzip_string.py
++//tools/grit/grit/format/html_inline.py
++//tools/grit/grit/format/minifier.py
++//tools/grit/grit/format/rc.py
++//tools/grit/grit/gather/__init__.py
++//tools/grit/grit/gather/admin_template.py
++//tools/grit/grit/gather/chrome_html.py
++//tools/grit/grit/gather/chrome_scaled_image.py
++//tools/grit/grit/gather/interface.py
++//tools/grit/grit/gather/policy_json.py
++//tools/grit/grit/gather/rc.py
++//tools/grit/grit/gather/regexp.py
++//tools/grit/grit/gather/skeleton_gatherer.py
++//tools/grit/grit/gather/tr_html.py
++//tools/grit/grit/gather/txt.py
++//tools/grit/grit/node/__init__.py
++//tools/grit/grit/node/base.py
++//tools/grit/grit/node/brotli_util.py
++//tools/grit/grit/node/include.py
++//tools/grit/grit/node/message.py
++//tools/grit/grit/node/misc.py
++//tools/grit/grit/node/node_io.py
++//tools/grit/grit/node/structure.py
++//tools/grit/grit/node/variant.py
++//tools/grit/grit/pseudo.py
++//tools/grit/grit/pseudolocales.py
++//tools/grit/grit/tclib.py
++//tools/grit/grit/util.py
++//tools/grit/grit/xtb_reader.py
++//tools/grit/pak_util.py
+diff --git a/chrome/chrome_repack_locales.gni b/chrome/chrome_repack_locales.gni
+index 3a1b238d8edb4ff912cfd7794c17b975dc6038aa..6f5295c6aee1f7dba2cdfbcff477e14eecb4e001 100644
+--- a/chrome/chrome_repack_locales.gni
++++ b/chrome/chrome_repack_locales.gni
+@@ -20,6 +20,11 @@ template("chrome_repack_locales") {
+   repack_locales(target_name) {
+     forward_variables_from(invoker, "*", [ "additional_source_patterns" ])
+ 
++    # Ignis: the product's name in place of "Chrome" (own_name.py says where).
++    if (is_ignis_branded) {
++      own_name_brand = branding_file_path
++    }
++
+     # Each input pak file should also have a deps line.
+     source_patterns = [
+       "${root_gen_dir}/chrome/branded_strings_",
+diff --git a/tools/grit/repack.gni b/tools/grit/repack.gni
+index c52e0e5076f537820941dad0e9badaf3f8f23dd2..611c24621bc368dc5d9b041949201eec8abc92cd 100644
+--- a/tools/grit/repack.gni
++++ b/tools/grit/repack.gni
+@@ -56,7 +56,12 @@ template("repack") {
+     assert(defined(invoker.sources), "Need sources for $target_name")
+     assert(defined(invoker.output), "Need output for $target_name")
+ 
+-    script = "//tools/grit/pak_util.py"
++    if (defined(invoker.own_name_brand)) {
++      # Ignis: the same repack, then the product's name in place of "Chrome".
++      script = "//chrome/app/theme/ignis/own_name.py"
++    } else {
++      script = "//tools/grit/pak_util.py"
++    }
+ 
+     inputs = []
+     foreach(source, invoker.sources) {
+@@ -74,7 +79,21 @@ template("repack") {
+       data = [ invoker.output ]
+     }
+ 
+-    args = [ "repack" ]
++    args = []
++    if (defined(invoker.own_name_brand)) {
++      inputs += [ invoker.own_name_brand ]
++      foreach(pak, invoker.own_name_english) {
++        inputs += filter_exclude([
++                                   pak,
++                                   "${pak}.info",
++                                 ],
++                                 inputs)
++      }
++      args += [ rebase_path(invoker.own_name_brand, root_build_dir) ]
++      args += rebase_path(invoker.own_name_english, root_build_dir)
++      args += [ "--" ]
++    }
++    args += [ "repack" ]
+     if (defined(invoker.repack_allowlist)) {
+       inputs += [ invoker.repack_allowlist ]
+       _rebased_allowlist = rebase_path(invoker.repack_allowlist)
+@@ -170,6 +189,7 @@ template("repack_locales") {
+                                  "copy_data_to_bundle",
+                                  "deps",
+                                  "mark_as_data",
++                                 "own_name_brand",
+                                  "repack_allowlist",
+                                  "testonly",
+                                ])
+@@ -187,6 +207,12 @@ template("repack_locales") {
+         foreach(_pattern, invoker.source_patterns) {
+           sources += [ "${_pattern}${_input_locale}${_gender_suffix}.pak" ]
+         }
++        if (defined(invoker.own_name_brand)) {
++          own_name_english = []
++          foreach(_pattern, invoker.source_patterns) {
++            own_name_english += [ "${_pattern}en-US.pak" ]
++          }
++        }
+       }
+     }
+ 

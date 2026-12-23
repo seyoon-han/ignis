@@ -1,0 +1,11 @@
+{
+  "name": "ignis-mcp-prove",
+  "private": true,
+  "type": "module",
+  "description": "Official MCP clients used to prove ignis-mcp: client 2.x speaks 2026-07-28, sdk 1.17.5 speaks 2025-06-18, sdk 1.32.3 speaks 2025-11-25",
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "sdk-2025-11-25": "npm:@modelcontextprotocol/sdk@1.32.3",
+    "sdk-2025-06-18": "npm:@modelcontextprotocol/sdk@1.17.5"
+  }
+}

@@ -1,0 +1,40 @@
+name: A game does not run
+description: Your game or export runs in a browser, but not as a sealed game, or not the same.
+labels: [game]
+body:
+  - type: input
+    id: engine
+    attributes:
+      label: Engine or library, with version and export settings
+      placeholder: "Godot 4.5, threads on"
+    validations: { required: true }
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it fail?
+      multiple: true
+      options: [In an ordinary Chrome too, ignis check, ignis run, ignis build, The built program, The installed game]
+    validations: { required: true }
+  - type: textarea
+    id: seen
+    attributes:
+      label: What do you see?
+      description: The lines of the terminal as text. A picture if it looks wrong.
+    validations: { required: true }
+  - type: input
+    id: computer
+    attributes:
+      label: System and graphics card
+    validations: { required: true }
+  - type: input
+    id: link
+    attributes:
+      label: Can we try it?
+      description: A link to the web version, if it is public. Not needed.
+  - type: checkboxes
+    id: mine
+    attributes:
+      label: The game
+      options:
+        - label: The game is mine, or its makers allow others to try it.
+          required: true

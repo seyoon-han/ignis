@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "id": "com.example.trollvei-84",
+  "name": "Trollvei 84",
+  "version": 1,
+  "display_version": "1.0.0",
+  "icon": "game/public/icons/icon-512.png",
+  "runtime": "159.0.8154.113",
+  "window": { "width": 1280, "height": 720 },
+  "graphics": "game",
+  "servers": [],
+  "guard": "signed"
+}

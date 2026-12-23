@@ -1,0 +1,167 @@
+diff --git a/content/browser/gpu/gpu_process_host.cc b/content/browser/gpu/gpu_process_host.cc
+index 6ad96d3c5b84788155eb9dea4db51d2e3057e7f4..4e6fbc188f38e50189bd026a268cf09a5eacaee5 100644
+--- a/content/browser/gpu/gpu_process_host.cc
++++ b/content/browser/gpu/gpu_process_host.cc
+@@ -109,6 +109,11 @@
+ #if BUILDFLAG(IS_WIN)
+ #include <windows.h>
+ 
++#include "base/base_paths.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/path_service.h"
++
+ #include "base/win/access_token.h"
+ #include "base/win/security_descriptor.h"
+ #include "base/win/win_util.h"
+@@ -388,6 +393,23 @@ void OnGpuProcessHostDestroyedOnUI(int host_id, const std::string& message) {
+ #endif
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++// Ignis: DLSS only starts if this folder exists. NVIDIA's driver makes it at the
++// first use on a PC, but the sandbox of the GPU process forbids that: DLSS would
++// stay off until some other program has used it. The folder stays empty.
++void MakeFolderForDlss() {
++  base::FilePath folder;
++  if (!base::PathService::Get(base::DIR_COMMON_APP_DATA, &folder)) {
++    return;
++  }
++  folder = folder.Append(L"NVIDIA");
++  // Only a driver of NVIDIA's makes this one.
++  if (base::DirectoryExists(folder)) {
++    base::CreateDirectory(folder.Append(L"NGX").Append(L"models"));
++  }
++}
++#endif
++
+ // NOTE: changes to this class need to be reviewed by the security team.
+ class GpuSandboxedProcessLauncherDelegate
+     : public SandboxedProcessLauncherDelegate {
+@@ -413,6 +435,8 @@ class GpuSandboxedProcessLauncherDelegate
+   bool InitializeConfig(sandbox::TargetConfig* config) override {
+     CHECK(!config->IsConfigured(), base::NotFatalUntil::M159);
+ 
++    MakeFolderForDlss();
++
+     sandbox::ResultCode result = config->SetTokenLevel(
+         sandbox::USER_RESTRICTED_SAME_ACCESS, sandbox::USER_LIMITED);
+     if (result != sandbox::SBOX_ALL_OK) {
+diff --git a/content/gpu/gpu_main.cc b/content/gpu/gpu_main.cc
+index 3448a2c75b7abb4935d4d7bc798cc2b9b7d7780e..6790cbe509009906b40da1851b4f9734d4aacda1 100644
+--- a/content/gpu/gpu_main.cc
++++ b/content/gpu/gpu_main.cc
+@@ -115,6 +115,7 @@
+ #include "base/win/scoped_com_initializer.h"
+ #include "base/win/win_util.h"
+ #include "base/win/windows_version.h"
++#include "gpu/config/ignis_upscale_preload.h"
+ #include "media/base/win/mf_initializer.h"
+ #include "sandbox/policy/win/sandbox_warmup.h"
+ #include "sandbox/win/src/sandbox.h"
+@@ -204,6 +205,7 @@ class ContentSandboxHelper : public gpu::GpuSandboxHelper {
+ #endif  // BUILDFLAG(USE_VAAPI)
+ #if BUILDFLAG(IS_WIN)
+     media::PreSandboxMediaFoundationInitialization();
++    gpu::PreloadIgnisUpscalers(*gpu_info);
+ #endif
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
+     webnn::PreSandboxWebNNInitialization(/*is_gpu_process=*/true);
+diff --git a/gpu/config/BUILD.gn b/gpu/config/BUILD.gn
+index 65368ccf80b030254d90837439c27b8c9e7d0914..fdd08bc0ced26a7dbe6f7407cb58630d2f67dfc2 100644
+--- a/gpu/config/BUILD.gn
++++ b/gpu/config/BUILD.gn
+@@ -183,7 +183,11 @@ component("config") {
+     sources += [ "gpu_info_collector_android.cc" ]
+   }
+   if (is_win) {
+-    sources += [ "gpu_info_collector_win.cc" ]
++    sources += [
++      "gpu_info_collector_win.cc",
++      "ignis_upscale_preload.cc",
++      "ignis_upscale_preload.h",
++    ]
+     deps += [ "//third_party/microsoft_dxheaders:dxguids" ]
+     libs = [ "dxgi.lib" ]
+   }
+diff --git a/gpu/config/ignis_upscale_preload.cc b/gpu/config/ignis_upscale_preload.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..73ab935455edbba0ac35c38646e902f6a62bfdfa
+--- /dev/null
++++ b/gpu/config/ignis_upscale_preload.cc
+@@ -0,0 +1,47 @@
++// Copyright 2026 The Ignis Authors
++
++#include "gpu/config/ignis_upscale_preload.h"
++
++#include <dawn/native/D3D12Backend.h>
++#include <stdint.h>
++
++#include <algorithm>
++
++#include "base/base_paths.h"
++#include "base/files/file_path.h"
++#include "base/no_destructor.h"
++#include "base/path_service.h"
++#include "base/trace_event/trace_event.h"
++#include "gpu/config/gpu_info.h"
++
++namespace gpu {
++
++namespace {
++
++constexpr uint32_t kNvidiaVendorId = 0x10DE;
++
++bool IsNvidia(const GPUInfo::GPUDevice& gpu) {
++  return gpu.vendor_id == kNvidiaVendorId;
++}
++
++}  // namespace
++
++void PreloadIgnisUpscalers(const GPUInfo& gpu_info) {
++  // NVIDIA's libraries are only for its own GPUs, AMD's is for all. The second
++  // GPU of a laptop can be the one that a game runs on.
++  const bool has_nvidia_gpu =
++      IsNvidia(gpu_info.gpu) ||
++      std::ranges::any_of(gpu_info.secondary_gpus, IsNvidia);
++  TRACE_EVENT0("gpu,startup", "gpu::PreloadIgnisUpscalers");
++  // The folder of this very library. Only the installer can write to it.
++  base::FilePath folder;
++  if (!base::PathService::Get(base::DIR_MODULE, &folder)) {
++    return;
++  }
++  // Dawn uses the libraries for as long as this object lives.
++  static base::NoDestructor<dawn::native::d3d12::UpscalePreload> libraries(
++      dawn::native::d3d12::PreloadUpscaleLibraries(
++          folder.value().c_str(), /*dataDir=*/nullptr, has_nvidia_gpu));
++}
++
++}  // namespace gpu
+diff --git a/gpu/config/ignis_upscale_preload.h b/gpu/config/ignis_upscale_preload.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb54c8fc0110af24a5f5f6177e86893b77fca506
+--- /dev/null
++++ b/gpu/config/ignis_upscale_preload.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef GPU_CONFIG_IGNIS_UPSCALE_PRELOAD_H_
++#define GPU_CONFIG_IGNIS_UPSCALE_PRELOAD_H_
++
++#include "gpu/config/gpu_config_export.h"
++
++namespace gpu {
++
++struct GPUInfo;
++
++// Loads the upscalers for GPUDevice.createUpscaler() that are beside the
++// browser's own library: AMD's, which works on all GPUs, and NVIDIA's if this PC
++// has an NVIDIA GPU. They are not signed by Microsoft, so Windows refuses them as
++// soon as the GPU process has lowered its sandbox: call this before. Only the
++// files are mapped here, which takes some milliseconds. Starting them is up to
++// Dawn.
++GPU_CONFIG_EXPORT void PreloadIgnisUpscalers(const GPUInfo& gpu_info);
++
++}  // namespace gpu
++
++#endif  // GPU_CONFIG_IGNIS_UPSCALE_PRELOAD_H_

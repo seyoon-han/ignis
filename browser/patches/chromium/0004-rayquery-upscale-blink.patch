@@ -1,0 +1,1869 @@
+diff --git a/gpu/command_buffer/service/webgpu_decoder_impl.cc b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+index 2c01a9d..858fd68 100644
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -1299,6 +1299,9 @@ bool WebGPUDecoderImpl::IsFeatureExposed(wgpu::FeatureName feature) const {
+     case wgpu::FeatureName::ChromiumExperimentalTimestampQueryInsidePasses:
+     case wgpu::FeatureName::ChromiumExperimentalSamplingResourceTable:
+     case wgpu::FeatureName::MultiDrawIndirect:
++    case wgpu::FeatureName::ChromiumExperimentalRayQuery:
++    case wgpu::FeatureName::TemporalUpscale:
++    case wgpu::FeatureName::TemporalDenoise:
+       return game_tier_ || safety_level() == webgpu::SafetyLevel::kUnsafe;
+     case wgpu::FeatureName::SharedBufferMemoryD3D12Resource:
+     case wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix:
+diff --git a/third_party/blink/renderer/bindings/generated_in_modules.gni b/third_party/blink/renderer/bindings/generated_in_modules.gni
+index b2d4780..2718018 100644
+--- a/third_party/blink/renderer/bindings/generated_in_modules.gni
++++ b/third_party/blink/renderer/bindings/generated_in_modules.gni
+@@ -440,6 +440,16 @@ generated_dictionary_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_get_notification_options.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_google_play_billing_method_data.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_google_play_billing_method_data.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_binding_layout.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_binding_layout.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_build_descriptor.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_build_descriptor.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_descriptor.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_descriptor.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_data.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_data.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_layout.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_layout.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_bind_group_descriptor.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_bind_group_descriptor.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_bind_group_entry.cc",
+@@ -536,6 +546,18 @@ generated_dictionary_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_render_pass_layout.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_resource_table_descriptor.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_resource_table_descriptor.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_camera.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_camera.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_guides.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_guides.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_inputs.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_inputs.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_descriptor.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_descriptor.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_support.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_support.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_support_options.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_support_options.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_rtc_send_packet_parameters.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_rtc_send_packet_parameters.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_rtc_transport_config.cc",
+@@ -1584,6 +1606,12 @@ generated_enumeration_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gamepad_haptics_result.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gamepad_mapping_type.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gamepad_mapping_type.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_build_mode.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_build_mode.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_type.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_type.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_type.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_type.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_address_mode.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_address_mode.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_auto_layout_mode.cc",
+@@ -1650,6 +1678,12 @@ generated_enumeration_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_texture_sample_type.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_texture_view_dimension.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_texture_view_dimension.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_effective_mode.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_effective_mode.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_mode.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_mode.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_quality.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_quality.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_vertex_format.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_vertex_format.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_vertex_step_mode.cc",
+@@ -2367,6 +2401,8 @@ generated_interface_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gamepad_touch.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_adapter.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_adapter.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_adapter_info.cc",
+@@ -2441,6 +2477,8 @@ generated_interface_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_texture_view.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_uncaptured_error_event.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_uncaptured_error_event.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_validation_error.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_validation_error.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gravity_sensor.cc",
+@@ -3284,6 +3322,10 @@ generated_interface_sources_in_modules = [
+ generated_namespace_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_css.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_css.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_flag.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_flag.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_flag.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_flag.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_buffer_usage.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_buffer_usage.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_color_write.cc",
+@@ -3380,6 +3422,8 @@ generated_union_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_boolean_mediatrackconstraints.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_canvasfilter_string.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_canvasfilter_string.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_gpuaccelerationstructure_gpubuffer_gpubufferbinding_gpuexternaltexture_gpusampler_gputexture_gputextureview.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_gpuaccelerationstructure_gpubuffer_gpubufferbinding_gpuexternaltexture_gpusampler_gputexture_gputextureview.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_rendering_context.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_rendering_context.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_client_messageport_serviceworker.cc",
+@@ -3406,8 +3450,6 @@ generated_union_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_filesystemhandle_wellknowndirectory.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_gpuautolayoutmode_gpupipelinelayout.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_gpuautolayoutmode_gpupipelinelayout.h",
+-  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_gpubuffer_gpubufferbinding_gpuexternaltexture_gpusampler_gputexture_gputextureview.cc",
+-  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_gpubuffer_gpubufferbinding_gpuexternaltexture_gpusampler_gputexture_gputextureview.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_gputexture_gputextureview.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_gputexture_gputextureview.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_union_offscreen_rendering_context.cc",
+diff --git a/third_party/blink/renderer/bindings/idl_in_modules.gni b/third_party/blink/renderer/bindings/idl_in_modules.gni
+index 3d5d31e..3ef8414 100644
+--- a/third_party/blink/renderer/bindings/idl_in_modules.gni
++++ b/third_party/blink/renderer/bindings/idl_in_modules.gni
+@@ -1028,6 +1028,9 @@ static_idl_files_in_modules = [
+   "//third_party/blink/renderer/modules/webgl/webgl_vertex_array_object.idl",
+   "//third_party/blink/renderer/modules/webgl/webgl_vertex_array_object_oes.idl",
+   "//third_party/blink/renderer/modules/webgpu/gpu.idl",
++  "//third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.idl",
++  "//third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_flag.idl",
++  "//third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_geometry_flag.idl",
+   "//third_party/blink/renderer/modules/webgpu/gpu_adapter.idl",
+   "//third_party/blink/renderer/modules/webgpu/gpu_adapter_info.idl",
+   "//third_party/blink/renderer/modules/webgpu/gpu_bind_group.idl",
+@@ -1136,6 +1139,7 @@ static_idl_files_in_modules = [
+   "//third_party/blink/renderer/modules/webgpu/gpu_texture_view_descriptor.idl",
+   "//third_party/blink/renderer/modules/webgpu/gpu_uncaptured_error_event.idl",
+   "//third_party/blink/renderer/modules/webgpu/gpu_uncaptured_error_event_init.idl",
++  "//third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl",
+   "//third_party/blink/renderer/modules/webgpu/gpu_validation_error.idl",
+   "//third_party/blink/renderer/modules/webgpu/gpu_vertex_attribute.idl",
+   "//third_party/blink/renderer/modules/webgpu/gpu_vertex_buffer_layout.idl",
+diff --git a/third_party/blink/renderer/modules/webgpu/BUILD.gn b/third_party/blink/renderer/modules/webgpu/BUILD.gn
+index f883ab2..335f0ec 100644
+--- a/third_party/blink/renderer/modules/webgpu/BUILD.gn
++++ b/third_party/blink/renderer/modules/webgpu/BUILD.gn
+@@ -19,6 +19,10 @@ blink_modules_sources("webgpu") {
+     "external_texture_helper.h",
+     "gpu.cc",
+     "gpu.h",
++    "gpu_acceleration_structure.cc",
++    "gpu_acceleration_structure.h",
++    "gpu_acceleration_structure_flag.h",
++    "gpu_acceleration_structure_geometry_flag.h",
+     "gpu_adapter.cc",
+     "gpu_adapter.h",
+     "gpu_adapter_info.cc",
+@@ -101,6 +105,8 @@ blink_modules_sources("webgpu") {
+     "gpu_texture_view.h",
+     "gpu_uncaptured_error_event.cc",
+     "gpu_uncaptured_error_event.h",
++    "gpu_upscaler.cc",
++    "gpu_upscaler.h",
+     "gpu_validation_error.cc",
+     "gpu_validation_error.h",
+     "string_utils.cc",
+diff --git a/third_party/blink/renderer/modules/webgpu/dawn_enum_conversions.cc b/third_party/blink/renderer/modules/webgpu/dawn_enum_conversions.cc
+index 22cef68..b0f743a 100644
+--- a/third_party/blink/renderer/modules/webgpu/dawn_enum_conversions.cc
++++ b/third_party/blink/renderer/modules/webgpu/dawn_enum_conversions.cc
+@@ -754,6 +754,12 @@ wgpu::FeatureName AsDawnEnum(const V8GPUFeatureName& webgpu_enum) {
+       return wgpu::FeatureName::MultiDrawIndirect;
+     case V8GPUFeatureName::Enum::kChromiumExperimentalSubgroupMatrix:
+       return wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix;
++    case V8GPUFeatureName::Enum::kChromiumExperimentalRayQuery:
++      return wgpu::FeatureName::ChromiumExperimentalRayQuery;
++    case V8GPUFeatureName::Enum::kTemporalUpscale:
++      return wgpu::FeatureName::TemporalUpscale;
++    case V8GPUFeatureName::Enum::kTemporalDenoise:
++      return wgpu::FeatureName::TemporalDenoise;
+     case V8GPUFeatureName::Enum::kPrimitiveIndex:
+       return wgpu::FeatureName::PrimitiveIndex;
+     case V8GPUFeatureName::Enum::kTextureFormatsTier1:
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.cc b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.cc
+new file mode 100644
+index 0000000..7f8adcb
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.cc
+@@ -0,0 +1,176 @@
++// Copyright 2026 The Ignis Authors
++
++#include "third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.h"
++
++#include "base/containers/heap_array.h"
++#include "gpu/command_buffer/client/webgpu_interface.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_build_descriptor.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_build_mode.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_descriptor.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_data.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_layout.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_type.h"
++#include "third_party/blink/renderer/modules/webgpu/dawn_conversions.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_buffer.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_device.h"
++
++namespace blink {
++
++namespace {
++
++wgpu::AccelerationStructureType AsDawnEnum(
++    const V8GPUAccelerationStructureType& webgpu_enum) {
++  switch (webgpu_enum.AsEnum()) {
++    case V8GPUAccelerationStructureType::Enum::kBottomLevel:
++      return wgpu::AccelerationStructureType::BottomLevel;
++    case V8GPUAccelerationStructureType::Enum::kTopLevel:
++      return wgpu::AccelerationStructureType::TopLevel;
++  }
++  NOTREACHED();
++}
++
++wgpu::AccelerationStructureGeometryType AsDawnEnum(
++    const V8GPUAccelerationStructureGeometryType& webgpu_enum) {
++  switch (webgpu_enum.AsEnum()) {
++    case V8GPUAccelerationStructureGeometryType::Enum::kTriangles:
++      return wgpu::AccelerationStructureGeometryType::Triangles;
++    case V8GPUAccelerationStructureGeometryType::Enum::kAabbs:
++      return wgpu::AccelerationStructureGeometryType::AABBs;
++  }
++  NOTREACHED();
++}
++
++wgpu::AccelerationStructureBuildMode AsDawnEnum(
++    const V8GPUAccelerationStructureBuildMode& webgpu_enum) {
++  switch (webgpu_enum.AsEnum()) {
++    case V8GPUAccelerationStructureBuildMode::Enum::kBuild:
++      return wgpu::AccelerationStructureBuildMode::Build;
++    case V8GPUAccelerationStructureBuildMode::Enum::kUpdate:
++      return wgpu::AccelerationStructureBuildMode::Update;
++  }
++  NOTREACHED();
++}
++
++wgpu::AccelerationStructureGeometryLayout AsDawnType(
++    const GPUAccelerationStructureGeometryLayout* webgpu_layout) {
++  DCHECK(webgpu_layout);
++
++  wgpu::AccelerationStructureGeometryLayout dawn_layout = {
++      .type = AsDawnEnum(webgpu_layout->type()),
++      .flags = AsDawnFlags<wgpu::AccelerationStructureGeometryFlags>(
++          webgpu_layout->flags()),
++      .vertexFormat = blink::AsDawnEnum(webgpu_layout->vertexFormat()),
++      .maxVertexCount = webgpu_layout->maxVertexCount(),
++      .maxPrimitiveCount = webgpu_layout->maxPrimitiveCount(),
++  };
++  if (webgpu_layout->hasIndexFormat()) {
++    dawn_layout.indexFormat = blink::AsDawnEnum(webgpu_layout->indexFormat());
++  }
++  return dawn_layout;
++}
++
++wgpu::AccelerationStructureGeometryData AsDawnType(
++    const GPUAccelerationStructureGeometryData* webgpu_data) {
++  DCHECK(webgpu_data);
++
++  wgpu::AccelerationStructureGeometryData dawn_data = {
++      .vertexOffset = webgpu_data->vertexOffset(),
++      .vertexStride = webgpu_data->vertexStride(),
++      .vertexCount = webgpu_data->vertexCount(),
++      .indexOffset = webgpu_data->indexOffset(),
++      .AABBOffset = webgpu_data->aabbOffset(),
++      .AABBStride = webgpu_data->aabbStride(),
++      .primitiveCount = webgpu_data->primitiveCount(),
++  };
++  if (webgpu_data->hasVertexBuffer()) {
++    dawn_data.vertexBuffer = webgpu_data->vertexBuffer()->GetHandle();
++  }
++  if (webgpu_data->hasIndexBuffer()) {
++    dawn_data.indexBuffer = webgpu_data->indexBuffer()->GetHandle();
++  }
++  if (webgpu_data->hasAabbBuffer()) {
++    dawn_data.AABBBuffer = webgpu_data->aabbBuffer()->GetHandle();
++  }
++  return dawn_data;
++}
++
++template <typename DawnType, typename WebGPUType>
++base::HeapArray<DawnType> AsDawnArray(
++    const HeapVector<Member<WebGPUType>>& webgpu_objects) {
++  auto dawn_objects =
++      base::HeapArray<DawnType>::WithSize(webgpu_objects.size());
++  for (wtf_size_t i = 0; i < webgpu_objects.size(); ++i) {
++    dawn_objects[i] = AsDawnType(webgpu_objects[i].Get());
++  }
++  return dawn_objects;
++}
++
++}  // anonymous namespace
++
++// static
++GPUAccelerationStructure* GPUAccelerationStructure::Create(
++    GPUDevice* device,
++    const GPUAccelerationStructureDescriptor* webgpu_desc) {
++  DCHECK(device);
++  DCHECK(webgpu_desc);
++
++  auto geometries = AsDawnArray<wgpu::AccelerationStructureGeometryLayout>(
++      webgpu_desc->geometries());
++  wgpu::AccelerationStructureDescriptor dawn_desc = {
++      .type = AsDawnEnum(webgpu_desc->type()),
++      .flags =
++          AsDawnFlags<wgpu::AccelerationStructureFlags>(webgpu_desc->flags()),
++      .geometryCount = geometries.size(),
++      .geometries = geometries.data(),
++      .maxInstanceCount = webgpu_desc->maxInstanceCount(),
++  };
++  std::string label = webgpu_desc->label().Utf8();
++  if (!label.empty()) {
++    dawn_desc.label = label.c_str();
++  }
++
++  return MakeGarbageCollected<GPUAccelerationStructure>(
++      device, device->GetHandle().CreateAccelerationStructure(&dawn_desc),
++      webgpu_desc->type(), webgpu_desc->maxInstanceCount(),
++      webgpu_desc->label());
++}
++
++// static
++void GPUAccelerationStructure::EncodeBuild(
++    const wgpu::CommandEncoder& encoder,
++    const GPUAccelerationStructureBuildDescriptor* webgpu_desc) {
++  DCHECK(webgpu_desc);
++
++  auto geometries = AsDawnArray<wgpu::AccelerationStructureGeometryData>(
++      webgpu_desc->geometries());
++  wgpu::AccelerationStructureBuildDescriptor dawn_desc = {
++      .destination = webgpu_desc->destination()->GetHandle(),
++      .mode = AsDawnEnum(webgpu_desc->mode()),
++      .geometryCount = geometries.size(),
++      .geometries = geometries.data(),
++      .instanceCount = webgpu_desc->instanceCount(),
++  };
++  encoder.BuildAccelerationStructure(&dawn_desc);
++}
++
++GPUAccelerationStructure::GPUAccelerationStructure(
++    GPUDevice* device,
++    wgpu::AccelerationStructure acceleration_structure,
++    V8GPUAccelerationStructureType type,
++    uint32_t max_instance_count,
++    const String& label)
++    : DawnObject<wgpu::AccelerationStructure>(device,
++                                              std::move(acceleration_structure),
++                                              label),
++      type_(type),
++      max_instance_count_(max_instance_count) {}
++
++void GPUAccelerationStructure::destroy() {
++  GetHandle().Destroy();
++}
++
++V8GPUAccelerationStructureType GPUAccelerationStructure::type() const {
++  return type_;
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.h b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.h
+new file mode 100644
+index 0000000..a66a76d
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.h
+@@ -0,0 +1,56 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_ACCELERATION_STRUCTURE_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_ACCELERATION_STRUCTURE_H_
++
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_type.h"
++#include "third_party/blink/renderer/modules/webgpu/dawn_object.h"
++
++namespace blink {
++
++class GPUAccelerationStructureBuildDescriptor;
++class GPUAccelerationStructureDescriptor;
++
++class GPUAccelerationStructure
++    : public DawnObject<wgpu::AccelerationStructure> {
++  DEFINE_WRAPPERTYPEINFO();
++
++ public:
++  static GPUAccelerationStructure* Create(
++      GPUDevice* device,
++      const GPUAccelerationStructureDescriptor* webgpu_desc);
++
++  // Implements GPUCommandEncoder.buildAccelerationStructure().
++  static void EncodeBuild(
++      const wgpu::CommandEncoder& encoder,
++      const GPUAccelerationStructureBuildDescriptor* webgpu_desc);
++
++  GPUAccelerationStructure(GPUDevice* device,
++                           wgpu::AccelerationStructure acceleration_structure,
++                           V8GPUAccelerationStructureType type,
++                           uint32_t max_instance_count,
++                           const String& label);
++
++  GPUAccelerationStructure(const GPUAccelerationStructure&) = delete;
++  GPUAccelerationStructure& operator=(const GPUAccelerationStructure&) = delete;
++
++  // gpu_acceleration_structure.idl {{{
++  void destroy();
++  V8GPUAccelerationStructureType type() const;
++  // }}} End of WebIDL binding implementation.
++
++  // What the page asked for, also when Dawn refused to create the object.
++  uint32_t MaxInstanceCount() const { return max_instance_count_; }
++
++ private:
++  void SetLabelImpl(std::string_view value) override {
++    GetHandle().SetLabel(value);
++  }
++
++  const V8GPUAccelerationStructureType type_;
++  const uint32_t max_instance_count_;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_ACCELERATION_STRUCTURE_H_
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.idl b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.idl
+new file mode 100644
+index 0000000..a812d21
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.idl
+@@ -0,0 +1,86 @@
++// Copyright 2026 The Ignis Authors
++
++// Hardware ray tracing: "chromium-experimental-ray-query".
++// See third_party/dawn/docs/dawn/features/chromium_experimental_ray_query.md
++
++enum GPUAccelerationStructureType {
++    "bottom-level",
++    "top-level",
++};
++
++enum GPUAccelerationStructureGeometryType {
++    "triangles",
++    "aabbs",
++};
++
++enum GPUAccelerationStructureBuildMode {
++    "build",
++    "update",
++};
++
++// The creation-time maximums for one geometry of a bottom level.
++dictionary GPUAccelerationStructureGeometryLayout {
++    required GPUAccelerationStructureGeometryType type;
++    GPUAccelerationStructureGeometryFlags flags = 0;
++    GPUVertexFormat vertexFormat = "float32x3";
++    GPUSize32 maxVertexCount = 0;
++    // Not indexed when missing.
++    GPUIndexFormat indexFormat;
++    required GPUSize32 maxPrimitiveCount;
++};
++
++dictionary GPUAccelerationStructureDescriptor : GPUObjectDescriptorBase {
++    required GPUAccelerationStructureType type;
++    // GPUAccelerationStructureFlag.PREFER_FAST_TRACE
++    GPUAccelerationStructureFlags flags = 2;
++    // Bottom level only.
++    sequence<GPUAccelerationStructureGeometryLayout> geometries = [];
++    // Top level only.
++    GPUSize32 maxInstanceCount = 0;
++};
++
++// The inputs for one geometry of a bottom level build.
++dictionary GPUAccelerationStructureGeometryData {
++    GPUBuffer vertexBuffer;
++    GPUSize64 vertexOffset = 0;
++    // 0 is tightly packed.
++    GPUSize64 vertexStride = 0;
++    GPUSize32 vertexCount = 0;
++    GPUBuffer indexBuffer;
++    GPUSize64 indexOffset = 0;
++    GPUBuffer aabbBuffer;
++    GPUSize64 aabbOffset = 0;
++    GPUSize64 aabbStride = 24;
++    GPUSize32 primitiveCount = 0;
++};
++
++dictionary GPUAccelerationStructureBuildDescriptor {
++    required GPUAccelerationStructure destination;
++    GPUAccelerationStructureBuildMode mode = "build";
++    // Bottom level only, one for each geometry layout.
++    sequence<GPUAccelerationStructureGeometryData> geometries = [];
++    // Top level only.
++    GPUSize32 instanceCount = 0;
++};
++
++dictionary GPUAccelerationStructureBindingLayout {
++};
++
++[
++    RuntimeEnabled=WebGPUExperimentalFeatures
++] partial namespace GPUBufferUsage {
++    // Not a const like the others: the bindings cannot install a constant that
++    // depends on the page.
++    [ImplementedAs=accelerationStructureInput] readonly attribute GPUFlagsConstant ACCELERATION_STRUCTURE_INPUT;
++};
++
++[
++    Exposed=(Window, Worker),
++    SecureContext,
++    RuntimeEnabled=WebGPUExperimentalFeatures
++] interface GPUAccelerationStructure {
++    void destroy();
++
++    readonly attribute GPUAccelerationStructureType type;
++};
++GPUAccelerationStructure includes GPUObjectBase;
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_flag.h b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_flag.h
+new file mode 100644
+index 0000000..0d98871
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_flag.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_ACCELERATION_STRUCTURE_FLAG_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_ACCELERATION_STRUCTURE_FLAG_H_
++
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_flag.h"
++#include "third_party/blink/renderer/platform/bindings/script_wrappable.h"
++
++namespace blink {
++
++class GPUAccelerationStructureFlag : public ScriptWrappable {
++  DEFINE_WRAPPERTYPEINFO();
++
++ public:
++  GPUAccelerationStructureFlag(const GPUAccelerationStructureFlag&) = delete;
++  GPUAccelerationStructureFlag& operator=(const GPUAccelerationStructureFlag&) =
++      delete;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_ACCELERATION_STRUCTURE_FLAG_H_
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_flag.idl b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_flag.idl
+new file mode 100644
+index 0000000..05b662b
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_flag.idl
+@@ -0,0 +1,13 @@
++// Copyright 2026 The Ignis Authors
++
++typedef [EnforceRange] unsigned long GPUAccelerationStructureFlags;
++[
++    Exposed=(Window, Worker),
++    SecureContext,
++    RuntimeEnabled=WebGPUExperimentalFeatures
++] namespace GPUAccelerationStructureFlag {
++    const GPUFlagsConstant ALLOW_UPDATE = 1;
++    const GPUFlagsConstant PREFER_FAST_TRACE = 2;
++    const GPUFlagsConstant PREFER_FAST_BUILD = 4;
++    const GPUFlagsConstant LOW_MEMORY = 8;
++};
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_geometry_flag.h b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_geometry_flag.h
+new file mode 100644
+index 0000000..2c2297b
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_geometry_flag.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_ACCELERATION_STRUCTURE_GEOMETRY_FLAG_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_ACCELERATION_STRUCTURE_GEOMETRY_FLAG_H_
++
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_geometry_flag.h"
++#include "third_party/blink/renderer/platform/bindings/script_wrappable.h"
++
++namespace blink {
++
++class GPUAccelerationStructureGeometryFlag : public ScriptWrappable {
++  DEFINE_WRAPPERTYPEINFO();
++
++ public:
++  GPUAccelerationStructureGeometryFlag(const GPUAccelerationStructureGeometryFlag&) = delete;
++  GPUAccelerationStructureGeometryFlag& operator=(const GPUAccelerationStructureGeometryFlag&) =
++      delete;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_ACCELERATION_STRUCTURE_GEOMETRY_FLAG_H_
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_geometry_flag.idl b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_geometry_flag.idl
+new file mode 100644
+index 0000000..08ecbc1
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure_geometry_flag.idl
+@@ -0,0 +1,11 @@
++// Copyright 2026 The Ignis Authors
++
++typedef [EnforceRange] unsigned long GPUAccelerationStructureGeometryFlags;
++[
++    Exposed=(Window, Worker),
++    SecureContext,
++    RuntimeEnabled=WebGPUExperimentalFeatures
++] namespace GPUAccelerationStructureGeometryFlag {
++    const GPUFlagsConstant OPAQUE = 1;
++    const GPUFlagsConstant NO_DUPLICATE_ANY_HIT = 2;
++};
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_bind_group.cc b/third_party/blink/renderer/modules/webgpu/gpu_bind_group.cc
+index f39c803..f3b46a7 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_bind_group.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_bind_group.cc
+@@ -7,8 +7,9 @@
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_bind_group_descriptor.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_bind_group_entry.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_buffer_binding.h"
+-#include "third_party/blink/renderer/bindings/modules/v8/v8_union_gpubuffer_gpubufferbinding_gpuexternaltexture_gpusampler_gputexture_gputextureview.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_union_gpuaccelerationstructure_gpubuffer_gpubufferbinding_gpuexternaltexture_gpusampler_gputexture_gputextureview.h"
+ #include "third_party/blink/renderer/modules/webgpu/dawn_conversions.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_buffer.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_device.h"
+@@ -23,7 +24,9 @@ namespace blink {
+ wgpu::BindGroupEntry AsDawnType(
+     const GPUBindGroupEntry* webgpu_binding,
+     Vector<std::unique_ptr<wgpu::ExternalTextureBindingEntry>>*
+-        externalTextureBindingEntries) {
++        externalTextureBindingEntries,
++    Vector<std::unique_ptr<wgpu::AccelerationStructureBindingEntry>>*
++        accelerationStructureBindingEntries) {
+   wgpu::BindGroupEntry dawn_binding = {
+       .binding = webgpu_binding->binding(),
+   };
+@@ -58,6 +61,16 @@ wgpu::BindGroupEntry AsDawnType(
+       dawn_binding.textureView =
+           AsDawnType(webgpu_binding->resource()->GetAsGPUTextureView());
+       break;
++    case V8GPUBindingResource::ContentType::kGPUAccelerationStructure: {
++      auto accelerationStructureBindingEntry =
++          std::make_unique<wgpu::AccelerationStructureBindingEntry>();
++      accelerationStructureBindingEntry->accelerationStructure = AsDawnType(
++          webgpu_binding->resource()->GetAsGPUAccelerationStructure());
++      dawn_binding.nextInChain = accelerationStructureBindingEntry.get();
++      accelerationStructureBindingEntries->push_back(
++          std::move(accelerationStructureBindingEntry));
++      break;
++    }
+     case V8GPUBindingResource::ContentType::kGPUExternalTexture:
+       std::unique_ptr<wgpu::ExternalTextureBindingEntry>
+           externalTextureBindingEntry =
+@@ -76,12 +89,15 @@ wgpu::BindGroupEntry AsDawnType(
+ base::HeapArray<wgpu::BindGroupEntry> AsDawnType(
+     const HeapVector<Member<GPUBindGroupEntry>>& webgpu_objects,
+     Vector<std::unique_ptr<wgpu::ExternalTextureBindingEntry>>*
+-        externalTextureBindingEntries) {
++        externalTextureBindingEntries,
++    Vector<std::unique_ptr<wgpu::AccelerationStructureBindingEntry>>*
++        accelerationStructureBindingEntries) {
+   const wtf_size_t count = webgpu_objects.size();
+   auto dawn_objects = base::HeapArray<wgpu::BindGroupEntry>::WithSize(count);
+   for (wtf_size_t i = 0; i < count; ++i) {
+     dawn_objects[i] =
+-        AsDawnType(webgpu_objects[i].Get(), externalTextureBindingEntries);
++        AsDawnType(webgpu_objects[i].Get(), externalTextureBindingEntries,
++                   accelerationStructureBindingEntries);
+   }
+   return dawn_objects;
+ }
+@@ -97,10 +113,13 @@ GPUBindGroup* GPUBindGroup::Create(GPUDevice* device,
+   base::HeapArray<wgpu::BindGroupEntry> entries;
+   Vector<std::unique_ptr<wgpu::ExternalTextureBindingEntry>>
+       externalTextureBindingEntries;
++  Vector<std::unique_ptr<wgpu::AccelerationStructureBindingEntry>>
++      accelerationStructureBindingEntries;
+   entry_count = static_cast<uint32_t>(webgpu_desc->entries().size());
+   if (entry_count > 0) {
+     entries =
+-        AsDawnType(webgpu_desc->entries(), &externalTextureBindingEntries);
++        AsDawnType(webgpu_desc->entries(), &externalTextureBindingEntries,
++                   &accelerationStructureBindingEntries);
+   }
+ 
+   wgpu::BindGroupDescriptor dawn_desc = {
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_bind_group_entry.idl b/third_party/blink/renderer/modules/webgpu/gpu_bind_group_entry.idl
+index 6945982..1a16e29 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_bind_group_entry.idl
++++ b/third_party/blink/renderer/modules/webgpu/gpu_bind_group_entry.idl
+@@ -9,7 +9,8 @@ typedef (GPUSampler or
+          GPUTextureView or
+          GPUBuffer or
+          GPUBufferBinding or
+-         GPUExternalTexture) GPUBindingResource;
++         GPUExternalTexture or
++         GPUAccelerationStructure) GPUBindingResource;
+ 
+ dictionary GPUBindGroupEntry {
+     required GPUIndex32 binding;
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout.cc b/third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout.cc
+index 4f8cb1b..c41f7c1 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout.cc
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout.h"
+ 
+ #include "base/containers/heap_array.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_acceleration_structure_binding_layout.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_bind_group_layout_descriptor.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_bind_group_layout_entry.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_buffer_binding_layout.h"
+@@ -25,6 +26,8 @@ wgpu::BindGroupLayoutEntry AsDawnType(
+     const GPUBindGroupLayoutEntry* webgpu_binding,
+     Vector<std::unique_ptr<wgpu::ExternalTextureBindingLayout>>*
+         externalTextureBindingLayouts,
++    Vector<std::unique_ptr<wgpu::AccelerationStructureBindingLayout>>*
++        accelerationStructureBindingLayouts,
+     ExceptionState& exception_state) {
+   wgpu::BindGroupLayoutEntry dawn_binding = {
+       .binding = webgpu_binding->binding(),
+@@ -76,6 +79,17 @@ wgpu::BindGroupLayoutEntry AsDawnType(
+         std::move(externalTextureBindingLayout));
+   }
+ 
++  if (webgpu_binding->hasAccelerationStructure()) {
++    auto accelerationStructureBindingLayout =
++        std::make_unique<wgpu::AccelerationStructureBindingLayout>();
++    // Keep an external texture in the chain, so that Dawn sees both and refuses
++    // the entry.
++    accelerationStructureBindingLayout->nextInChain = dawn_binding.nextInChain;
++    dawn_binding.nextInChain = accelerationStructureBindingLayout.get();
++    accelerationStructureBindingLayouts->push_back(
++        std::move(accelerationStructureBindingLayout));
++  }
++
+   return dawn_binding;
+ }
+ 
+@@ -85,6 +99,8 @@ base::HeapArray<wgpu::BindGroupLayoutEntry> AsDawnType(
+     const HeapVector<Member<GPUBindGroupLayoutEntry>>& webgpu_objects,
+     Vector<std::unique_ptr<wgpu::ExternalTextureBindingLayout>>*
+         externalTextureBindingLayouts,
++    Vector<std::unique_ptr<wgpu::AccelerationStructureBindingLayout>>*
++        accelerationStructureBindingLayouts,
+     ExceptionState& exception_state) {
+   const wtf_size_t count = webgpu_objects.size();
+   auto dawn_objects =
+@@ -92,7 +108,8 @@ base::HeapArray<wgpu::BindGroupLayoutEntry> AsDawnType(
+   for (wtf_size_t i = 0; i < count; ++i) {
+     dawn_objects[i] =
+         AsDawnType(device, webgpu_objects[i].Get(),
+-                   externalTextureBindingLayouts, exception_state);
++                   externalTextureBindingLayouts,
++                   accelerationStructureBindingLayouts, exception_state);
+   }
+   return dawn_objects;
+ }
+@@ -109,10 +126,13 @@ GPUBindGroupLayout* GPUBindGroupLayout::Create(
+   base::HeapArray<wgpu::BindGroupLayoutEntry> entries;
+   Vector<std::unique_ptr<wgpu::ExternalTextureBindingLayout>>
+       externalTextureBindingLayouts;
++  Vector<std::unique_ptr<wgpu::AccelerationStructureBindingLayout>>
++      accelerationStructureBindingLayouts;
+   entry_count = static_cast<uint32_t>(webgpu_desc->entries().size());
+   if (entry_count > 0) {
+     entries = AsDawnType(device, webgpu_desc->entries(),
+-                         &externalTextureBindingLayouts, exception_state);
++                         &externalTextureBindingLayouts,
++                         &accelerationStructureBindingLayouts, exception_state);
+   }
+ 
+   if (exception_state.HadException()) {
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout_entry.idl b/third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout_entry.idl
+index bd8cac5..ae6bad9 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout_entry.idl
++++ b/third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout_entry.idl
+@@ -10,6 +10,7 @@ dictionary GPUBindGroupLayoutEntry {
+     GPUTextureBindingLayout texture;
+     GPUStorageTextureBindingLayout storageTexture;
+     GPUExternalTextureBindingLayout externalTexture;
++    [RuntimeEnabled=WebGPUExperimentalFeatures] GPUAccelerationStructureBindingLayout accelerationStructure;
+ };
+ 
+ enum GPUBindingType {
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_buffer_usage.h b/third_party/blink/renderer/modules/webgpu/gpu_buffer_usage.h
+index 8be1d50..f3db19d 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_buffer_usage.h
++++ b/third_party/blink/renderer/modules/webgpu/gpu_buffer_usage.h
+@@ -7,6 +7,7 @@
+ 
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_buffer_usage.h"
+ #include "third_party/blink/renderer/platform/bindings/script_wrappable.h"
++#include "third_party/blink/renderer/platform/graphics/gpu/webgpu_cpp.h"
+ 
+ namespace blink {
+ 
+@@ -16,6 +17,10 @@ class GPUBufferUsage : public ScriptWrappable {
+  public:
+   GPUBufferUsage(const GPUBufferUsage&) = delete;
+   GPUBufferUsage& operator=(const GPUBufferUsage&) = delete;
++
++  static uint32_t accelerationStructureInput() {
++    return static_cast<uint32_t>(wgpu::BufferUsage::AccelerationStructureInput);
++  }
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.cc b/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.cc
+index dda2fc4..4bc7cb1 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.cc
+@@ -16,6 +16,7 @@
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_texel_copy_texture_info.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_union_gputexture_gputextureview.h"
+ #include "third_party/blink/renderer/modules/webgpu/dawn_conversions.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_buffer.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_command_buffer.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_compute_pass_encoder.h"
+@@ -26,6 +27,7 @@
+ #include "third_party/blink/renderer/modules/webgpu/gpu_supported_features.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_texture.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_texture_view.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_upscaler.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ 
+ namespace blink {
+@@ -424,6 +426,17 @@ void GPUCommandEncoder::writeTimestamp(DawnObject<wgpu::QuerySet>* querySet,
+   GetHandle().WriteTimestamp(querySet->GetHandle(), queryIndex);
+ }
+ 
++void GPUCommandEncoder::buildAccelerationStructure(
++    const GPUAccelerationStructureBuildDescriptor* descriptor) {
++  GPUAccelerationStructure::EncodeBuild(GetHandle(), descriptor);
++}
++
++void GPUCommandEncoder::upscale(GPUUpscaler* upscaler,
++                                const GPUUpscaleInputs* inputs,
++                                ExceptionState& exception_state) {
++  upscaler->Encode(GetHandle(), inputs, exception_state);
++}
++
+ GPUCommandBuffer* GPUCommandEncoder::finish(
+     const GPUCommandBufferDescriptor* descriptor) {
+   wgpu::CommandBufferDescriptor dawn_desc = {};
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.h b/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.h
+index cea6873..3163d5f 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.h
++++ b/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.h
+@@ -11,6 +11,7 @@
+ 
+ namespace blink {
+ 
++class GPUAccelerationStructureBuildDescriptor;
+ class ExceptionState;
+ class GPUCommandBuffer;
+ class GPUCommandBufferDescriptor;
+@@ -21,6 +22,8 @@ class GPURenderPassDescriptor;
+ class GPURenderPassEncoder;
+ class GPUTexelCopyBufferInfo;
+ class GPUTexelCopyTextureInfo;
++class GPUUpscaleInputs;
++class GPUUpscaler;
+ 
+ class GPUCommandEncoder : public DawnObject<wgpu::CommandEncoder> {
+   DEFINE_WRAPPERTYPEINFO();
+@@ -120,6 +123,21 @@ class GPUCommandEncoder : public DawnObject<wgpu::CommandEncoder> {
+                    uint64_t size) {
+     GetHandle().ClearBuffer(buffer->GetHandle(), offset, size);
+   }
++  void buildAccelerationStructure(
++      const GPUAccelerationStructureBuildDescriptor* descriptor);
++  void copyBufferToAccelerationStructureTransforms(
++      DawnObject<wgpu::Buffer>* source,
++      uint64_t source_offset,
++      DawnObject<wgpu::AccelerationStructure>* destination,
++      uint32_t first_instance,
++      uint32_t instance_count) {
++    GetHandle().CopyBufferToAccelerationStructureTransforms(
++        source->GetHandle(), source_offset, destination->GetHandle(),
++        first_instance, instance_count);
++  }
++  void upscale(GPUUpscaler* upscaler,
++               const GPUUpscaleInputs* inputs,
++               ExceptionState& exception_state);
+   GPUCommandBuffer* finish(const GPUCommandBufferDescriptor* descriptor);
+   // }}} End of WebIDL binding implementation.
+ 
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.idl b/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.idl
+index 9ac855e..afcf027 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.idl
++++ b/third_party/blink/renderer/modules/webgpu/gpu_command_encoder.idl
+@@ -56,6 +56,19 @@
+         optional GPUSize64 offset = 0,
+         optional GPUSize64 size);
+ 
++    [RuntimeEnabled=WebGPUExperimentalFeatures]
++    void buildAccelerationStructure(GPUAccelerationStructureBuildDescriptor descriptor);
++    [RuntimeEnabled=WebGPUExperimentalFeatures, NoAllocDirectCall]
++    void copyBufferToAccelerationStructureTransforms(
++        GPUBuffer source,
++        GPUSize64 sourceOffset,
++        GPUAccelerationStructure destination,
++        GPUSize32 firstInstance,
++        GPUSize32 instanceCount);
++
++    [RuntimeEnabled=WebGPUExperimentalFeatures, RaisesException]
++    void upscale(GPUUpscaler upscaler, GPUUpscaleInputs inputs);
++
+     GPUCommandBuffer finish(optional GPUCommandBufferDescriptor descriptor = {});
+ };
+ GPUCommandEncoder includes GPUObjectBase;
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_device.cc b/third_party/blink/renderer/modules/webgpu/gpu_device.cc
+index 457ff47..3ad9f85 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_device.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_device.cc
+@@ -25,6 +25,7 @@
+ #include "third_party/blink/renderer/modules/event_target_modules.h"
+ #include "third_party/blink/renderer/modules/webgpu/dawn_conversions.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter_info.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_bind_group.h"
+@@ -49,6 +50,7 @@
+ #include "third_party/blink/renderer/modules/webgpu/gpu_supported_limits.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_texture.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_uncaptured_error_event.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_upscaler.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_validation_error.h"
+ #include "third_party/blink/renderer/modules/webgpu/string_utils.h"
+ #include "third_party/blink/renderer/platform/heap/thread_state.h"
+@@ -582,6 +584,25 @@ GPUResourceTable* GPUDevice::createResourceTable(
+   return GPUResourceTable::Create(this, descriptor);
+ }
+ 
++GPUAccelerationStructure* GPUDevice::createAccelerationStructure(
++    const GPUAccelerationStructureDescriptor* descriptor) {
++  return GPUAccelerationStructure::Create(this, descriptor);
++}
++
++ScriptPromise<GPUUpscaler> GPUDevice::createUpscaler(
++    ScriptState* script_state,
++    const GPUUpscalerDescriptor* descriptor,
++    ExceptionState& exception_state) {
++  return GPUUpscaler::Create(script_state, this, descriptor, exception_state);
++}
++
++ScriptPromise<GPUUpscalerSupport> GPUDevice::getUpscalerSupport(
++    ScriptState* script_state,
++    const GPUUpscalerSupportOptions* options,
++    ExceptionState& exception_state) {
++  return GPUUpscaler::GetSupport(script_state, this, options, exception_state);
++}
++
+ GPUShaderModule* GPUDevice::createShaderModule(
+     const GPUShaderModuleDescriptor* descriptor) {
+   return GPUShaderModule::Create(this, descriptor);
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_device.h b/third_party/blink/renderer/modules/webgpu/gpu_device.h
+index f23d3e4..9167cc9 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_device.h
++++ b/third_party/blink/renderer/modules/webgpu/gpu_device.h
+@@ -23,6 +23,8 @@ namespace blink {
+ 
+ class ExecutionContext;
+ class ExternalTextureCache;
++class GPUAccelerationStructure;
++class GPUAccelerationStructureDescriptor;
+ class GPUAdapter;
+ class GPUAdapterInfo;
+ class GPUBuffer;
+@@ -59,6 +61,10 @@ class GPUSupportedFeatures;
+ class GPUSupportedLimits;
+ class GPUTexture;
+ class GPUTextureDescriptor;
++class GPUUpscaler;
++class GPUUpscalerDescriptor;
++class GPUUpscalerSupport;
++class GPUUpscalerSupportOptions;
+ class ScriptState;
+ class V8GPUErrorFilter;
+ 
+@@ -135,6 +141,17 @@ class GPUDevice final : public EventTarget,
+       const GPUResourceTableDescriptor* descriptor,
+       ExceptionState& exception_state);
+ 
++  GPUAccelerationStructure* createAccelerationStructure(
++      const GPUAccelerationStructureDescriptor* descriptor);
++  ScriptPromise<GPUUpscaler> createUpscaler(
++      ScriptState* script_state,
++      const GPUUpscalerDescriptor* descriptor,
++      ExceptionState& exception_state);
++  ScriptPromise<GPUUpscalerSupport> getUpscalerSupport(
++      ScriptState* script_state,
++      const GPUUpscalerSupportOptions* options,
++      ExceptionState& exception_state);
++
+   GPUShaderModule* createShaderModule(
+       const GPUShaderModuleDescriptor* descriptor);
+   GPURenderPipeline* createRenderPipeline(
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_device.idl b/third_party/blink/renderer/modules/webgpu/gpu_device.idl
+index 821f99c..b66e422 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_device.idl
++++ b/third_party/blink/renderer/modules/webgpu/gpu_device.idl
+@@ -28,6 +28,10 @@
+     GPUPipelineLayout createPipelineLayout(GPUPipelineLayoutDescriptor descriptor);
+     [RuntimeEnabled=WebGPUExperimentalResourceTable, RaisesException] GPUResourceTable createResourceTable(GPUResourceTableDescriptor descriptor);
+ 
++    [RuntimeEnabled=WebGPUExperimentalFeatures] GPUAccelerationStructure createAccelerationStructure(GPUAccelerationStructureDescriptor descriptor);
++    [RuntimeEnabled=WebGPUExperimentalFeatures, CallWith=ScriptState, RaisesException] Promise<GPUUpscaler> createUpscaler(GPUUpscalerDescriptor descriptor);
++    [RuntimeEnabled=WebGPUExperimentalFeatures, CallWith=ScriptState, RaisesException] Promise<GPUUpscalerSupport> getUpscalerSupport(GPUUpscalerSupportOptions options);
++
+     GPUShaderModule createShaderModule(GPUShaderModuleDescriptor descriptor);
+     [CallWith=ScriptState] GPURenderPipeline createRenderPipeline(GPURenderPipelineDescriptor descriptor);
+     [RaisesException] GPUComputePipeline createComputePipeline(GPUComputePipelineDescriptor descriptor);
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_queue.cc b/third_party/blink/renderer/modules/webgpu/gpu_queue.cc
+index 76017b7..752de99 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_queue.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_queue.cc
+@@ -33,6 +33,7 @@
+ #include "third_party/blink/renderer/modules/webgpu/dawn_conversions.h"
+ #include "third_party/blink/renderer/modules/webgpu/external_image_utils.h"
+ #include "third_party/blink/renderer/modules/webgpu/external_texture_helper.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_acceleration_structure.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_buffer.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_command_buffer.h"
+@@ -328,6 +329,53 @@ void GPUQueue::WriteTextureImpl(ScriptState* script_state,
+   return;
+ }
+ 
++void GPUQueue::writeAccelerationStructureInstances(
++    ScriptState* script_state,
++    GPUAccelerationStructure* destination,
++    uint32_t first_instance,
++    const HeapVector<Member<GPUAccelerationStructure>>& blases,
++    const MaybeShared<DOMArrayBufferView>& data) {
++  WriteAccelerationStructureInstancesImpl(script_state, destination,
++                                          first_instance, blases,
++                                          data->ByteSpanMaybeShared());
++}
++
++void GPUQueue::writeAccelerationStructureInstances(
++    ScriptState* script_state,
++    GPUAccelerationStructure* destination,
++    uint32_t first_instance,
++    const HeapVector<Member<GPUAccelerationStructure>>& blases,
++    const DOMArrayBufferBase* data) {
++  WriteAccelerationStructureInstancesImpl(script_state, destination,
++                                          first_instance, blases,
++                                          data->ByteSpanMaybeShared());
++}
++
++void GPUQueue::WriteAccelerationStructureInstancesImpl(
++    ScriptState* script_state,
++    GPUAccelerationStructure* destination,
++    uint32_t first_instance,
++    const HeapVector<Member<GPUAccelerationStructure>>& blases,
++    base::span<const uint8_t> data) {
++  // Dawn makes the same check. Here it keeps data that can never be valid from
++  // being copied through the command buffer.
++  constexpr size_t kInstanceRecordSize = 64;
++  if (data.size() / kInstanceRecordSize > destination->MaxInstanceCount()) {
++    device()->InjectError(
++        wgpu::ErrorType::Validation,
++        "writeAccelerationStructureInstances: data has more instances than the "
++        "maxInstanceCount of the destination.");
++    return;
++  }
++
++  std::unique_ptr<wgpu::AccelerationStructure[]> dawn_blases =
++      AsDawnType(blases);
++  GetHandle().WriteAccelerationStructureInstances(
++      destination->GetHandle(), first_instance, blases.size(),
++      dawn_blases.get(), data.data(), data.size());
++  EnsureFlush(ToEventLoop(script_state));
++}
++
+ void GPUQueue::copyExternalImageToTexture(
+     GPUImageCopyExternalImage* copyImage,
+     GPUImageCopyTextureTagged* destination,
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_queue.h b/third_party/blink/renderer/modules/webgpu/gpu_queue.h
+index c8e9126..0aaf263 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_queue.h
++++ b/third_party/blink/renderer/modules/webgpu/gpu_queue.h
+@@ -19,6 +19,7 @@
+ namespace blink {
+ 
+ class ExceptionState;
++class GPUAccelerationStructure;
+ class GPUBuffer;
+ class GPUCommandBuffer;
+ class GPUDrawElementImageDestination;
+@@ -83,6 +84,18 @@ class GPUQueue : public DawnObject<wgpu::Queue> {
+                     GPUTexelCopyBufferLayout* data_layout,
+                     const V8GPUExtent3D* write_size,
+                     ExceptionState& exception_state);
++  void writeAccelerationStructureInstances(
++      ScriptState* script_state,
++      GPUAccelerationStructure* destination,
++      uint32_t first_instance,
++      const HeapVector<Member<GPUAccelerationStructure>>& blases,
++      const MaybeShared<DOMArrayBufferView>& data);
++  void writeAccelerationStructureInstances(
++      ScriptState* script_state,
++      GPUAccelerationStructure* destination,
++      uint32_t first_instance,
++      const HeapVector<Member<GPUAccelerationStructure>>& blases,
++      const DOMArrayBufferBase* data);
+   void copyExternalImageToTexture(GPUImageCopyExternalImage* copyImage,
+                                   GPUImageCopyTextureTagged* destination,
+                                   const V8GPUExtent3D* copySize,
+@@ -123,6 +136,12 @@ class GPUQueue : public DawnObject<wgpu::Queue> {
+                        uint64_t data_byte_offset,
+                        std::optional<uint64_t> byte_size,
+                        ExceptionState& exception_state);
++  void WriteAccelerationStructureInstancesImpl(
++      ScriptState* script_state,
++      GPUAccelerationStructure* destination,
++      uint32_t first_instance,
++      const HeapVector<Member<GPUAccelerationStructure>>& blases,
++      base::span<const uint8_t> data);
+   void WriteTextureImpl(ScriptState* script_state,
+                         GPUTexelCopyTextureInfo* destination,
+                         base::span<const uint8_t> data,
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_queue.idl b/third_party/blink/renderer/modules/webgpu/gpu_queue.idl
+index adcf2be..21a8e33 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_queue.idl
++++ b/third_party/blink/renderer/modules/webgpu/gpu_queue.idl
+@@ -36,6 +36,18 @@
+         GPUTexelCopyBufferLayout dataLayout,
+         GPUExtent3D size);
+ 
++    // `data` holds one 64-byte record for each instance.
++    [RuntimeEnabled=WebGPUExperimentalFeatures, CallWith=ScriptState] void writeAccelerationStructureInstances(
++        GPUAccelerationStructure destination,
++        GPUSize32 firstInstance,
++        sequence<GPUAccelerationStructure> blases,
++        [AllowShared, BufferSourceTypeNoSizeLimit] ArrayBufferView data);
++    [RuntimeEnabled=WebGPUExperimentalFeatures, CallWith=ScriptState] void writeAccelerationStructureInstances(
++        GPUAccelerationStructure destination,
++        GPUSize32 firstInstance,
++        sequence<GPUAccelerationStructure> blases,
++        [AllowShared, BufferSourceTypeNoSizeLimit] ArrayBuffer data);
++
+     [RaisesException] void copyExternalImageToTexture(
+         GPUImageCopyExternalImage source,
+         GPUImageCopyTextureTagged destination,
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_resource_table.cc b/third_party/blink/renderer/modules/webgpu/gpu_resource_table.cc
+index 669edde..bdb370a 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_resource_table.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_resource_table.cc
+@@ -6,7 +6,7 @@
+ 
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_buffer_binding.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_resource_table_descriptor.h"
+-#include "third_party/blink/renderer/bindings/modules/v8/v8_union_gpubuffer_gpubufferbinding_gpuexternaltexture_gpusampler_gputexture_gputextureview.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_union_gpuaccelerationstructure_gpubuffer_gpubufferbinding_gpuexternaltexture_gpusampler_gputexture_gputextureview.h"
+ #include "third_party/blink/renderer/modules/webgpu/dawn_conversions.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_buffer.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_device.h"
+@@ -53,6 +53,10 @@ wgpu::BindingResource AsDawnType(const V8GPUBindingResource* webgpu_resource,
+       exception_state.ThrowTypeError(
+           "GPUExternalTexture used with GPUResourceTable");
+       break;
++    case V8GPUBindingResource::ContentType::kGPUAccelerationStructure:
++      exception_state.ThrowTypeError(
++          "GPUAccelerationStructure used with GPUResourceTable");
++      break;
+   }
+ 
+   return dawn_resource;
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_supported_features.cc b/third_party/blink/renderer/modules/webgpu/gpu_supported_features.cc
+index 7726246..789bdcd 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_supported_features.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_supported_features.cc
+@@ -54,6 +54,12 @@ std::optional<V8GPUFeatureName::Enum> GPUSupportedFeatures::ToV8FeatureNameEnum(
+       return V8GPUFeatureName::Enum::kChromiumExperimentalMultiDrawIndirect;
+     case wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix:
+       return V8GPUFeatureName::Enum::kChromiumExperimentalSubgroupMatrix;
++    case wgpu::FeatureName::ChromiumExperimentalRayQuery:
++      return V8GPUFeatureName::Enum::kChromiumExperimentalRayQuery;
++    case wgpu::FeatureName::TemporalUpscale:
++      return V8GPUFeatureName::Enum::kTemporalUpscale;
++    case wgpu::FeatureName::TemporalDenoise:
++      return V8GPUFeatureName::Enum::kTemporalDenoise;
+     case wgpu::FeatureName::PrimitiveIndex:
+       return V8GPUFeatureName::Enum::kPrimitiveIndex;
+     case wgpu::FeatureName::TextureFormatsTier1:
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_supported_features.idl b/third_party/blink/renderer/modules/webgpu/gpu_supported_features.idl
+index 98cb2f4..2ebcd6a 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_supported_features.idl
++++ b/third_party/blink/renderer/modules/webgpu/gpu_supported_features.idl
+@@ -35,6 +35,9 @@ enum GPUFeatureName {
+     "chromium-experimental-timestamp-query-inside-passes",
+     "chromium-experimental-multi-draw-indirect",
+     "chromium-experimental-subgroup-matrix",
++    "chromium-experimental-ray-query",
++    "temporal-upscale",
++    "temporal-denoise",
+     "texture-compression-unaligned",
+ };
+ 
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc
+new file mode 100644
+index 0000000000..a3dd572323
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc
+@@ -0,0 +1,446 @@
++// Copyright 2026 The Ignis Authors
++
++#include "third_party/blink/renderer/modules/webgpu/gpu_upscaler.h"
++
++#include <algorithm>
++#include <array>
++#include <utility>
++
++#include "gpu/command_buffer/client/webgpu_interface.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_extent_3d_dict.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_camera.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_guides.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_inputs.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_mode.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_quality.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_descriptor.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_support.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_support_options.h"
++#include "third_party/blink/renderer/core/dom/dom_exception.h"
++#include "third_party/blink/renderer/modules/webgpu/dawn_conversions.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_device.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_supported_features.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_supported_limits.h"
++#include "third_party/blink/renderer/modules/webgpu/gpu_texture.h"
++#include "third_party/blink/renderer/modules/webgpu/string_utils.h"
++#include "third_party/blink/renderer/platform/bindings/exception_state.h"
++#include "third_party/blink/renderer/platform/graphics/gpu/webgpu_callback.h"
++#include "third_party/blink/renderer/platform/heap/garbage_collected.h"
++
++namespace blink {
++
++namespace {
++
++// Only for the answer of getUpscalerSupport(). Dawn has the real check, see
++// kMinUpscalerOutputDimension in dawn/native/Upscaler.h.
++constexpr uint32_t kMinOutputDimension = 32;
++
++// Column-major 4x4 matrices. The wire client reads exactly this many floats.
++constexpr wtf_size_t kMatrixSize = 16;
++
++wgpu::UpscaleQuality AsDawnEnum(const V8GPUUpscaleQuality& webgpu_enum) {
++  switch (webgpu_enum.AsEnum()) {
++    case V8GPUUpscaleQuality::Enum::kAuto:
++      return wgpu::UpscaleQuality::Auto;
++    case V8GPUUpscaleQuality::Enum::kNativeAa:
++      return wgpu::UpscaleQuality::NativeAA;
++    case V8GPUUpscaleQuality::Enum::kQuality:
++      return wgpu::UpscaleQuality::Quality;
++    case V8GPUUpscaleQuality::Enum::kBalanced:
++      return wgpu::UpscaleQuality::Balanced;
++    case V8GPUUpscaleQuality::Enum::kPerformance:
++      return wgpu::UpscaleQuality::Performance;
++  }
++  NOTREACHED();
++}
++
++// Dawn has no fallback of its own: it either makes what was asked for or fails.
++V8GPUUpscaleEffectiveMode EffectiveMode(const V8GPUUpscaleMode& mode) {
++  switch (mode.AsEnum()) {
++    case V8GPUUpscaleMode::Enum::kSuperResolution:
++      return V8GPUUpscaleEffectiveMode(
++          V8GPUUpscaleEffectiveMode::Enum::kTemporal);
++    case V8GPUUpscaleMode::Enum::kDenoise:
++      return V8GPUUpscaleEffectiveMode(
++          V8GPUUpscaleEffectiveMode::Enum::kLearnedDenoise);
++  }
++  NOTREACHED();
++}
++
++bool ConvertToDawn2D(const V8GPUExtent3D* in,
++                     const char* name,
++                     wgpu::Extent2D* out,
++                     GPUDevice* device,
++                     ExceptionState& exception_state) {
++  wgpu::Extent3D extent;
++  if (!ConvertToDawn(in, &extent, device, exception_state)) {
++    return false;
++  }
++  if (extent.depthOrArrayLayers != 1) {
++    exception_state.ThrowTypeError(
++        StrCat({name, " must have a depthOrArrayLayers of 1."}));
++    return false;
++  }
++  *out = {extent.width, extent.height};
++  return true;
++}
++
++uint32_t ScaleDown(uint32_t size, uint32_t numerator, uint32_t denominator) {
++  // The factor is at most 1, so the result fits.
++  return static_cast<uint32_t>(
++      (uint64_t{size} * numerator + denominator - 1) / denominator);
++}
++
++// The usual input size for each quality.
++wgpu::Extent2D RecommendInputSize(const wgpu::Extent2D& output,
++                                  const V8GPUUpscaleQuality& quality) {
++  V8GPUUpscaleQuality::Enum preset = quality.AsEnum();
++  if (preset == V8GPUUpscaleQuality::Enum::kAuto) {
++    preset = uint64_t{output.width} * output.height <= 2560u * 1440u
++                 ? V8GPUUpscaleQuality::Enum::kQuality
++                 : V8GPUUpscaleQuality::Enum::kPerformance;
++  }
++  switch (preset) {
++    case V8GPUUpscaleQuality::Enum::kNativeAa:
++      return output;
++    case V8GPUUpscaleQuality::Enum::kAuto:
++    case V8GPUUpscaleQuality::Enum::kQuality:
++      return {ScaleDown(output.width, 2, 3), ScaleDown(output.height, 2, 3)};
++    case V8GPUUpscaleQuality::Enum::kBalanced:
++      return {ScaleDown(output.width, 58, 100), ScaleDown(output.height, 58, 100)};
++    case V8GPUUpscaleQuality::Enum::kPerformance:
++      return {ScaleDown(output.width, 1, 2), ScaleDown(output.height, 1, 2)};
++  }
++  NOTREACHED();
++}
++
++GPUExtent3DDict* AsExtentDict(const wgpu::Extent2D& size) {
++  GPUExtent3DDict* dict = GPUExtent3DDict::Create();
++  dict->setWidth(size.width);
++  dict->setHeight(size.height);
++  return dict;
++}
++
++// Checks the features that the format needs, like createTexture().
++bool ConvertFormat(GPUDevice* device,
++                   const V8GPUTextureFormat& in,
++                   wgpu::TextureFormat* out,
++                   ExceptionState& exception_state) {
++  if (!device->ValidateTextureFormatUsage(in, exception_state)) {
++    return false;
++  }
++  *out = blink::AsDawnEnum(in);
++  return true;
++}
++
++bool ConvertToDawn(const GPUUpscalerDescriptor* in,
++                   wgpu::UpscalerDescriptor* out,
++                   GPUDevice* device,
++                   ExceptionState& exception_state) {
++  if (!ConvertToDawn2D(in->outputSize(), "outputSize", &out->outputSize, device,
++                       exception_state) ||
++      !ConvertToDawn2D(in->maxInputSize(), "maxInputSize", &out->maxInputSize,
++                       device, exception_state)) {
++    return false;
++  }
++  out->minInputSize = out->maxInputSize;
++  if (in->hasMinInputSize() &&
++      !ConvertToDawn2D(in->minInputSize(), "minInputSize", &out->minInputSize,
++                       device, exception_state)) {
++    return false;
++  }
++
++  const bool denoise = in->mode() == V8GPUUpscaleMode::Enum::kDenoise;
++  out->quality = AsDawnEnum(in->quality());
++  out->denoise = denoise;
++  out->hdr = in->hdr();
++  out->depthInverted = in->depthInverted();
++  out->autoExposure = in->autoExposure();
++
++  if (!ConvertFormat(device, in->colorFormat(), &out->colorFormat,
++                     exception_state) ||
++      !ConvertFormat(device, in->outputFormat(), &out->outputFormat,
++                     exception_state) ||
++      !ConvertFormat(device, in->depthFormat(), &out->depthFormat,
++                     exception_state) ||
++      !ConvertFormat(device, in->motionFormat(), &out->motionFormat,
++                     exception_state)) {
++    return false;
++  }
++  if (in->hasReactiveMaskFormat() &&
++      !ConvertFormat(device, in->reactiveMaskFormat(), &out->reactiveMaskFormat,
++                     exception_state)) {
++    return false;
++  }
++
++  // Dawn refuses guide formats without denoise, so the defaults depend on it.
++  if (denoise) {
++    out->diffuseAlbedoFormat = wgpu::TextureFormat::RGBA16Float;
++    out->specularAlbedoFormat = wgpu::TextureFormat::RGBA16Float;
++    out->normalRoughnessFormat = wgpu::TextureFormat::RGBA16Float;
++  }
++  if (in->hasDiffuseAlbedoFormat() &&
++      !ConvertFormat(device, in->diffuseAlbedoFormat(),
++                     &out->diffuseAlbedoFormat, exception_state)) {
++    return false;
++  }
++  if (in->hasSpecularAlbedoFormat() &&
++      !ConvertFormat(device, in->specularAlbedoFormat(),
++                     &out->specularAlbedoFormat, exception_state)) {
++    return false;
++  }
++  if (in->hasNormalRoughnessFormat() &&
++      !ConvertFormat(device, in->normalRoughnessFormat(),
++                     &out->normalRoughnessFormat, exception_state)) {
++    return false;
++  }
++  if (in->hasSpecularHitDistanceFormat() &&
++      !ConvertFormat(device, in->specularHitDistanceFormat(),
++                     &out->specularHitDistanceFormat, exception_state)) {
++    return false;
++  }
++  return true;
++}
++
++// Dawn takes bare pointers, so the length has to be right here.
++bool ValidateLength(const Vector<float>& values,
++                    const char* name,
++                    wtf_size_t length,
++                    ExceptionState& exception_state) {
++  if (values.size() == length) {
++    return true;
++  }
++  exception_state.ThrowTypeError(
++      Format("{} must have {} elements, not {}.", name, length, values.size()));
++  return false;
++}
++
++// The kinds of errors that a creation can end with.
++constexpr std::array kCreationErrors = {wgpu::ErrorFilter::Validation,
++                                        wgpu::ErrorFilter::OutOfMemory,
++                                        wgpu::ErrorFilter::Internal};
++
++// Waits for the answers of the error scopes around one creation. Keeps an
++// invalid upscaler away from the page.
++class UpscalerCreation final : public GarbageCollected<UpscalerCreation> {
++ public:
++  explicit UpscalerCreation(GPUUpscaler* upscaler) : upscaler_(upscaler) {}
++
++  void OnScopePopped(ScriptPromiseResolver<GPUUpscaler>* resolver,
++                     wgpu::PopErrorScopeStatus status,
++                     wgpu::ErrorType type,
++                     wgpu::StringView message) {
++    if (!failed_ && (status != wgpu::PopErrorScopeStatus::Success ||
++                     type != wgpu::ErrorType::NoError)) {
++      failed_ = true;
++      message_ = StringFromASCIIAndUTF8(message);
++    }
++    if (--open_scopes_ > 0) {
++      return;
++    }
++    if (failed_) {
++      resolver->RejectWithDOMException(DOMExceptionCode::kOperationError,
++                                       message_);
++      return;
++    }
++    resolver->Resolve(upscaler_);
++  }
++
++  void Trace(Visitor* visitor) const { visitor->Trace(upscaler_); }
++
++ private:
++  Member<GPUUpscaler> upscaler_;
++  String message_;
++  size_t open_scopes_ = kCreationErrors.size();
++  bool failed_ = false;
++};
++
++}  // anonymous namespace
++
++// static
++ScriptPromise<GPUUpscaler> GPUUpscaler::Create(
++    ScriptState* script_state,
++    GPUDevice* device,
++    const GPUUpscalerDescriptor* webgpu_desc,
++    ExceptionState& exception_state) {
++  DCHECK(device);
++  DCHECK(webgpu_desc);
++
++  wgpu::UpscalerDescriptor dawn_desc;
++  if (!ConvertToDawn(webgpu_desc, &dawn_desc, device, exception_state)) {
++    return EmptyPromise();
++  }
++  std::string label = webgpu_desc->label().Utf8();
++  if (!label.empty()) {
++    dawn_desc.label = label.c_str();
++  }
++
++  wgpu::Extent2D recommended =
++      RecommendInputSize(dawn_desc.outputSize, webgpu_desc->quality());
++  // Not std::clamp(): a hostile page can have a minimum above the maximum.
++  recommended.width =
++      std::min(std::max(recommended.width, dawn_desc.minInputSize.width),
++               dawn_desc.maxInputSize.width);
++  recommended.height =
++      std::min(std::max(recommended.height, dawn_desc.minInputSize.height),
++               dawn_desc.maxInputSize.height);
++
++  // Dawn creates upscalers synchronously in the GPU process. Error scopes around
++  // the creation are answered in order, which tells when it is done. They catch
++  // every error: like those of createRenderPipelineAsync(), errors reject the
++  // promise and do not reach the page's own scopes.
++  const wgpu::Device& dawn_device = device->GetHandle();
++  for (wgpu::ErrorFilter filter : kCreationErrors) {
++    dawn_device.PushErrorScope(filter);
++  }
++  auto* upscaler = MakeGarbageCollected<GPUUpscaler>(
++      device, dawn_device.CreateUpscaler(&dawn_desc),
++      EffectiveMode(webgpu_desc->mode()), recommended, webgpu_desc->label());
++
++  auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<GPUUpscaler>>(
++      script_state, exception_state.GetContext());
++  auto promise = resolver->Promise();
++  auto* creation = MakeGarbageCollected<UpscalerCreation>(upscaler);
++  for (size_t i = 0; i < kCreationErrors.size(); ++i) {
++    auto* callback = MakeWGPUOnceCallback(resolver->WrapCallbackInScriptScope(
++        BindOnce(&UpscalerCreation::OnScopePopped, WrapPersistent(creation))));
++    dawn_device.PopErrorScope(wgpu::CallbackMode::AllowProcessEvents,
++                              callback->UnboundCallback(),
++                              callback->AsUserdata());
++  }
++
++  // WebGPU guarantees that promises are resolved in finite time so we need to
++  // ensure commands are flushed.
++  device->EnsureFlush(ToEventLoop(script_state));
++  return promise;
++}
++
++// static
++ScriptPromise<GPUUpscalerSupport> GPUUpscaler::GetSupport(
++    ScriptState* script_state,
++    GPUDevice* device,
++    const GPUUpscalerSupportOptions* options,
++    ExceptionState& exception_state) {
++  DCHECK(device);
++  DCHECK(options);
++
++  wgpu::Extent2D output;
++  if (!ConvertToDawn2D(options->outputSize(), "outputSize", &output, device,
++                       exception_state)) {
++    return EmptyPromise();
++  }
++
++  const GPUSupportedFeatures* features = device->features();
++  const uint32_t max_dimension = device->limits()->maxTextureDimension2D();
++  const bool supported =
++      features->Has(V8GPUFeatureName::Enum::kTemporalUpscale) &&
++      (options->mode() != V8GPUUpscaleMode::Enum::kDenoise ||
++       features->Has(V8GPUFeatureName::Enum::kTemporalDenoise)) &&
++      std::min(output.width, output.height) >= kMinOutputDimension &&
++      std::max(output.width, output.height) <= max_dimension;
++
++  GPUUpscalerSupport* support = GPUUpscalerSupport::Create();
++  support->setSupported(supported);
++  if (supported) {
++    support->setEffectiveMode(EffectiveMode(options->mode()));
++    support->setRecommendedInputSize(
++        AsExtentDict(RecommendInputSize(output, options->quality())));
++  }
++  return ToResolvedPromise<GPUUpscalerSupport>(script_state, support);
++}
++
++void GPUUpscaler::Encode(const wgpu::CommandEncoder& encoder,
++                         const GPUUpscaleInputs* inputs,
++                         ExceptionState& exception_state) {
++  DCHECK(inputs);
++
++  wgpu::UpscaleInputs dawn_inputs = {
++      .color = inputs->color()->GetHandle(),
++      .depth = inputs->depth()->GetHandle(),
++      .motion = inputs->motion()->GetHandle(),
++      .output = inputs->output()->GetHandle(),
++      .preExposure = inputs->preExposure(),
++      .frameTimeMs = inputs->frameTimeMs(),
++      .reset = inputs->reset(),
++  };
++  if (inputs->hasExposure()) {
++    dawn_inputs.exposure = inputs->exposure()->GetHandle();
++  }
++  if (inputs->hasReactiveMask()) {
++    dawn_inputs.reactiveMask = inputs->reactiveMask()->GetHandle();
++  }
++  // Dawn uses the largest input size for 0 x 0.
++  if (inputs->hasInputSize() &&
++      !ConvertToDawn2D(inputs->inputSize(), "inputSize", &dawn_inputs.inputSize,
++                       device(), exception_state)) {
++    return;
++  }
++
++  const Vector<float>& jitter = inputs->jitter();
++  if (!ValidateLength(jitter, "jitter", 2, exception_state)) {
++    return;
++  }
++  dawn_inputs.jitterX = jitter[0];
++  dawn_inputs.jitterY = jitter[1];
++  if (inputs->hasMotionScale()) {
++    const Vector<float>& motion_scale = inputs->motionScale();
++    if (!ValidateLength(motion_scale, "motionScale", 2, exception_state)) {
++      return;
++    }
++    dawn_inputs.motionScaleX = motion_scale[0];
++    dawn_inputs.motionScaleY = motion_scale[1];
++  }
++
++  if (inputs->hasCamera()) {
++    // `inputs` keeps the matrices alive until the command is serialized.
++    const GPUUpscaleCamera* camera = inputs->camera();
++    if (!ValidateLength(camera->worldToView(), "worldToView", kMatrixSize,
++                        exception_state) ||
++        !ValidateLength(camera->viewToClip(), "viewToClip", kMatrixSize,
++                        exception_state)) {
++      return;
++    }
++    dawn_inputs.worldToView = camera->worldToView().data();
++    dawn_inputs.viewToClip = camera->viewToClip().data();
++    dawn_inputs.cameraNear = camera->depthNear();
++    dawn_inputs.cameraFar = camera->depthFar();
++    dawn_inputs.cameraFovY = camera->fovY();
++  }
++
++  if (inputs->hasGuides()) {
++    const GPUUpscaleGuides* guides = inputs->guides();
++    dawn_inputs.diffuseAlbedo = guides->diffuseAlbedo()->GetHandle();
++    dawn_inputs.specularAlbedo = guides->specularAlbedo()->GetHandle();
++    dawn_inputs.normalRoughness = guides->normalRoughness()->GetHandle();
++    if (guides->hasSpecularHitDistance()) {
++      dawn_inputs.specularHitDistance =
++          guides->specularHitDistance()->GetHandle();
++    }
++  }
++
++  encoder.Upscale(GetHandle(), &dawn_inputs);
++}
++
++GPUUpscaler::GPUUpscaler(GPUDevice* device,
++                         wgpu::Upscaler upscaler,
++                         V8GPUUpscaleEffectiveMode effective_mode,
++                         const wgpu::Extent2D& recommended_input_size,
++                         const String& label)
++    : DawnObject<wgpu::Upscaler>(device, std::move(upscaler), label),
++      effective_mode_(effective_mode),
++      recommended_input_size_(recommended_input_size) {}
++
++void GPUUpscaler::destroy() {
++  GetHandle().Destroy();
++}
++
++GPUExtent3DDict* GPUUpscaler::recommendedInputSize() const {
++  return AsExtentDict(recommended_input_size_);
++}
++
++V8GPUUpscaleEffectiveMode GPUUpscaler::effectiveMode() const {
++  return effective_mode_;
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h
+new file mode 100644
+index 0000000000..23cb742f01
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_UPSCALER_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_UPSCALER_H_
++
++#include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_effective_mode.h"
++#include "third_party/blink/renderer/modules/webgpu/dawn_object.h"
++
++namespace blink {
++
++class ExceptionState;
++class GPUExtent3DDict;
++class GPUUpscaleInputs;
++class GPUUpscalerDescriptor;
++class GPUUpscalerSupport;
++class GPUUpscalerSupportOptions;
++class ScriptState;
++
++// Owns the history of one view. The history lives in the GPU process and is
++// only visible to the page through the output.
++class GPUUpscaler : public DawnObject<wgpu::Upscaler> {
++  DEFINE_WRAPPERTYPEINFO();
++
++ public:
++  // Implements GPUDevice.createUpscaler(). Creation can take seconds with a
++  // cold cache, so the promise resolves when the GPU process is done with it.
++  // Every error rejects it with an OperationError and none goes to the error
++  // scopes. Only a lost device still gives an upscaler, which does nothing.
++  static ScriptPromise<GPUUpscaler> Create(
++      ScriptState* script_state,
++      GPUDevice* device,
++      const GPUUpscalerDescriptor* webgpu_desc,
++      ExceptionState& exception_state);
++
++  // Implements GPUDevice.getUpscalerSupport().
++  static ScriptPromise<GPUUpscalerSupport> GetSupport(
++      ScriptState* script_state,
++      GPUDevice* device,
++      const GPUUpscalerSupportOptions* options,
++      ExceptionState& exception_state);
++
++  // Implements GPUCommandEncoder.upscale().
++  void Encode(const wgpu::CommandEncoder& encoder,
++              const GPUUpscaleInputs* inputs,
++              ExceptionState& exception_state);
++
++  GPUUpscaler(GPUDevice* device,
++              wgpu::Upscaler upscaler,
++              V8GPUUpscaleEffectiveMode effective_mode,
++              const wgpu::Extent2D& recommended_input_size,
++              const String& label);
++
++  GPUUpscaler(const GPUUpscaler&) = delete;
++  GPUUpscaler& operator=(const GPUUpscaler&) = delete;
++
++  // gpu_upscaler.idl {{{
++  void destroy();
++  GPUExtent3DDict* recommendedInputSize() const;
++  V8GPUUpscaleEffectiveMode effectiveMode() const;
++  // }}} End of WebIDL binding implementation.
++
++ private:
++  void SetLabelImpl(std::string_view value) override {
++    GetHandle().SetLabel(value);
++  }
++
++  const V8GPUUpscaleEffectiveMode effective_mode_;
++  const wgpu::Extent2D recommended_input_size_;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_UPSCALER_H_
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl
+new file mode 100644
+index 0000000..f1abd40
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl
+@@ -0,0 +1,119 @@
++// Copyright 2026 The Ignis Authors
++
++// Temporal upscaling and denoising with the platform's upscaler:
++// "temporal-upscale" and "temporal-denoise".
++
++enum GPUUpscaleMode {
++    "super-resolution",
++    // Reconstructs to the output size as well.
++    "denoise",
++};
++
++enum GPUUpscaleEffectiveMode {
++    "temporal",
++    "learned-denoise",
++    // Reserved for a browser made fallback, never reported today.
++    "analytical",
++};
++
++enum GPUUpscaleQuality {
++    "auto",
++    "native-aa",
++    "quality",
++    "balanced",
++    "performance",
++};
++
++dictionary GPUUpscalerDescriptor : GPUObjectDescriptorBase {
++    GPUUpscaleMode mode = "super-resolution";
++    required GPUExtent3D maxInputSize;
++    // maxInputSize when missing: no dynamic resolution.
++    GPUExtent3D minInputSize;
++    required GPUExtent3D outputSize;
++    GPUUpscaleQuality quality = "auto";
++    boolean hdr = true;
++    boolean depthInverted = true;
++    boolean autoExposure = false;
++
++    GPUTextureFormat colorFormat = "rgba16float";
++    GPUTextureFormat outputFormat = "rgba16float";
++    GPUTextureFormat depthFormat = "r32float";
++    GPUTextureFormat motionFormat = "rg16float";
++    // The mask cannot be used when its format is missing.
++    GPUTextureFormat reactiveMaskFormat;
++
++    // Only with "denoise", where the first three default to "rgba16float".
++    GPUTextureFormat diffuseAlbedoFormat;
++    GPUTextureFormat specularAlbedoFormat;
++    GPUTextureFormat normalRoughnessFormat;
++    // The hit distance cannot be used when its format is missing.
++    GPUTextureFormat specularHitDistanceFormat;
++};
++
++dictionary GPUUpscalerSupportOptions {
++    GPUUpscaleMode mode = "super-resolution";
++    required GPUExtent3D outputSize;
++    GPUUpscaleQuality quality = "auto";
++};
++
++dictionary GPUUpscalerSupport {
++    required boolean supported;
++    // The following are only present when supported.
++    GPUUpscaleEffectiveMode effectiveMode;
++    GPUExtent3DDict recommendedInputSize;
++};
++
++dictionary GPUUpscaleCamera {
++    // Unjittered, column-major, 16 elements each.
++    required sequence<float> worldToView;
++    required sequence<float> viewToClip;
++    // Not "near" and "far": those are macros on Windows.
++    float depthNear = 0;
++    // 0 is infinite.
++    float depthFar = 0;
++    float fovY = 0;
++};
++
++dictionary GPUUpscaleGuides {
++    required GPUTexture diffuseAlbedo;
++    required GPUTexture specularAlbedo;
++    // World-space normal in RGB, perceptual roughness in A.
++    required GPUTexture normalRoughness;
++    GPUTexture specularHitDistance;
++};
++
++dictionary GPUUpscaleInputs {
++    required GPUTexture color;
++    required GPUTexture depth;
++    required GPUTexture motion;
++    required GPUTexture output;
++    GPUTexture exposure;
++    GPUTexture reactiveMask;
++
++    // The part of the input textures that is used, maxInputSize when missing.
++    GPUExtent3D inputSize;
++    // Shift of the projected geometry in input pixels, +x right, +y down.
++    required sequence<float> jitter;
++    // Motion is previous minus current position in input pixels, times this.
++    sequence<float> motionScale;
++    float preExposure = 1;
++    required float frameTimeMs;
++    boolean reset = false;
++
++    // Both are required with "denoise".
++    GPUUpscaleCamera camera;
++    GPUUpscaleGuides guides;
++};
++
++[
++    Exposed=(Window, Worker),
++    SecureContext,
++    RuntimeEnabled=WebGPUExperimentalFeatures
++] interface GPUUpscaler {
++    void destroy();
++
++    GPUExtent3DDict recommendedInputSize();
++
++    readonly attribute GPUUpscaleEffectiveMode effectiveMode;
++};
++GPUUpscaler includes GPUObjectBase;

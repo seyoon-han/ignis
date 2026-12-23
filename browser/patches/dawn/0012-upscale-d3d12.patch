@@ -1,0 +1,3800 @@
+diff --git a/include/dawn/native/D3D12Backend.h b/include/dawn/native/D3D12Backend.h
+index 1cf65f2552f77dcbac566d60e93d9c99eb1fc91d..a58ea8a056303a673612928251560eb2f9a23e6f 100644
+--- a/include/dawn/native/D3D12Backend.h
++++ b/include/dawn/native/D3D12Backend.h
+@@ -51,6 +51,8 @@
+ #include <dxgi1_4.h>
+ #include <wrl/client.h>
+ 
++#include <memory>
++
+ #include "dawn/native/D3DBackend.h"
+ 
+ struct ID3D12Device;
+@@ -77,6 +79,16 @@ DAWN_NATIVE_EXPORT uint64_t SetExternalMemoryReservation(WGPUDevice device,
+                                                          uint64_t requestedReservationSize,
+                                                          MemorySegment memorySegment);
+ 
++// Loads NVIDIA's upscalers (nvngx_dlss.dll and nvngx_dlssd.dll) for wgpu::Upscaler. The host has to
++// do this before its sandbox stops the process from loading libraries, and before the adapters are
++// enumerated because the features of an adapter depend on it. `installDir` is an absolute path that
++// only trusted code can write to. NGX puts its logs in `dataDir`, or `installDir` if it is null.
++// Upscalers can be learned ones as long as the result is alive. It is null if there is no library.
++class UpscaleLibraries;
++using UpscalePreload = std::shared_ptr<UpscaleLibraries>;
++DAWN_NATIVE_EXPORT UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir,
++                                                          const wchar_t* dataDir = nullptr);
++
+ // May be chained on SharedBufferMemoryDescriptor
+ struct DAWN_NATIVE_EXPORT SharedBufferMemoryD3D12ResourceDescriptor : wgpu::ChainedStruct {
+     SharedBufferMemoryD3D12ResourceDescriptor() {
+diff --git a/src/dawn/dawn.json b/src/dawn/dawn.json
+index 90228adaeea8fc8aef6d5e945e54f92500388405..79dd5ec83147a6977ade296f7567df7c38b52e41 100644
+--- a/src/dawn/dawn.json
++++ b/src/dawn/dawn.json
+@@ -3007,6 +3007,16 @@
+             {"value": 4, "name": "performance"}
+         ]
+     },
++    "upscaler kind": {
++        "category": "enum",
++        "tags": ["dawn"],
++        "values": [
++            {"value": 0, "name": "undefined", "valid": false},
++            {"value": 1, "name": "learned"},
++            {"value": 2, "name": "temporal"},
++            {"value": 3, "name": "spatial"}
++        ]
++    },
+     "upscaler": {
+         "category": "object",
+         "tags": ["dawn"],
+@@ -3018,6 +3028,11 @@
+                     {"name": "label", "type": "string view"}
+                 ]
+             },
++            {
++                "name": "get kind",
++                "no autolock": true,
++                "returns": "upscaler kind"
++            },
+             {
+                 "name": "destroy"
+             }
+diff --git a/src/dawn/dawn_wire.json b/src/dawn/dawn_wire.json
+index b456ad9ad3f2ce4902a0bc09900847fbcddda02e..096e2acd42bd2e6161e17624d1e134c9b75bebf4 100644
+--- a/src/dawn/dawn_wire.json
++++ b/src/dawn/dawn_wire.json
+@@ -80,6 +80,9 @@
+             { "name": "object type", "type": "ObjectType" },
+             { "name": "object id", "type": "ObjectId" }
+         ],
++        "upscaler query kind": [
++            { "name": "upscaler id", "type": "ObjectId", "id_type": "upscaler" }
++        ],
+         "queue on submitted work done": [
+             { "name": "queue id", "type": "ObjectId", "id_type": "queue" },
+             { "name": "instance id", "type": "ObjectId", "id_type": "instance" },
+@@ -156,6 +159,10 @@
+         ]
+     },
+     "return commands": {
++        "upscaler kind callback": [
++            { "name": "upscaler", "type": "ObjectHandle", "handle_type": "upscaler" },
++            { "name": "kind", "type": "upscaler kind" }
++        ],
+         "buffer map async callback": [
+             { "name": "instance id", "type": "ObjectId", "id_type": "instance" },
+             { "name": "future", "type": "future" },
+@@ -307,7 +314,8 @@
+             "TextureGetDimension",
+             "TextureGetFormat",
+             "TextureGetUsage",
+-            "TextureGetTextureBindingViewDimension"
++            "TextureGetTextureBindingViewDimension",
++            "UpscalerGetKind"
+         ],
+         "client_handwritten_commands": [
+             "AdapterGetInstance",
+@@ -318,6 +326,7 @@
+             "DeviceCreateResourceTable",
+             "DeviceCreateShaderModule",
+             "DeviceCreateTexture",
++            "DeviceCreateUpscaler",
+             "DeviceDestroy",
+             "DeviceGetQueue",
+             "DeviceGetSupportedSurfaceUsage",
+@@ -344,7 +353,8 @@
+             "ShaderModule",
+             "Surface",
+             "SurfaceCapabilities",
+-            "Texture"
++            "Texture",
++            "Upscaler"
+         ],
+         "server_custom_pre_handler_commands": [
+             "DeviceCreateErrorBuffer",
+diff --git a/src/dawn/native/BUILD.gn b/src/dawn/native/BUILD.gn
+index 3389aef4f2f36ce8738f5f09236af47ed9281ac8..51b3ff948bfb96ce17ddf42534bd99d15f46618b 100644
+--- a/src/dawn/native/BUILD.gn
++++ b/src/dawn/native/BUILD.gn
+@@ -704,8 +704,10 @@ source_set("sources") {
+       "d3d12/TextureCopySplitter.h",
+       "d3d12/TextureD3D12.cpp",
+       "d3d12/TextureD3D12.h",
+-      "d3d12/Upscale.cpp",
+-      "d3d12/Upscale.h",
++      "d3d12/UpscaleNGXD3D12.cpp",
++      "d3d12/UpscaleNGXD3D12.h",
++      "d3d12/UpscalerD3D12.cpp",
++      "d3d12/UpscalerD3D12.h",
+       "d3d12/UtilsD3D12.cpp",
+       "d3d12/UtilsD3D12.h",
+       "d3d12/d3d12_platform.h",
+diff --git a/src/dawn/native/CMakeLists.txt b/src/dawn/native/CMakeLists.txt
+index bc4ec9e04117fb19ba5cf454703c5c8b77bc4871..41df6c11ef51ba70e420f24f869a4764a8c4ae28 100644
+--- a/src/dawn/native/CMakeLists.txt
++++ b/src/dawn/native/CMakeLists.txt
+@@ -476,6 +476,8 @@ if (DAWN_ENABLE_D3D12)
+         "d3d12/SwapChainD3D12.h"
+         "d3d12/TextureCopySplitter.h"
+         "d3d12/TextureD3D12.h"
++        "d3d12/UpscaleNGXD3D12.h"
++        "d3d12/UpscalerD3D12.h"
+         "d3d12/UtilsD3D12.h"
+     )
+     list(APPEND sources
+@@ -518,6 +520,8 @@ if (DAWN_ENABLE_D3D12)
+         "d3d12/SwapChainD3D12.cpp"
+         "d3d12/TextureCopySplitter.cpp"
+         "d3d12/TextureD3D12.cpp"
++        "d3d12/UpscaleNGXD3D12.cpp"
++        "d3d12/UpscalerD3D12.cpp"
+         "d3d12/UtilsD3D12.cpp"
+     )
+ endif()
+@@ -1006,8 +1010,7 @@ if (DAWN_USE_X11)
+ endif()
+ 
+ if (DAWN_ENABLE_D3D12)
+-    target_sources(dawn_native_objects PRIVATE d3d12/Upscale.cpp d3d12/Upscale.h)
+-    set(DAWN_UPSCALE_NGX_DIR "" CACHE PATH "Optional NVIDIA NGX SDK directory for the native upscale prototype")
++    set(DAWN_UPSCALE_NGX_DIR "" CACHE PATH "Optional NVIDIA NGX SDK directory, for DLSS")
+     if (DAWN_UPSCALE_NGX_DIR)
+         target_compile_definitions(dawn_native_objects PRIVATE DAWN_UPSCALE_NGX)
+         target_include_directories(dawn_native_objects PRIVATE "${DAWN_UPSCALE_NGX_DIR}/include")
+diff --git a/src/dawn/native/InternalPipelineStore.h b/src/dawn/native/InternalPipelineStore.h
+index 1eb19ec9d5fb1aa77f955cef4e18fbadb256beeb..acdef9ddc786660aa042d7884a3a99917b84f53f 100644
+--- a/src/dawn/native/InternalPipelineStore.h
++++ b/src/dawn/native/InternalPipelineStore.h
+@@ -28,6 +28,7 @@
+ #ifndef SRC_DAWN_NATIVE_INTERNALPIPELINESTORE_H_
+ #define SRC_DAWN_NATIVE_INTERNALPIPELINESTORE_H_
+ 
++#include <tuple>
+ #include <utility>
+ 
+ #include "absl/container/flat_hash_map.h"
+@@ -64,6 +65,11 @@ struct InternalPipelineStore {
+     Ref<ComputePipelineBase> accelerationStructureIndices16Pipeline;
+     Ref<ComputePipelineBase> accelerationStructureIndices32Pipeline;
+ 
++    // The built-in filter of upscalers, by output format, whether it denoises and whether it is
++    // blended with another image.
++    absl::flat_hash_map<std::tuple<wgpu::TextureFormat, bool, bool>, Ref<ComputePipelineBase>>
++        upscaleFilterPipelines;
++
+     ApplyClearColorValueWithDrawPipelinesCache applyClearColorValueWithDrawPipelines;
+ 
+     Ref<ShaderModuleBase> placeholderFragmentShader;
+diff --git a/src/dawn/native/Toggles.cpp b/src/dawn/native/Toggles.cpp
+index 50cabec977c7894dae9dfaa0273e9beb8f52844e..85483ddfcf3ec6cb92c724ee1f72221a6fbb2654 100644
+--- a/src/dawn/native/Toggles.cpp
++++ b/src/dawn/native/Toggles.cpp
+@@ -307,6 +307,11 @@ static constexpr ToggleEnumAndInfoList kToggleNameAndInfoList = {{
+       "Toggle is enabled by default on the D3D12 platforms where CastingFullyTypedFormatSupported "
+       "is false.",
+       "https://crbug.com/dawn/1276", ToggleStage::Device}},
++    {Toggle::D3D12DisableVendorUpscalers,
++     {"d3d12_disable_vendor_upscalers",
++      "Make all upscalers use the built-in filter instead of the upscaler of the GPU vendor. This "
++      "toggle is for testing and to compare.",
++      "https://github.com/gpuweb/gpuweb/issues/11088", ToggleStage::Device}},
+     {Toggle::D3D12AllocateExtraMemoryFor2DArrayColorTexture,
+      {"d3d12_allocate_extra_memory_for_2d_array_color_texture",
+       "Memory allocation for 2D array color texture may be smaller than it should be on D3D12 on "
+diff --git a/src/dawn/native/Toggles.h b/src/dawn/native/Toggles.h
+index 93cae0b8470079e843b0b2323eb9f0200c81cf4c..f265108c4d57b556d7ff6e5d4a5fa9e6df1102f3 100644
+--- a/src/dawn/native/Toggles.h
++++ b/src/dawn/native/Toggles.h
+@@ -93,6 +93,7 @@ enum class Toggle {
+     D3D12ForceClearCopyableDepthStencilTextureOnCreation,
+     D3D12DontSetClearValueOnDepthTextureCreation,
+     D3D12AlwaysUseTypelessFormatsForCastableTexture,
++    D3D12DisableVendorUpscalers,
+     D3D12AllocateExtraMemoryFor2DArrayColorTexture,
+     D3D12UseTempBufferInDepthStencilTextureAndBufferCopyWithNonZeroBufferOffset,
+     D3D12UseTempBufferInTextureToTextureCopyBetweenDifferentDimensions,
+diff --git a/src/dawn/native/Upscaler.cpp b/src/dawn/native/Upscaler.cpp
+index 8812e4493e991d6d194e39c530737ef612f0edc6..3dbefc8491fb98b200a417d55d58bb799e1a0cc4 100644
+--- a/src/dawn/native/Upscaler.cpp
++++ b/src/dawn/native/Upscaler.cpp
+@@ -331,8 +331,16 @@ MaybeValError UpscalerBase::ValidateCanUseInSubmitNow() const {
+     return {};
+ }
+ 
++void UpscalerBase::SetKind(wgpu::UpscalerKind kind) {
++    mKind = kind;
++}
++
+ void UpscalerBase::APIDestroy() {
+     Destroy();
+ }
+ 
++wgpu::UpscalerKind UpscalerBase::APIGetKind() const {
++    return mKind;
++}
++
+ }  // namespace dawn::native
+diff --git a/src/dawn/native/Upscaler.h b/src/dawn/native/Upscaler.h
+index 8ede11c2c7e5ab237e87ea8de923ab04301b4100..a87b46f55cb69ca07b86f3c7a41877dd3db42698 100644
+--- a/src/dawn/native/Upscaler.h
++++ b/src/dawn/native/Upscaler.h
+@@ -73,6 +73,9 @@ class UpscalerBase : public ApiObjectBase {
+ 
+     // Dawn API
+     void APIDestroy();
++    // How the output is made. Doesn't change, but a backend may do single frames in a simpler way.
++    // Undefined for errors.
++    wgpu::UpscalerKind APIGetKind() const;
+ 
+   protected:
+     UpscalerBase(DeviceBase* device, const UpscalerDescriptor* descriptor);
+@@ -83,8 +86,12 @@ class UpscalerBase : public ApiObjectBase {
+ 
+     void DestroyImpl(DestroyReason reason) override;
+ 
++    // Must be called by the backends when they create the upscaler.
++    void SetKind(wgpu::UpscalerKind kind);
++
+   private:
+     UpscalerDescriptor mDescriptor;
++    wgpu::UpscalerKind mKind = wgpu::UpscalerKind::Undefined;
+ };
+ 
+ }  // namespace dawn::native
+diff --git a/src/dawn/native/d3d12/CommandBufferD3D12.cpp b/src/dawn/native/d3d12/CommandBufferD3D12.cpp
+index 9065cbc24d7f91e6f3efb68ea591f8fec2873edf..ea0002fb7aef2365652db84295030a9986e6acf5 100644
+--- a/src/dawn/native/d3d12/CommandBufferD3D12.cpp
++++ b/src/dawn/native/d3d12/CommandBufferD3D12.cpp
+@@ -29,6 +29,7 @@
+ #include "src/dawn/native/d3d12/CommandBufferD3D12.h"
+ 
+ #include <algorithm>
++#include <optional>
+ #include <utility>
+ #include <vector>
+ 
+@@ -56,6 +57,7 @@
+ #include "src/dawn/native/d3d12/ResourceTableD3D12.h"
+ #include "src/dawn/native/d3d12/ShaderVisibleDescriptorAllocatorD3D12.h"
+ #include "src/dawn/native/d3d12/StagingDescriptorAllocatorD3D12.h"
++#include "src/dawn/native/d3d12/UpscalerD3D12.h"
+ #include "src/dawn/native/d3d12/UtilsD3D12.h"
+ #include "src/utils/compiler.h"
+ #include "src/utils/numeric.h"
+@@ -599,6 +601,13 @@ class BindGroupStateTracker : public BindGroupTrackerBase<false> {
+ 
+     void ResetRootSamplerTables() { mBoundRootSamplerTables = {}; }
+ 
++    // To be called when the root signature and the root arguments of the command list were changed by
++    // something else than this tracker. The next Apply() sets everything again.
++    void Invalidate() {
++        mLastAppliedPipeline = nullptr;
++        ResetRootSamplerTables();
++    }
++
+     void MarkBindGroupsDirty() {
+         mDirtyBindGroupsObjectChangedOrIsDynamic |= mBindGroupLayoutsMask;
+         mDirtyBindGroups |= mBindGroupLayoutsMask;
+@@ -848,6 +857,15 @@ class DescriptorHeapState {
+         mGraphicsBindingTracker.MarkBindGroupsDirty();
+     }
+ 
++    // To be called after commands that were not recorded by Dawn. They may have changed the
++    // descriptor heaps, the root signatures and arguments, and the pipeline. The pipeline and all
++    // the state of render passes don't need anything because each pass sets what it uses.
++    void RestoreAfterExternalCommands(ID3D12GraphicsCommandList* commandList) {
++        mComputeBindingTracker.Invalidate();
++        mGraphicsBindingTracker.Invalidate();
++        SetID3D12DescriptorHeaps(commandList);
++    }
++
+     BindGroupStateTracker<ComputePipeline>* GetComputeBindingTracker() {
+         return &mComputeBindingTracker;
+     }
+@@ -1099,6 +1117,34 @@ MaybeError CommandBuffer::RecordCommands(CommandRecordingContext* commandContext
+                 break;
+             }
+ 
++            case Command::Upscale: {
++                UpscaleCmd* cmd = mCommands.NextCommand<UpscaleCmd>();
++                std::optional<UpscaleFilterDispatch> filter;
++                DAWN_TRY_ASSIGN(filter,
++                                ToBackend(cmd->upscaler.Get())->Record(commandContext, *cmd));
++                descriptorHeapState.RestoreAfterExternalCommands(commandList);
++                if (filter.has_value()) {
++                    ComputePipeline* pipeline = ToBackend(filter->pipeline.Get());
++                    BindGroupStateTracker<ComputePipeline>* bindingTracker =
++                        descriptorHeapState.GetComputeBindingTracker();
++                    ImmediateTracker<ComputeImmediatesTracker> immediates = {};
++                    commandList->SetPipelineState(pipeline->GetPipelineState());
++                    bindingTracker->OnSetPipeline(pipeline);
++                    immediates.OnSetPipeline(pipeline);
++                    bindingTracker->OnSetBindGroup(BindGroupIndex{0u}, filter->bindGroup.Get(), {});
++                    DAWN_TRY(bindingTracker->Apply(commandContext, &immediates));
++                    immediates.SetNumWorkgroups(filter->workgroupCountX, filter->workgroupCountY, 1);
++                    immediates.Apply(commandContext);
++                    commandList->Dispatch(filter->workgroupCountX, filter->workgroupCountY, 1);
++
++                    // The tracker compares the addresses of bind groups, and this one is about to be
++                    // deleted.
++                    bindingTracker->OnSetBindGroup(BindGroupIndex{0u}, nullptr, {});
++                    bindingTracker->Invalidate();
++                }
++                break;
++            }
++
+             case Command::BeginRenderPass: {
+                 BeginRenderPassCmd* beginRenderPassCmd =
+                     mCommands.NextCommand<BeginRenderPassCmd>();
+diff --git a/src/dawn/native/d3d12/DeviceD3D12.cpp b/src/dawn/native/d3d12/DeviceD3D12.cpp
+index 2f6a8394affa151d37e4c481bdf586108b3a2a57..45bbbc76e2c632209498b8a5ba6bff1ef6c9ca81 100644
+--- a/src/dawn/native/d3d12/DeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/DeviceD3D12.cpp
+@@ -36,6 +36,7 @@
+ #include "dawn/native/D3D12Backend.h"
+ #include "dawn/platform/DawnPlatform.h"
+ #include "src/dawn/common/GPUInfo.h"
++#include "src/dawn/native/AsyncTask.h"
+ #include "src/dawn/native/ChainUtils.h"
+ #include "src/dawn/native/DynamicUploader.h"
+ #include "src/dawn/native/Instance.h"
+@@ -65,6 +66,8 @@
+ #include "src/dawn/native/d3d12/SharedTextureMemoryD3D12.h"
+ #include "src/dawn/native/d3d12/StagingDescriptorAllocatorD3D12.h"
+ #include "src/dawn/native/d3d12/SwapChainD3D12.h"
++#include "src/dawn/native/d3d12/UpscaleNGXD3D12.h"
++#include "src/dawn/native/d3d12/UpscalerD3D12.h"
+ #include "src/dawn/native/d3d12/UtilsD3D12.h"
+ #include "src/dawn/platform/tracing/TraceEvent.h"
+ #include "src/utils/compiler.h"
+@@ -218,6 +221,19 @@ MaybeError Device::Initialize(const UnpackedPtr<DeviceDescriptor>& descriptor) {
+ 
+     SetLabelImpl();
+ 
++    // Starting NGX takes seconds. Do it now on another thread, so that the first upscaler has less
++    // to wait for.
++    if (HasFeature(Feature::TemporalUpscale) &&
++        !IsToggleEnabled(Toggle::D3D12DisableVendorUpscalers)) {
++        PhysicalDevice* physicalDevice = ToBackend(GetPhysicalDevice());
++        const NGXSupport& support = physicalDevice->GetNGXSupport();
++        if (support.upscale || support.denoise) {
++            // The device waits for its tasks before it drops the physical device.
++            GetAsyncTaskManager()->PostTask<AsyncTask>(
++                [physicalDevice] { physicalDevice->GetOrStartNGXRuntime(); });
++        }
++    }
++
+     return {};
+ }
+ 
+@@ -458,6 +474,10 @@ ResultOrError<Ref<ResourceTableBase>> Device::CreateResourceTableImpl(
+     const ResourceTableDescriptor* descriptor) {
+     return ResourceTable::Create(this, descriptor);
+ }
++ResultOrUnknownError<Ref<UpscalerBase>> Device::CreateUpscalerImpl(
++    const UpscalerDescriptor* descriptor) {
++    return Upscaler::Create(this, descriptor);
++}
+ ResultOrError<Ref<SamplerBase>> Device::CreateSamplerImpl(const SamplerDescriptor* descriptor) {
+     return Sampler::Create(this, descriptor);
+ }
+diff --git a/src/dawn/native/d3d12/DeviceD3D12.h b/src/dawn/native/d3d12/DeviceD3D12.h
+index 39b18aae790b8ecc198178bce477e0ea92124b8e..9fbc93392833a6f5b9c6b747594920d58bd4f09e 100644
+--- a/src/dawn/native/d3d12/DeviceD3D12.h
++++ b/src/dawn/native/d3d12/DeviceD3D12.h
+@@ -226,6 +226,8 @@ class Device final : public d3d::Device {
+         const QuerySetDescriptor* descriptor) override;
+     ResultOrError<Ref<ResourceTableBase>> CreateResourceTableImpl(
+         const ResourceTableDescriptor* descriptor) override;
++    ResultOrUnknownError<Ref<UpscalerBase>> CreateUpscalerImpl(
++        const UpscalerDescriptor* descriptor) override;
+     ResultOrError<Ref<SamplerBase>> CreateSamplerImpl(const SamplerDescriptor* descriptor) override;
+     ResultOrError<Ref<ShaderModuleBase>> CreateShaderModuleImpl(
+         const UnpackedPtr<ShaderModuleDescriptor>& descriptor,
+diff --git a/src/dawn/native/d3d12/Forward.h b/src/dawn/native/d3d12/Forward.h
+index 97421185ce2ef87711aa13f23ad7fc68c636c1fa..10ead3a39e1a5630378bb4083781d20b5d97b71e 100644
+--- a/src/dawn/native/d3d12/Forward.h
++++ b/src/dawn/native/d3d12/Forward.h
+@@ -54,6 +54,7 @@ class SharedTextureMemory;
+ class SwapChain;
+ class Texture;
+ class TextureView;
++class Upscaler;
+ 
+ struct D3D12BackendTraits {
+     using AccelerationStructureType = AccelerationStructure;
+@@ -78,6 +79,7 @@ struct D3D12BackendTraits {
+     using SwapChainType = SwapChain;
+     using TextureType = Texture;
+     using TextureViewType = TextureView;
++    using UpscalerType = Upscaler;
+ };
+ 
+ template <typename T>
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+index d03b50b35f655bd4e9c4fc6dde71fba9ea10f476..0ad8df7f2862ed75979911b7ff2db43f74794d10 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+@@ -146,6 +146,19 @@ bool PhysicalDevice::AreTimestampQueriesSupported() const {
+     return true;
+ }
+ 
++const NGXSupport& PhysicalDevice::GetNGXSupport() const {
++    return mNGXSupport;
++}
++
++std::shared_ptr<NGXRuntime> PhysicalDevice::GetOrStartNGXRuntime() {
++    return mNGXRuntime.Use([&](auto runtime) {
++        if (*runtime == nullptr) {
++            *runtime = d3d12::GetOrStartNGXRuntime(mD3d12Device);
++        }
++        return *runtime;
++    });
++}
++
+ bool PhysicalDevice::SupportsBufferMapExtendedUsages() const {
+     return GetDeviceInfo().isUMA && GetDeviceInfo().isCacheCoherentUMA;
+ }
+@@ -214,6 +227,15 @@ void PhysicalDevice::InitializeSupportedFeaturesImpl() {
+         EnableFeature(Feature::ChromiumExperimentalRayQuery);
+     }
+ 
++    // There is a built-in filter that can do TemporalUpscale on every GPU, UpscalerKind tells which
++    // one is used. Denoising is something that applications can do themselves better than that
++    // filter, so it is only offered if the GPU vendor's denoiser can be used.
++    EnableFeature(Feature::TemporalUpscale);
++    mNGXSupport = d3d12::GetNGXSupport(GetHardwareAdapter());
++    if (mNGXSupport.denoise) {
++        EnableFeature(Feature::TemporalDenoise);
++    }
++
+ #ifdef DAWN_USE_AGILITY_SDK
+     // Note: '70' means SM 6.10
+     // TODO(crbug.com/513251803): Don't use shader model as decimal value
+@@ -1049,6 +1071,7 @@ ResultOrError<Ref<DeviceBase>> PhysicalDevice::CreateDeviceImpl(
+ // and the subsequent call to CreateDevice will return a handle the existing device instead of
+ // creating a new one.
+ MaybeError PhysicalDevice::ResetInternalDeviceForTestingImpl() {
++    mNGXRuntime.Use([](auto runtime) { runtime->reset(); });
+     [[maybe_unused]] auto refCount = mD3d12Device.Reset();
+     DAWN_ASSERT(refCount == 0);
+     DAWN_TRY(Initialize());
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.h b/src/dawn/native/d3d12/PhysicalDeviceD3D12.h
+index 1da4a60ad71a8551ff738ca98886953a0c8b59cd..e1b92c7b8f461b40fc7a7f052eb41b09dd53ebf1 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.h
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.h
+@@ -28,13 +28,16 @@
+ #ifndef SRC_DAWN_NATIVE_D3D12_PHYSICALDEVICED3D12_H_
+ #define SRC_DAWN_NATIVE_D3D12_PHYSICALDEVICED3D12_H_
+ 
++#include <memory>
+ #include <span>
+ #include <vector>
+ 
++#include "src/dawn/common/MutexProtected.h"
+ #include "src/dawn/native/PhysicalDevice.h"
+ #include "src/dawn/native/d3d/PhysicalDeviceD3D.h"
+ #include "src/dawn/native/d3d12/BackendD3D12.h"
+ #include "src/dawn/native/d3d12/D3D12Info.h"
++#include "src/dawn/native/d3d12/UpscaleNGXD3D12.h"
+ #include "src/dawn/native/d3d12/d3d12_platform.h"
+ 
+ namespace dawn::native::d3d12 {
+@@ -60,6 +63,10 @@ class PhysicalDevice : public d3d::PhysicalDevice {
+ 
+     bool SupportsBufferMapExtendedUsages() const;
+ 
++    const NGXSupport& GetNGXSupport() const;
++    // See the function with the same name in UpscaleNGXD3D12.h. Can be called on any thread.
++    std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime();
++
+     std::vector<SubgroupMatrixConfig> EnumerateSubgroupMatrixConfigs(
+         const TogglesState& toggles) const;
+ #ifdef DAWN_USE_AGILITY_SDK
+@@ -108,6 +115,9 @@ class PhysicalDevice : public d3d::PhysicalDevice {
+     ComPtr<ID3D12Device> mD3d12Device;
+ 
+     D3D12DeviceInfo mDeviceInfo = {};
++
++    NGXSupport mNGXSupport;
++    MutexProtected<std::shared_ptr<NGXRuntime>> mNGXRuntime;
+ };
+ 
+ }  // namespace dawn::native::d3d12
+diff --git a/src/dawn/native/d3d12/QueueD3D12.h b/src/dawn/native/d3d12/QueueD3D12.h
+index b7f5620bd0961d69226aabe78aa9393c4a607f29..23136892c24f476106190f84671a92056482a41a 100644
+--- a/src/dawn/native/d3d12/QueueD3D12.h
++++ b/src/dawn/native/d3d12/QueueD3D12.h
+@@ -58,8 +58,6 @@ class Queue final : public d3d::Queue {
+     const Ref<SharedFence>& GetSharedFence() const { return mSharedFence; }
+ 
+   private:
+-    friend class Upscaler;
+-
+     using d3d::Queue::Queue;
+     ~Queue() override;
+ 
+diff --git a/src/dawn/native/d3d12/TextureD3D12.h b/src/dawn/native/d3d12/TextureD3D12.h
+index 5fb6d7a63caffecb90ed4c4cc5df44c565d0f54d..00ef23914da8c5c10728c2087b174856cecdfd66 100644
+--- a/src/dawn/native/d3d12/TextureD3D12.h
++++ b/src/dawn/native/d3d12/TextureD3D12.h
+@@ -109,8 +109,6 @@ class Texture final : public TextureBase {
+     D3D12_RESOURCE_STATES GetCurrentStateForSwapChain() const;
+ 
+   private:
+-    friend class Upscaler;
+-
+     using Base = TextureBase;
+ 
+     Texture(Device* device, const UnpackedPtr<TextureDescriptor>& descriptor);
+diff --git a/src/dawn/native/d3d12/Upscale.cpp b/src/dawn/native/d3d12/Upscale.cpp
+deleted file mode 100644
+index 4d974acf25786de452b1e77deb1668dc49e4e290..0000000000000000000000000000000000000000
+--- a/src/dawn/native/d3d12/Upscale.cpp
++++ /dev/null
+@@ -1,541 +0,0 @@
+-// Copyright 2026 The Dawn & Tint Authors
+-// SPDX-License-Identifier: BSD-3-Clause
+-#include "src/dawn/native/d3d12/Upscale.h"
+-
+-#include <algorithm>
+-#include <cmath>
+-#include <mutex>
+-
+-#include "src/dawn/native/Instance.h"
+-#include "src/dawn/native/PhysicalDevice.h"
+-#include "src/dawn/native/d3d/D3DError.h"
+-#include "src/dawn/native/d3d12/DeviceD3D12.h"
+-#include "src/dawn/native/d3d12/PlatformFunctionsD3D12.h"
+-#include "src/dawn/native/d3d12/QueueD3D12.h"
+-#include "src/dawn/native/d3d12/TextureD3D12.h"
+-#include "src/dawn/native/d3d12/UtilsD3D12.h"
+-
+-#if defined(DAWN_UPSCALE_NGX)
+-#include "nvsdk_ngx_helpers.h"
+-#include "nvsdk_ngx_helpers_d3d.h"
+-#include "nvsdk_ngx_helpers_dlssd_d3d.h"
+-#endif
+-
+-namespace dawn::native::d3d12 {
+-namespace {
+-
+-enum Slot { Color, Depth, Motion, Output, Exposure, Diffuse, Specular, Normal, Hit, SpecMotion, Count };
+-using Resources = std::array<ID3D12Resource*, Count>;
+-
+-Device* GetDeviceForUpscale(WGPUDevice handle) {
+-    auto* device = FromAPI(handle);
+-    if (!device || device->GetPhysicalDevice()->GetBackendType() != wgpu::BackendType::D3D12) {
+-        return nullptr;
+-    }
+-    return ToBackend(device);
+-}
+-
+-constexpr char kAnalyticalShader[] = R"(
+-Texture2D<float4> color : register(t0);
+-Texture2D<float> depth : register(t1);
+-RWTexture2D<float4> output : register(u0);
+-SamplerState linearClamp : register(s0);
+-cbuffer Frame : register(b0) { float2 jitter; uint denoise; };
+-
+-[numthreads(8, 8, 1)]
+-void main(uint3 id : SV_DispatchThreadID) {
+-    uint2 dst, src;
+-    output.GetDimensions(dst.x, dst.y);
+-    if (any(id.xy >= dst)) return;
+-    color.GetDimensions(src.x, src.y);
+-    float2 uv = (float2(id.xy) + 0.5) / dst + jitter / src;
+-    if (!denoise) {
+-        output[id.xy] = color.SampleLevel(linearClamp, uv, 0);
+-        return;
+-    }
+-    float2 p = uv * src - 0.5;
+-    int2 center = clamp(int2(round(p)), 0, int2(src) - 1);
+-    float z0 = depth.Load(int3(center, 0));
+-    float4 sum = 0;
+-    float weights = 0;
+-    [unroll] for (int y = -1; y <= 1; ++y) {
+-        [unroll] for (int x = -1; x <= 1; ++x) {
+-            int2 q = clamp(center + int2(x, y), 0, int2(src) - 1);
+-            float2 d = float2(q) - p;
+-            float z = depth.Load(int3(q, 0));
+-            float w = 1.0 / (1.0 + 2.0 * dot(d, d) + 1000.0 * abs(z - z0));
+-            sum += color.Load(int3(q, 0)) * w;
+-            weights += w;
+-        }
+-    }
+-    output[id.xy] = sum / max(weights, 0.0001);
+-}
+-)";
+-
+-struct Analytical {
+-    ComPtr<ID3D12RootSignature> root;
+-    ComPtr<ID3D12PipelineState> pipeline;
+-
+-    MaybeError Init(Device* device) {
+-        auto* functions = const_cast<PlatformFunctions*>(device->GetFunctions());
+-        DAWN_TRY(functions->EnsureFXC(device->GetInstance()->GetRuntimeSearchPaths()));
+-        D3D12_DESCRIPTOR_RANGE ranges[] = {
+-            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0},
+-            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 2},
+-        };
+-        D3D12_ROOT_PARAMETER args[2]{};
+-        args[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+-        args[0].DescriptorTable = {2, ranges};
+-        args[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+-        args[1].Constants = {0, 0, 3};
+-        D3D12_STATIC_SAMPLER_DESC sampler{};
+-        sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+-        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+-        sampler.MaxAnisotropy = 1;
+-        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+-        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+-        D3D12_ROOT_SIGNATURE_DESC desc{2, args, 1, &sampler};
+-        ComPtr<ID3DBlob> signature, code;
+-        ID3D12Device* native = device->GetD3D12Device();
+-        DAWN_TRY(CheckHRESULT(device->GetFunctions()->d3d12SerializeRootSignature(
+-                                  &desc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr),
+-                              "serialize upscale root signature"));
+-        DAWN_TRY(CheckHRESULT(native->CreateRootSignature(
+-                                  0, signature->GetBufferPointer(), signature->GetBufferSize(),
+-                                  IID_PPV_ARGS(&root)),
+-                              "create upscale root signature"));
+-        DAWN_TRY(CheckHRESULT(functions->d3dCompile(
+-                                  kAnalyticalShader, sizeof(kAnalyticalShader) - 1,
+-                                  "analytical upscale", nullptr, nullptr, "main", "cs_5_0",
+-                                  D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr),
+-                              "compile analytical upscale shader"));
+-        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+-        pso.pRootSignature = root.Get();
+-        pso.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+-        return CheckHRESULT(native->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline)),
+-                            "create analytical upscale pipeline");
+-    }
+-
+-    ResultOrError<ComPtr<ID3D12DescriptorHeap>> MakeHeap(ID3D12Device* device,
+-                                                       const Resources& textures) {
+-        D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3,
+-                                       D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+-        ComPtr<ID3D12DescriptorHeap> heap;
+-        DAWN_TRY(CheckOutOfMemoryHRESULT(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)),
+-                                        "allocate upscale descriptors"));
+-        auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+-        const auto step = device->GetDescriptorHandleIncrementSize(desc.Type);
+-        for (auto slot : {Color, Depth}) {
+-            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+-            srv.Format = slot == Color ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R32_FLOAT;
+-            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+-            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+-            srv.Texture2D.MipLevels = 1;
+-            device->CreateShaderResourceView(textures[slot], &srv, cpu);
+-            cpu.ptr += step;
+-        }
+-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+-        uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+-        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+-        device->CreateUnorderedAccessView(textures[Output], nullptr, &uav, cpu);
+-        return heap;
+-    }
+-
+-    void Record(ID3D12GraphicsCommandList* list,
+-                ID3D12DescriptorHeap* heap,
+-                const UpscaleConfig& config,
+-                const UpscaleFrame& frame) {
+-        struct {
+-            float x, y;
+-            uint32_t denoise;
+-        } constants{frame.jitterX, frame.jitterY, config.mode == UpscaleMode::Denoise};
+-        list->SetDescriptorHeaps(1, &heap);
+-        list->SetComputeRootSignature(root.Get());
+-        list->SetPipelineState(pipeline.Get());
+-        list->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
+-        list->SetComputeRoot32BitConstants(1, 3, &constants, 0);
+-        list->Dispatch((config.outputWidth + 7) / 8, (config.outputHeight + 7) / 8, 1);
+-    }
+-};
+-
+-#if defined(DAWN_UPSCALE_NGX)
+-std::mutex gNgxMutex;
+-
+-NVSDK_NGX_PerfQuality_Value GetQuality(const UpscaleConfig& config) {
+-    switch (config.quality) {
+-        case UpscaleQuality::NativeAA: return NVSDK_NGX_PerfQuality_Value_DLAA;
+-        case UpscaleQuality::Quality: return NVSDK_NGX_PerfQuality_Value_MaxQuality;
+-        case UpscaleQuality::Balanced: return NVSDK_NGX_PerfQuality_Value_Balanced;
+-        case UpscaleQuality::Performance: return NVSDK_NGX_PerfQuality_Value_MaxPerf;
+-        case UpscaleQuality::Auto: break;
+-    }
+-    float ratio = std::min(float(config.inputWidth) / config.outputWidth,
+-                           float(config.inputHeight) / config.outputHeight);
+-    if (ratio == 1) return NVSDK_NGX_PerfQuality_Value_DLAA;
+-    if (ratio >= 0.66f) return NVSDK_NGX_PerfQuality_Value_MaxQuality;
+-    if (ratio >= 0.58f) return NVSDK_NGX_PerfQuality_Value_Balanced;
+-    return NVSDK_NGX_PerfQuality_Value_MaxPerf;
+-}
+-#endif
+-}  // namespace
+-
+-class UpscaleLibraries {
+-  public:
+-    std::filesystem::path dir;
+-    HMODULE sr = nullptr;
+-    HMODULE rr = nullptr;
+-    ~UpscaleLibraries() {
+-        if (rr) FreeLibrary(rr);
+-        if (sr) FreeLibrary(sr);
+-    }
+-};
+-
+-UpscalePreload PreloadUpscaleLibraries(const std::filesystem::path& installDir) {
+-    if (!installDir.is_absolute()) return {};
+-    auto libraries = std::make_shared<UpscaleLibraries>();
+-    libraries->dir = installDir;
+-#if defined(DAWN_UPSCALE_NGX)
+-    constexpr DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+-    libraries->sr = LoadLibraryExW((installDir / L"nvngx_dlss.dll").c_str(), nullptr, flags);
+-    libraries->rr = LoadLibraryExW((installDir / L"nvngx_dlssd.dll").c_str(), nullptr, flags);
+-#endif
+-    return libraries;
+-}
+-
+-struct UpscaleRuntime::Impl {
+-    ComPtr<ID3D12Device> native;
+-    UpscalePreload libraries;
+-    UpscaleCapabilities caps;
+-#if defined(DAWN_UPSCALE_NGX)
+-    NVSDK_NGX_Parameter* parameters = nullptr;
+-    bool initialized = false;
+-    ~Impl() {
+-        const std::lock_guard lock(gNgxMutex);
+-        if (parameters) NVSDK_NGX_D3D12_DestroyParameters(parameters);
+-        if (initialized) NVSDK_NGX_D3D12_Shutdown1(native.Get());
+-    }
+-#endif
+-};
+-
+-UpscaleRuntime::UpscaleRuntime(std::unique_ptr<Impl> impl) : mImpl(std::move(impl)) {}
+-UpscaleRuntime::~UpscaleRuntime() = default;
+-UpscaleCapabilities UpscaleRuntime::GetCapabilities() const { return mImpl->caps; }
+-
+-std::shared_ptr<UpscaleRuntime> UpscaleRuntime::Init(WGPUDevice handle,
+-                                                    UpscalePreload libraries,
+-                                                    const std::filesystem::path& dataDir) {
+-    auto impl = std::make_unique<Impl>();
+-    auto* device = GetDeviceForUpscale(handle);
+-    if (!device) return {};
+-#if defined(DAWN_UPSCALE_NGX)
+-    if (libraries && (libraries->sr || libraries->rr) && dataDir.is_absolute() &&
+-        device->GetPhysicalDevice()->GetVendorId() == 0x10de) {
+-        const std::lock_guard lock(gNgxMutex);
+-        impl->native = device->GetD3D12Device();
+-        impl->libraries = std::move(libraries);
+-        const wchar_t* paths[] = {impl->libraries->dir.c_str()};
+-        NVSDK_NGX_FeatureCommonInfo info{};
+-        info.PathListInfo = {paths, 1};
+-        impl->initialized = NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_Init_with_ProjectID(
+-            "7f0c2c52-3b1e-4a54-9d5c-0d1f5a7d9e10", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.1",
+-            dataDir.c_str(), impl->native.Get(), &info));
+-        if (impl->initialized &&
+-            NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&impl->parameters))) {
+-            int sr = 0, rr = 0;
+-            impl->parameters->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &sr);
+-            impl->parameters->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &rr);
+-            impl->caps = {sr != 0 && impl->libraries->sr, rr != 0 && impl->libraries->rr};
+-        }
+-    }
+-#else
+-    (void)libraries;
+-    (void)dataDir;
+-#endif
+-    return std::shared_ptr<UpscaleRuntime>(new UpscaleRuntime(std::move(impl)));
+-}
+-
+-struct Upscaler::Impl {
+-    Ref<Device> device;
+-    UpscaleConfig config{};
+-    std::shared_ptr<UpscaleRuntime> runtime;
+-    UpscaleBackend backend = UpscaleBackend::Analytical;
+-    Analytical analytical;
+-    bool evaluated = false;
+-    ExecutionSerial lastSerial = kBeginningOfGPUTime;
+-#if defined(DAWN_UPSCALE_NGX)
+-    NVSDK_NGX_Handle* feature = nullptr;
+-
+-    bool CreateFeature(ID3D12GraphicsCommandList* list) {
+-        const std::lock_guard lock(gNgxMutex);
+-        auto* params = runtime->mImpl->parameters;
+-        const auto quality = GetQuality(config);
+-        const bool rr = config.mode == UpscaleMode::Denoise;
+-        unsigned idealW, idealH, maxW, maxH, minW, minH;
+-        float sharpness;
+-        auto optimal = rr ? NGX_DLSSD_GET_OPTIMAL_SETTINGS : NGX_DLSS_GET_OPTIMAL_SETTINGS;
+-        if (NVSDK_NGX_FAILED(optimal(params, config.outputWidth, config.outputHeight, quality,
+-                                    &idealW, &idealH, &maxW, &maxH, &minW, &minH, &sharpness)) ||
+-            config.inputWidth < minW || config.inputWidth > maxW ||
+-            config.inputHeight < minH || config.inputHeight > maxH) {
+-            return false;
+-        }
+-        int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+-                    (config.hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR : 0) |
+-                    (config.depthInverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0);
+-        NVSDK_NGX_Result status;
+-        if (rr) {
+-            NVSDK_NGX_DLSSD_Create_Params args{};
+-            args.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
+-            args.InRoughnessMode = NVSDK_NGX_DLSS_Roughness_Mode_Packed;
+-            args.InUseHWDepth = NVSDK_NGX_DLSS_Depth_Type_HW;
+-            args.InWidth = config.inputWidth;
+-            args.InHeight = config.inputHeight;
+-            args.InTargetWidth = config.outputWidth;
+-            args.InTargetHeight = config.outputHeight;
+-            args.InPerfQualityValue = quality;
+-            args.InFeatureCreateFlags = flags;
+-            status = NGX_D3D12_CREATE_DLSSD_EXT(list, 1, 1, &feature, params, &args);
+-        } else {
+-            NVSDK_NGX_DLSS_Create_Params args{};
+-            args.Feature.InWidth = config.inputWidth;
+-            args.Feature.InHeight = config.inputHeight;
+-            args.Feature.InTargetWidth = config.outputWidth;
+-            args.Feature.InTargetHeight = config.outputHeight;
+-            args.Feature.InPerfQualityValue = quality;
+-            args.InFeatureCreateFlags = flags;
+-            status = NGX_D3D12_CREATE_DLSS_EXT(list, 1, 1, &feature, params, &args);
+-        }
+-        return NVSDK_NGX_SUCCEED(status);
+-    }
+-
+-    NVSDK_NGX_Result Evaluate(ID3D12GraphicsCommandList* list,
+-                              const Resources& r,
+-                              const UpscaleFrame& frame) {
+-        const std::lock_guard lock(gNgxMutex);
+-        const auto fillCommon = [&](auto& args) {
+-            args.pInDepth = r[Depth];
+-            args.pInMotionVectors = r[Motion];
+-            args.pInExposureTexture = r[Exposure];
+-            // NGX takes the projected geometry offset in render pixels, with the same
+-            // screen axes as its motion vectors. The caller already uses that convention.
+-            args.InJitterOffsetX = frame.jitterX;
+-            args.InJitterOffsetY = frame.jitterY;
+-            args.InRenderSubrectDimensions = {config.inputWidth, config.inputHeight};
+-            args.InMVScaleX = 1;
+-            args.InMVScaleY = 1;
+-            args.InFrameTimeDeltaInMsec = frame.frameTimeMs;
+-            args.InPreExposure = frame.preExposure;
+-            args.InReset = frame.reset || !evaluated;
+-        };
+-        if (backend == UpscaleBackend::LearnedDenoise) {
+-            NVSDK_NGX_D3D12_DLSSD_Eval_Params args{};
+-            fillCommon(args);
+-            args.pInColor = r[Color];
+-            args.pInOutput = r[Output];
+-            args.pInDiffuseAlbedo = r[Diffuse];
+-            args.pInSpecularAlbedo = r[Specular];
+-            args.pInNormals = r[Normal];
+-            args.pInSpecularHitDistance = r[Hit];
+-            args.pInMotionVectorsReflections = r[SpecMotion];
+-            auto worldToView = frame.worldToView;
+-            auto viewToClip = frame.viewToClip;
+-            args.pInWorldToViewMatrix = worldToView.data();
+-            args.pInViewToClipMatrix = viewToClip.data();
+-            return NGX_D3D12_EVALUATE_DLSSD_EXT(list, feature, runtime->mImpl->parameters, &args);
+-        }
+-        NVSDK_NGX_D3D12_DLSS_Eval_Params args{};
+-        fillCommon(args);
+-        args.Feature.pInColor = r[Color];
+-        args.Feature.pInOutput = r[Output];
+-        return NGX_D3D12_EVALUATE_DLSS_EXT(list, feature, runtime->mImpl->parameters, &args);
+-    }
+-#endif
+-};
+-
+-Upscaler::Upscaler(std::unique_ptr<Impl> impl) : mImpl(std::move(impl)) {}
+-UpscaleBackend Upscaler::GetBackend() const { return mImpl->backend; }
+-
+-std::unique_ptr<Upscaler> Upscaler::Create(WGPUDevice handle,
+-                                          UpscaleConfig config,
+-                                          std::shared_ptr<UpscaleRuntime> runtime) {
+-    auto* device = GetDeviceForUpscale(handle);
+-    if (!device) return {};
+-    auto guard = device->GetGuard();
+-    const auto limit = device->GetLimits().v1.maxTextureDimension2D;
+-    if (config.inputWidth == 0 || config.inputHeight == 0 ||
+-        config.inputWidth > config.outputWidth || config.inputHeight > config.outputHeight ||
+-        config.outputWidth > limit || config.outputHeight > limit ||
+-        device->ConsumedError(device->ValidateIsAlive())) {
+-        return {};
+-    }
+-
+-    auto impl = std::make_unique<Impl>();
+-    impl->device = device;
+-    impl->config = config;
+-    impl->runtime = std::move(runtime);
+-    if (device->ConsumedError(impl->analytical.Init(device), InternalErrorType::OutOfMemory)) {
+-        return {};
+-    }
+-
+-#if defined(DAWN_UPSCALE_NGX)
+-    if (impl->runtime && impl->runtime->mImpl->native.Get() == device->GetD3D12Device()) {
+-        const bool rr = config.mode == UpscaleMode::Denoise;
+-        const auto caps = impl->runtime->GetCapabilities();
+-        if (rr ? caps.denoise : caps.temporal) {
+-            auto* queue = ToBackend(device->GetQueue());
+-            // Flush passive staging uploads too. NGX may overwrite root/heap bindings.
+-            queue->GetPendingCommandContext();
+-            if (device->ConsumedError(queue->SubmitPendingCommandsImpl())) return {};
+-            const auto serial = queue->GetPendingCommandSerial();
+-            auto* list = queue->GetPendingCommandContext()->GetCommandList();
+-            const bool created = impl->CreateFeature(list);
+-            auto upscaler = std::unique_ptr<Upscaler>(new Upscaler(std::move(impl)));
+-            upscaler->mImpl->lastSerial = serial;
+-            if (device->ConsumedError(queue->SubmitPendingCommandsImpl())) return {};
+-            if (created) {
+-                upscaler->mImpl->backend =
+-                    rr ? UpscaleBackend::LearnedDenoise : UpscaleBackend::Temporal;
+-            }
+-            return upscaler;
+-        }
+-    }
+-#endif
+-    return std::unique_ptr<Upscaler>(new Upscaler(std::move(impl)));
+-}
+-
+-Upscaler::~Upscaler() {
+-#if defined(DAWN_UPSCALE_NGX)
+-    if (mImpl->feature) {
+-        auto* device = mImpl->device.Get();
+-        auto guard = device->GetGuard();
+-        if (!device->IsLost()) {
+-            auto* queue = ToBackend(device->GetQueue());
+-            (void)device->ConsumedError(queue->WaitForSerial(mImpl->lastSerial));
+-        }
+-        const std::lock_guard lock(gNgxMutex);
+-        NVSDK_NGX_D3D12_ReleaseFeature(mImpl->feature);
+-    }
+-#endif
+-}
+-
+-bool Upscaler::Upscale(const UpscaleFrame& frame, const UpscaleTimestamps* timestamps) {
+-    auto* device = mImpl->device.Get();
+-    auto guard = device->GetGuard();
+-    auto* queue = ToBackend(device->GetQueue());
+-    const auto& config = mImpl->config;
+-    const bool denoise = config.mode == UpscaleMode::Denoise;
+-    auto run = [&]() -> MaybeError {
+-        DAWN_TRY(device->ValidateIsAlive());
+-        const auto finite = [](float x) { return std::isfinite(x); };
+-        DAWN_INVALID_IF(!finite(frame.jitterX) || !finite(frame.jitterY) ||
+-                            std::abs(frame.jitterX) > 0.5f || std::abs(frame.jitterY) > 0.5f ||
+-                            !finite(frame.preExposure) || frame.preExposure <= 0 ||
+-                            !finite(frame.frameTimeMs) || frame.frameTimeMs < 0 ||
+-                            (denoise && (!std::ranges::all_of(frame.worldToView, finite) ||
+-                                         !std::ranges::all_of(frame.viewToClip, finite))),
+-                        "Invalid upscale frame constants.");
+-        DAWN_INVALID_IF(denoise && !frame.specularHitDistance && !frame.specularMotion,
+-                        "Denoising requires a specular hit distance or specular motion.");
+-        const std::array handles{frame.color, frame.depth, frame.motion, frame.output, frame.exposure,
+-                                 frame.diffuseAlbedo, frame.specularAlbedo, frame.normalRoughness,
+-                                 frame.specularHitDistance, frame.specularMotion};
+-        using F = wgpu::TextureFormat;
+-        constexpr std::array formats{F::RGBA16Float, F::R32Float, F::RG16Float, F::RGBA16Float,
+-                                     F::R32Float, F::RGBA16Float, F::RGBA16Float, F::RGBA16Float,
+-                                     F::R16Float, F::RG16Float};
+-        std::array<Texture*, Count> textures{};
+-        Resources resources{};
+-        for (size_t i = 0; i < Count; ++i) {
+-            const bool required = i <= Output || (denoise && i >= Diffuse && i <= Normal);
+-            DAWN_INVALID_IF(!handles[i] && required, "Required upscale texture is missing.");
+-            if (!handles[i]) continue;
+-            auto* texture = FromAPI(handles[i]);
+-            DAWN_TRY(device->ValidateObject(texture));
+-            DAWN_TRY(texture->ValidateCanUseInSubmitNow());
+-            const auto usage =
+-                i == Output ? wgpu::TextureUsage::StorageBinding : wgpu::TextureUsage::TextureBinding;
+-            DAWN_INVALID_IF(texture->GetDimension() != wgpu::TextureDimension::e2D ||
+-                                texture->GetNumMipLevels() != 1 || texture->GetArrayLayers() != 1 ||
+-                                texture->GetSampleCount() != 1 || texture->GetFormat().format != formats[i] ||
+-                                !(texture->GetUsage() & usage),
+-                            "Unsupported upscale texture format, shape or usage.");
+-            const auto sz = texture->GetBaseSize();
+-            const auto width = i == Output ? config.outputWidth : i == Exposure ? 1 : config.inputWidth;
+-            const auto height = i == Output ? config.outputHeight : i == Exposure ? 1 : config.inputHeight;
+-            DAWN_INVALID_IF(sz.width != width || sz.height != height, "Incorrect upscale texture size.");
+-            textures[i] = ToBackend(texture);
+-            resources[i] = textures[i]->GetD3D12Resource();
+-            DAWN_INVALID_IF(!resources[i] || textures[i]->GetSharedResourceMemoryContents(),
+-                            "Upscale requires an internally allocated texture.");
+-            const auto desc = resources[i]->GetDesc();
+-            DAWN_INVALID_IF(desc.Width != width || desc.Height != height ||
+-                                (i == Output && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) ||
+-                                (i != Output && (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)),
+-                            "Unsupported D3D12 upscale resource layout.");
+-            for (size_t j = 0; j < i; ++j) {
+-                DAWN_INVALID_IF(resources[i] == resources[j], "Upscale resources cannot alias.");
+-            }
+-        }
+-
+-        ComPtr<ID3D12DescriptorHeap> heap;
+-        if (mImpl->backend == UpscaleBackend::Analytical) {
+-            DAWN_TRY_ASSIGN(heap, mImpl->analytical.MakeHeap(device->GetD3D12Device(), resources));
+-        }
+-        queue->GetPendingCommandContext();
+-        DAWN_TRY(queue->SubmitPendingCommandsImpl());
+-        auto* context = queue->GetPendingCommandContext();
+-        auto* list = context->GetCommandList();
+-        for (size_t i = 0; i < Count; ++i) {
+-            auto* texture = textures[i];
+-            if (!texture) continue;
+-            const auto range = texture->GetAllSubresources();
+-            if (!texture->IsSubresourceContentInitialized(range)) {
+-                DAWN_TRY(texture->ClearTexture(context, range, TextureBase::ClearValue::Zero));
+-            }
+-            texture->TrackUsageAndTransitionNow(
+-                context, i == Output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+-                                     : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                range);
+-            device->ReferenceUntilUnused(ComPtr<ID3D12Resource>(resources[i]));
+-        }
+-        // Order prior UAV writes even when Dawn's state transition is a no-op.
+-        D3D12_RESOURCE_BARRIER barrier{};
+-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+-        barrier.UAV.pResource = resources[Output];
+-        list->ResourceBarrier(1, &barrier);
+-        if (timestamps) {
+-            list->EndQuery(timestamps->queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+-        }
+-
+-        bool succeeded = true;
+-        if (heap) {
+-            mImpl->analytical.Record(list, heap.Get(), config, frame);
+-            device->ReferenceUntilUnused(heap);
+-            device->ReferenceUntilUnused(mImpl->analytical.root);
+-            device->ReferenceUntilUnused(mImpl->analytical.pipeline);
+-        }
+-#if defined(DAWN_UPSCALE_NGX)
+-        else {
+-            const auto status = mImpl->Evaluate(list, resources, frame);
+-            succeeded = NVSDK_NGX_SUCCEED(status);
+-        }
+-#endif
+-        if (timestamps) {
+-            list->EndQuery(timestamps->queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+-            list->ResolveQueryData(timestamps->queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+-                                   timestamps->readback, 0);
+-            device->ReferenceUntilUnused(ComPtr<ID3D12QueryHeap>(timestamps->queryHeap));
+-            device->ReferenceUntilUnused(ComPtr<ID3D12Resource>(timestamps->readback));
+-        }
+-        list->ResourceBarrier(1, &barrier);
+-        mImpl->lastSerial = queue->GetPendingCommandSerial();
+-        DAWN_TRY(queue->SubmitPendingCommandsImpl());
+-        DAWN_TRY(device->Tick());
+-        mImpl->evaluated = succeeded;
+-        DAWN_INVALID_IF(!succeeded, "NGX rejected upscale evaluation.");
+-        return {};
+-    };
+-    return !device->ConsumedError(run(), InternalErrorType::OutOfMemory);
+-}
+-
+-}  // namespace dawn::native::d3d12
+diff --git a/src/dawn/native/d3d12/Upscale.h b/src/dawn/native/d3d12/Upscale.h
+deleted file mode 100644
+index 1f16bcf975855ad782154cc7f49aa1cd71eaee42..0000000000000000000000000000000000000000
+--- a/src/dawn/native/d3d12/Upscale.h
++++ /dev/null
+@@ -1,99 +0,0 @@
+-// Copyright 2026 The Dawn & Tint Authors
+-// SPDX-License-Identifier: BSD-3-Clause
+-#ifndef SRC_DAWN_NATIVE_D3D12_UPSCALE_H_
+-#define SRC_DAWN_NATIVE_D3D12_UPSCALE_H_
+-
+-#include <array>
+-#include <filesystem>
+-#include <memory>
+-
+-#include "dawn/native/D3D12Backend.h"
+-
+-namespace dawn::native::d3d12 {
+-
+-enum class UpscaleMode { SuperResolution, Denoise };
+-enum class UpscaleQuality { Auto, NativeAA, Quality, Balanced, Performance };
+-enum class UpscaleBackend { Analytical, Temporal, LearnedDenoise };
+-
+-struct UpscaleConfig {
+-    uint32_t inputWidth;
+-    uint32_t inputHeight;
+-    uint32_t outputWidth;
+-    uint32_t outputHeight;
+-    UpscaleMode mode = UpscaleMode::SuperResolution;
+-    UpscaleQuality quality = UpscaleQuality::Auto;
+-    bool hdr = true;
+-    bool depthInverted = false;
+-};
+-
+-struct UpscaleFrame {
+-    WGPUTexture color = nullptr;
+-    WGPUTexture depth = nullptr;
+-    WGPUTexture motion = nullptr;
+-    WGPUTexture output = nullptr;
+-    WGPUTexture exposure = nullptr;
+-    WGPUTexture diffuseAlbedo = nullptr;
+-    WGPUTexture specularAlbedo = nullptr;
+-    WGPUTexture normalRoughness = nullptr;
+-    WGPUTexture specularHitDistance = nullptr;
+-    WGPUTexture specularMotion = nullptr;
+-    std::array<float, 16> worldToView{};
+-    std::array<float, 16> viewToClip{};
+-    float jitterX = 0;
+-    float jitterY = 0;
+-    float frameTimeMs = 0;
+-    float preExposure = 1;
+-    bool reset = false;
+-};
+-
+-// Trusted native host only. The host validates the install directory and signatures before
+-// Preload; keep the returned token alive until each device runtime has shut down.
+-class UpscaleLibraries;
+-using UpscalePreload = std::shared_ptr<UpscaleLibraries>;
+-UpscalePreload PreloadUpscaleLibraries(const std::filesystem::path& installDir);
+-
+-struct UpscaleCapabilities {
+-    bool temporal = false;
+-    bool denoise = false;
+-};
+-
+-class UpscaleRuntime {
+-  public:
+-    // One runtime per D3D12 device. Call Init off the GPU-process service thread.
+-    static std::shared_ptr<UpscaleRuntime> Init(WGPUDevice,
+-                                                UpscalePreload,
+-                                                const std::filesystem::path& dataDir);
+-    ~UpscaleRuntime();
+-    UpscaleCapabilities GetCapabilities() const;
+-
+-  private:
+-    friend class Upscaler;
+-    struct Impl;
+-    explicit UpscaleRuntime(std::unique_ptr<Impl>);
+-    std::unique_ptr<Impl> mImpl;
+-};
+-
+-struct UpscaleTimestamps {
+-    ID3D12QueryHeap* queryHeap;
+-    ID3D12Resource* readback;
+-};
+-
+-// Native queue prototype. One exact input/output size and independent history per object.
+-// Resize by creating another object. The trusted harness may pass D3D12 timing objects.
+-class Upscaler {
+-  public:
+-    static std::unique_ptr<Upscaler> Create(WGPUDevice,
+-                                            UpscaleConfig,
+-                                            std::shared_ptr<UpscaleRuntime> = {});
+-    ~Upscaler();
+-    UpscaleBackend GetBackend() const;
+-    bool Upscale(const UpscaleFrame&, const UpscaleTimestamps* = nullptr);
+-
+-  private:
+-    struct Impl;
+-    explicit Upscaler(std::unique_ptr<Impl>);
+-    std::unique_ptr<Impl> mImpl;
+-};
+-
+-}  // namespace dawn::native::d3d12
+-#endif
+diff --git a/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp b/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
+new file mode 100644
+index 0000000000..6efbc76846
+--- /dev/null
++++ b/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
+@@ -0,0 +1,695 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "src/dawn/native/d3d12/UpscaleNGXD3D12.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <ios>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "absl/base/no_destructor.h"
++#include "absl/container/flat_hash_map.h"
++#include "dawn/native/D3D12Backend.h"
++#include "src/dawn/common/GPUInfo.h"
++#include "src/dawn/native/Commands.h"
++#include "src/dawn/native/d3d12/CommandRecordingContext.h"
++#include "src/dawn/native/d3d12/DeviceD3D12.h"
++#include "src/dawn/native/d3d12/PhysicalDeviceD3D12.h"
++#include "src/dawn/native/d3d12/QueueD3D12.h"
++#include "src/utils/log.h"
++
++#if defined(DAWN_UPSCALE_NGX)
++#include "nvsdk_ngx_helpers.h"
++#include "nvsdk_ngx_helpers_d3d.h"
++#include "nvsdk_ngx_helpers_dlssd_d3d.h"
++#endif
++
++namespace dawn::native::d3d12 {
++
++#if defined(DAWN_UPSCALE_NGX)
++
++class UpscaleLibraries {
++  public:
++    static UpscalePreload Load(const wchar_t* installDir, const wchar_t* dataDir) {
++        auto libraries = std::make_shared<UpscaleLibraries>();
++        libraries->installDir = installDir;
++        libraries->dataDir = dataDir != nullptr ? dataDir : installDir;
++        // These flags only accept an absolute path.
++        constexpr DWORD kFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
++        libraries->upscale = LoadLibraryExW((libraries->installDir + L"\\nvngx_dlss.dll").c_str(),
++                                            nullptr, kFlags);
++        libraries->denoise = LoadLibraryExW((libraries->installDir + L"\\nvngx_dlssd.dll").c_str(),
++                                            nullptr, kFlags);
++        if (libraries->upscale == nullptr && libraries->denoise == nullptr) {
++            return nullptr;
++        }
++        return libraries;
++    }
++
++    ~UpscaleLibraries() {
++        if (denoise != nullptr) {
++            FreeLibrary(denoise);
++        }
++        if (upscale != nullptr) {
++            FreeLibrary(upscale);
++        }
++    }
++
++    std::wstring installDir;
++    std::wstring dataDir;
++    HMODULE upscale = nullptr;
++    HMODULE denoise = nullptr;
++};
++
++namespace {
++
++constexpr char kProjectId[] = "7f0c2c52-3b1e-4a54-9d5c-0d1f5a7d9e10";
++constexpr char kEngineVersion[] = "0.1";
++
++// Each feature takes hundreds of megabytes that no WebGPU limit accounts for. More upscalers than
++// this at the same time get the built-in filter.
++constexpr uint32_t kMaxLiveFeatures = 16;
++
++// The memory of a feature grows with the size of the output. Ray Reconstruction accepts up to
++// 16384 x 16384, which no GPU has the memory for.
++constexpr uint32_t kMaxOutputDimension = 8192;
++
++// Changing the feature loses the history and takes tens of milliseconds, so it isn't done more often
++// than this when the input size leaves the range of the feature.
++constexpr uint32_t kMinFramesBetweenFeatures = 16;
++
++// NVSDK_NGX_SUCCEED compares a signed with an unsigned number, which Chromium's flags refuse.
++bool Succeeded(NVSDK_NGX_Result result) {
++    return (static_cast<uint32_t>(result) & 0xFFF00000u) !=
++           static_cast<uint32_t>(NVSDK_NGX_Result_Fail);
++}
++
++struct GlobalState {
++    // NGX is not thread safe, not even for different devices. Protects all calls to it and the
++    // members below. Always the last mutex to be taken.
++    std::mutex mutex;
++    std::weak_ptr<UpscaleLibraries> libraries;
++    // By the LUID of the adapter. NGX is only asked once, because it takes a second and because it no
++    // longer answers after it was shut down for some device.
++    absl::flat_hash_map<uint64_t, NGXSupport> support;
++    // ID3D12Devices are singletons for each adapter, and NGX has one state for each of them.
++    absl::flat_hash_map<ID3D12Device*, std::weak_ptr<NGXRuntime>> runtimes;
++};
++
++void LogFailure(const char* what, NVSDK_NGX_Result result) {
++    dawn::WarningLog() << "NGX could not " << what << " (0x" << std::hex
++                       << static_cast<uint32_t>(result) << "), using the built-in filter.";
++}
++
++GlobalState& GetGlobalState() {
++    static absl::NoDestructor<GlobalState> sState;
++    return *sState;
++}
++
++}  // namespace
++
++class NGXRuntime {
++  public:
++    // The mutex must be held.
++    NGXRuntime(ComPtr<ID3D12Device> device, UpscalePreload preload)
++        : mDevice(std::move(device)), mLibraries(std::move(preload)) {
++        const wchar_t* path = mLibraries->installDir.c_str();
++        NVSDK_NGX_FeatureCommonInfo info = {};
++        info.PathListInfo.Path = &path;
++        info.PathListInfo.Length = 1;
++        NVSDK_NGX_Result result = NVSDK_NGX_D3D12_Init_with_ProjectID(
++            kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, kEngineVersion, mLibraries->dataDir.c_str(),
++            mDevice.Get(), &info);
++        mStarted = Succeeded(result);
++        if (mStarted) {
++            result = NVSDK_NGX_D3D12_GetCapabilityParameters(&mCapabilities);
++        }
++        if (!Succeeded(result)) {
++            LogFailure("start", result);
++            mCapabilities = nullptr;
++            return;
++        }
++        int upscale = 0;
++        int denoise = 0;
++        mCapabilities->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &upscale);
++        mCapabilities->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &denoise);
++        mSupport.upscale = upscale != 0 && mLibraries->upscale != nullptr;
++        mSupport.denoise = denoise != 0 && mLibraries->denoise != nullptr;
++    }
++
++    ~NGXRuntime() {
++        GlobalState& state = GetGlobalState();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        if (mCapabilities != nullptr) {
++            NVSDK_NGX_D3D12_DestroyParameters(mCapabilities);
++        }
++        // Another thread may have started a new runtime for the same device since the last reference
++        // to this one was dropped. NGX then belongs to that one.
++        auto it = state.runtimes.find(mDevice.Get());
++        if (it != state.runtimes.end()) {
++            if (!it->second.expired()) {
++                return;
++            }
++            state.runtimes.erase(it);
++        }
++        if (mStarted) {
++            NVSDK_NGX_D3D12_Shutdown1(mDevice.Get());
++        }
++    }
++
++    const NGXSupport& GetSupport() const { return mSupport; }
++    NVSDK_NGX_Parameter* GetCapabilities() const { return mCapabilities; }
++
++    // Only used with the mutex held.
++    uint32_t liveFeatures = 0;
++
++  private:
++    ComPtr<ID3D12Device> mDevice;
++    // NGX must be shut down before the libraries are unloaded.
++    UpscalePreload mLibraries;
++    NVSDK_NGX_Parameter* mCapabilities = nullptr;
++    NGXSupport mSupport;
++    bool mStarted = false;
++};
++
++namespace {
++
++struct SizeRange {
++    Extent2D min;
++    Extent2D max;
++
++    bool Contains(const Extent2D& size) const {
++        return size.width >= min.width && size.height >= min.height && size.width <= max.width &&
++               size.height <= max.height;
++    }
++};
++
++struct QualityMode {
++    NVSDK_NGX_PerfQuality_Value value;
++    SizeRange range;
++};
++
++// Returns the modes that can make `outputSize`, the preferred ones first.
++std::vector<QualityMode> GetQualityModes(NVSDK_NGX_Parameter* capabilities,
++                                         const UpscalerDescriptor& desc,
++                                         const Extent2D& inputSize) {
++    std::vector<NVSDK_NGX_PerfQuality_Value> order;
++    switch (desc.quality) {
++        case wgpu::UpscaleQuality::NativeAA:
++            order.push_back(NVSDK_NGX_PerfQuality_Value_DLAA);
++            break;
++        case wgpu::UpscaleQuality::Quality:
++            order.push_back(NVSDK_NGX_PerfQuality_Value_MaxQuality);
++            break;
++        case wgpu::UpscaleQuality::Balanced:
++            order.push_back(NVSDK_NGX_PerfQuality_Value_Balanced);
++            break;
++        case wgpu::UpscaleQuality::Performance:
++            order.push_back(NVSDK_NGX_PerfQuality_Value_MaxPerf);
++            break;
++        case wgpu::UpscaleQuality::Auto:
++            break;
++    }
++    // Then the mode made for this ratio, and the ones around it.
++    const float ratio =
++        std::min(static_cast<float>(inputSize.width) / static_cast<float>(desc.outputSize.width),
++                 static_cast<float>(inputSize.height) / static_cast<float>(desc.outputSize.height));
++    constexpr std::array<std::pair<float, NVSDK_NGX_PerfQuality_Value>, 5> kModes = {{
++        {1.0f, NVSDK_NGX_PerfQuality_Value_DLAA},
++        {0.66f, NVSDK_NGX_PerfQuality_Value_MaxQuality},
++        {0.58f, NVSDK_NGX_PerfQuality_Value_Balanced},
++        {0.45f, NVSDK_NGX_PerfQuality_Value_MaxPerf},
++        {0.0f, NVSDK_NGX_PerfQuality_Value_UltraPerformance},
++    }};
++    for (const auto& [minRatio, value] : kModes) {
++        if (ratio >= minRatio) {
++            order.push_back(value);
++        }
++    }
++    for (const auto& [minRatio, value] : kModes) {
++        if (ratio < minRatio) {
++            order.push_back(value);
++        }
++    }
++
++    std::vector<QualityMode> modes;
++    for (NVSDK_NGX_PerfQuality_Value value : order) {
++        Extent2D optimal = {};
++        QualityMode mode = {value, {}};
++        float sharpness = 0.0f;
++        const auto getSettings =
++            desc.denoise ? NGX_DLSSD_GET_OPTIMAL_SETTINGS : NGX_DLSS_GET_OPTIMAL_SETTINGS;
++        const NVSDK_NGX_Result result = getSettings(
++            capabilities, desc.outputSize.width, desc.outputSize.height, value, &optimal.width,
++            &optimal.height, &mode.range.max.width, &mode.range.max.height, &mode.range.min.width,
++            &mode.range.min.height, &sharpness);
++        if (Succeeded(result) && optimal.width != 0 && optimal.height != 0) {
++            modes.push_back(mode);
++        }
++    }
++    return modes;
++}
++
++// An NGX feature as a COM object, for Device::ReferenceUntilUnused.
++class NGXFeature final : public IUnknown {
++  public:
++    // `list` receives the commands that initialize the feature. Must be called without the mutex.
++    static ComPtr<NGXFeature> Create(std::shared_ptr<NGXRuntime> runtime,
++                                     ID3D12GraphicsCommandList* list,
++                                     const UpscalerDescriptor& desc,
++                                     const Extent2D& inputSize,
++                                     const QualityMode& mode) {
++        ComPtr<NGXFeature> feature;
++        feature.Attach(new NGXFeature(std::move(runtime), mode.range));
++        bool success;
++        {
++            std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++            success = feature->InitializeLocked(list, desc, inputSize, mode.value);
++        }
++        return success ? feature : nullptr;
++    }
++
++    const SizeRange& GetRange() const { return mRange; }
++    NVSDK_NGX_Handle* GetHandle() const { return mHandle; }
++    NVSDK_NGX_Parameter* GetParameters() const { return mParameters; }
++
++    // IUnknown
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
++        if (riid != __uuidof(IUnknown)) {
++            *object = nullptr;
++            return E_NOINTERFACE;
++        }
++        AddRef();
++        *object = static_cast<IUnknown*>(this);
++        return S_OK;
++    }
++    ULONG STDMETHODCALLTYPE AddRef() override { return ++mRefCount; }
++    ULONG STDMETHODCALLTYPE Release() override {
++        const ULONG count = --mRefCount;
++        if (count == 0) {
++            delete this;
++        }
++        return count;
++    }
++
++  private:
++    NGXFeature(std::shared_ptr<NGXRuntime> runtime, const SizeRange& range)
++        : mRuntime(std::move(runtime)), mRange(range) {}
++
++    ~NGXFeature() {
++        // mRuntime is released after the lock, its destructor takes the mutex as well.
++        std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++        if (mHandle != nullptr) {
++            NVSDK_NGX_D3D12_ReleaseFeature(mHandle);
++            mRuntime->liveFeatures--;
++        }
++        if (mParameters != nullptr) {
++            NVSDK_NGX_D3D12_DestroyParameters(mParameters);
++        }
++    }
++
++    bool InitializeLocked(ID3D12GraphicsCommandList* list,
++                          const UpscalerDescriptor& desc,
++                          const Extent2D& inputSize,
++                          NVSDK_NGX_PerfQuality_Value quality) {
++        if (mRuntime->liveFeatures >= kMaxLiveFeatures) {
++            return false;
++        }
++        if (!Succeeded(NVSDK_NGX_D3D12_AllocateParameters(&mParameters))) {
++            mParameters = nullptr;
++            return false;
++        }
++        // Motion vectors are always at the input resolution.
++        int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
++        if (desc.hdr) {
++            flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
++        }
++        if (desc.depthInverted) {
++            flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
++        }
++        if (desc.autoExposure) {
++            flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
++        }
++
++        constexpr unsigned int kNodeMask = 1;
++        NVSDK_NGX_Result result;
++        if (desc.denoise) {
++            NVSDK_NGX_DLSSD_Create_Params params = {};
++            params.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
++            params.InRoughnessMode = NVSDK_NGX_DLSS_Roughness_Mode_Packed;
++            params.InUseHWDepth = NVSDK_NGX_DLSS_Depth_Type_HW;
++            params.InWidth = inputSize.width;
++            params.InHeight = inputSize.height;
++            params.InTargetWidth = desc.outputSize.width;
++            params.InTargetHeight = desc.outputSize.height;
++            params.InPerfQualityValue = quality;
++            params.InFeatureCreateFlags = flags;
++            result = NGX_D3D12_CREATE_DLSSD_EXT(list, kNodeMask, kNodeMask, &mHandle, mParameters,
++                                                &params);
++        } else {
++            NVSDK_NGX_DLSS_Create_Params params = {};
++            params.Feature.InWidth = inputSize.width;
++            params.Feature.InHeight = inputSize.height;
++            params.Feature.InTargetWidth = desc.outputSize.width;
++            params.Feature.InTargetHeight = desc.outputSize.height;
++            params.Feature.InPerfQualityValue = quality;
++            params.InFeatureCreateFlags = flags;
++            result = NGX_D3D12_CREATE_DLSS_EXT(list, kNodeMask, kNodeMask, &mHandle, mParameters,
++                                               &params);
++        }
++        if (!Succeeded(result)) {
++            LogFailure("create a feature", result);
++            mHandle = nullptr;
++            return false;
++        }
++        mRuntime->liveFeatures++;
++        return true;
++    }
++
++    std::atomic<ULONG> mRefCount = 1;
++    std::shared_ptr<NGXRuntime> mRuntime;
++    SizeRange mRange;
++    NVSDK_NGX_Handle* mHandle = nullptr;
++    NVSDK_NGX_Parameter* mParameters = nullptr;
++};
++
++class NGXUpscaleEngine final : public UpscaleEngine {
++  public:
++    NGXUpscaleEngine(Device* device,
++                     std::shared_ptr<NGXRuntime> runtime,
++                     const UpscalerDescriptor& desc)
++        : mDevice(device), mRuntime(std::move(runtime)), mDesc(desc) {}
++
++    ~NGXUpscaleEngine() override { DropFeature(); }
++
++    bool Initialize() {
++        CommandRecordingContext* commandContext =
++            ToBackend(mDevice->GetQueue())->GetPendingCommandContext();
++        if (!CreateFeature(commandContext, mDesc.maxInputSize)) {
++            return false;
++        }
++        // The first frame may have another size than maxInputSize.
++        mFramesSinceCreation = kMinFramesBetweenFeatures;
++        return true;
++    }
++
++    wgpu::UpscalerKind GetKind() const override { return wgpu::UpscalerKind::Learned; }
++
++    // NGX has a mask to prefer the current color, but its transformer models ignore it (310.9.16).
++    // Only the deprecated ones didn't.
++    bool HandlesReactiveMask() const override { return false; }
++
++    bool Record(CommandRecordingContext* commandContext,
++                const UpscaleCmd& cmd,
++                const UpscaleResources& resources) override {
++        mFramesSinceCreation = std::min(mFramesSinceCreation + 1, kMinFramesBetweenFeatures);
++        if (mFailed) {
++            return false;
++        }
++        if (mFeature == nullptr || !mFeature->GetRange().Contains(cmd.inputSize)) {
++            if (mFramesSinceCreation < kMinFramesBetweenFeatures ||
++                !CreateFeature(commandContext, cmd.inputSize)) {
++                mHasHistory = false;
++                return false;
++            }
++        }
++
++        NVSDK_NGX_Result result;
++        {
++            std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++            ID3D12GraphicsCommandList* commandList = commandContext->GetCommandList();
++            result = Evaluate(commandList, cmd, resources);
++            // The frame after a reset reads memory that neither NGX nor the reset wrote. The second
++            // image then showed colors of an upscaler that was already gone, which can be one of
++            // another page. Doing the first frame twice, both times as a reset, fills all of it.
++            if (mIsNewFeature && Succeeded(result)) {
++                D3D12_RESOURCE_BARRIER barrier = {};
++                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
++                commandList->ResourceBarrier(1, &barrier);
++                result = Evaluate(commandList, cmd, resources);
++            }
++            mIsNewFeature = false;
++        }
++        if (!Succeeded(result)) {
++            LogFailure("upscale", result);
++            mFailed = true;
++            DropFeature();
++            return false;
++        }
++        mHasHistory = true;
++        return true;
++    }
++
++  private:
++    void DropFeature() {
++        if (mFeature != nullptr) {
++            mDevice->ReferenceUntilUnused(std::move(mFeature));
++        }
++        mFeature = nullptr;
++        mHasHistory = false;
++    }
++
++    // Replaces the feature by one that supports `inputSize`.
++    bool CreateFeature(CommandRecordingContext* commandContext, const Extent2D& inputSize) {
++        std::vector<QualityMode> modes;
++        {
++            std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++            modes = GetQualityModes(mRuntime->GetCapabilities(), mDesc, inputSize);
++        }
++        // Prefer a mode for all the sizes that the application announced.
++        const auto supportsSize = [&](const QualityMode& mode) {
++            return mode.range.Contains(inputSize);
++        };
++        const auto supportsAll = [&](const QualityMode& mode) {
++            return supportsSize(mode) && mode.range.Contains(mDesc.minInputSize) &&
++                   mode.range.Contains(mDesc.maxInputSize);
++        };
++        auto mode = std::ranges::find_if(modes, supportsAll);
++        if (mode == modes.end()) {
++            mode = std::ranges::find_if(modes, supportsSize);
++        }
++        if (mode == modes.end()) {
++            return false;
++        }
++        DropFeature();
++        mFramesSinceCreation = 0;
++        mIsNewFeature = true;
++        mFeature = NGXFeature::Create(mRuntime, commandContext->GetCommandList(), mDesc, inputSize,
++                                      *mode);
++        return mFeature != nullptr;
++    }
++
++    NVSDK_NGX_Result Evaluate(ID3D12GraphicsCommandList* list,
++                              const UpscaleCmd& cmd,
++                              const UpscaleResources& resources) {
++        const auto setCommonParams = [&](auto& params) {
++            params.pInDepth = resources.depth;
++            params.pInMotionVectors = resources.motion;
++            params.pInExposureTexture = resources.exposure;
++            // NGX has the same conventions as UpscaleCmd for the jitter and the motion.
++            params.InJitterOffsetX = cmd.jitterX;
++            params.InJitterOffsetY = cmd.jitterY;
++            // The helpers of NGX replace a scale of 0 by 1.
++            constexpr float kAlmostZero = 1e-20f;
++            params.InMVScaleX = cmd.motionScaleX != 0.0f ? cmd.motionScaleX : kAlmostZero;
++            params.InMVScaleY = cmd.motionScaleY != 0.0f ? cmd.motionScaleY : kAlmostZero;
++            params.InRenderSubrectDimensions = {cmd.inputSize.width, cmd.inputSize.height};
++            params.InPreExposure = cmd.preExposure;
++            params.InFrameTimeDeltaInMsec = cmd.frameTimeMs;
++            params.InReset = cmd.reset || !mHasHistory ? 1 : 0;
++        };
++        if (!mDesc.denoise) {
++            NVSDK_NGX_D3D12_DLSS_Eval_Params params = {};
++            setCommonParams(params);
++            params.Feature.pInColor = resources.color;
++            params.Feature.pInOutput = resources.output;
++            return NGX_D3D12_EVALUATE_DLSS_EXT(list, mFeature->GetHandle(),
++                                               mFeature->GetParameters(), &params);
++        }
++
++        NVSDK_NGX_D3D12_DLSSD_Eval_Params params = {};
++        setCommonParams(params);
++        params.pInColor = resources.color;
++        params.pInOutput = resources.output;
++        params.pInDiffuseAlbedo = resources.diffuseAlbedo;
++        params.pInSpecularAlbedo = resources.specularAlbedo;
++        // Roughness is in the alpha channel, see InRoughnessMode.
++        params.pInNormals = resources.normalRoughness;
++        params.pInSpecularHitDistance = resources.specularHitDistance;
++        // NGX wants row-major matrices for row vectors. In memory that is the same as the
++        // column-major matrices for column vectors that UpscaleCmd has.
++        std::array<float, 16> worldToView = cmd.worldToView;
++        std::array<float, 16> viewToClip = cmd.viewToClip;
++        params.pInWorldToViewMatrix = worldToView.data();
++        params.pInViewToClipMatrix = viewToClip.data();
++        return NGX_D3D12_EVALUATE_DLSSD_EXT(list, mFeature->GetHandle(), mFeature->GetParameters(),
++                                            &params);
++    }
++
++    // The upscaler that owns the engine keeps the device alive.
++    raw_ptr<Device> mDevice;
++    std::shared_ptr<NGXRuntime> mRuntime;
++    const UpscalerDescriptor mDesc;
++
++    ComPtr<NGXFeature> mFeature;
++    uint32_t mFramesSinceCreation = 0;
++    bool mHasHistory = false;
++    bool mIsNewFeature = false;
++    // NGX refused a frame. What it refuses once it would refuse again.
++    bool mFailed = false;
++};
++
++}  // namespace
++
++UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir, const wchar_t* dataDir) {
++    UpscalePreload libraries = UpscaleLibraries::Load(installDir, dataDir);
++    if (libraries != nullptr) {
++        GlobalState& state = GetGlobalState();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        state.libraries = libraries;
++        state.support.clear();
++    }
++    return libraries;
++}
++
++NGXSupport GetNGXSupport(IDXGIAdapter* adapter) {
++    GlobalState& state = GetGlobalState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    UpscalePreload libraries = state.libraries.lock();
++    if (libraries == nullptr) {
++        return {};
++    }
++
++    DXGI_ADAPTER_DESC adapterDesc = {};
++    if (FAILED(adapter->GetDesc(&adapterDesc))) {
++        return {};
++    }
++    const uint64_t luid = (static_cast<uint64_t>(adapterDesc.AdapterLuid.HighPart) << 32) |
++                          adapterDesc.AdapterLuid.LowPart;
++    if (auto it = state.support.find(luid); it != state.support.end()) {
++        return it->second;
++    }
++
++    const wchar_t* path = libraries->installDir.c_str();
++    NVSDK_NGX_FeatureCommonInfo info = {};
++    info.PathListInfo.Path = &path;
++    info.PathListInfo.Length = 1;
++    const auto isSupported = [&](HMODULE library, NVSDK_NGX_Feature feature) {
++        if (library == nullptr) {
++            return false;
++        }
++        NVSDK_NGX_FeatureDiscoveryInfo discovery = {};
++        discovery.SDKVersion = NVSDK_NGX_Version_API;
++        discovery.FeatureID = feature;
++        discovery.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Project_Id;
++        discovery.Identifier.v.ProjectDesc.ProjectId = kProjectId;
++        discovery.Identifier.v.ProjectDesc.EngineType = NVSDK_NGX_ENGINE_TYPE_CUSTOM;
++        discovery.Identifier.v.ProjectDesc.EngineVersion = kEngineVersion;
++        discovery.ApplicationDataPath = libraries->dataDir.c_str();
++        discovery.FeatureInfo = &info;
++        NVSDK_NGX_FeatureRequirement requirement = {};
++        return Succeeded(NVSDK_NGX_D3D12_GetFeatureRequirements(adapter, &discovery,
++                                                                        &requirement)) &&
++               requirement.FeatureSupported == NVSDK_NGX_FeatureSupportResult_Supported;
++    };
++    NGXSupport support;
++    support.upscale = isSupported(libraries->upscale, NVSDK_NGX_Feature_SuperSampling);
++    support.denoise = isSupported(libraries->denoise, NVSDK_NGX_Feature_RayReconstruction);
++    state.support[luid] = support;
++    return support;
++}
++
++std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime(ComPtr<ID3D12Device> d3d12Device) {
++    GlobalState& state = GetGlobalState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    ID3D12Device* key = d3d12Device.Get();
++    if (auto it = state.runtimes.find(key); it != state.runtimes.end()) {
++        if (std::shared_ptr<NGXRuntime> runtime = it->second.lock()) {
++            return runtime;
++        }
++    }
++    UpscalePreload libraries = state.libraries.lock();
++    if (libraries == nullptr) {
++        return nullptr;
++    }
++    // Also kept if it did not start, so that it isn't tried for each upscaler.
++    auto runtime = std::make_shared<NGXRuntime>(std::move(d3d12Device), std::move(libraries));
++    state.runtimes[key] = runtime;
++    return runtime;
++}
++
++std::unique_ptr<UpscaleEngine> CreateNGXUpscaleEngine(Device* device,
++                                                      const UpscalerDescriptor& descriptor) {
++    const NGXSupport& driverSupport = ToBackend(device->GetPhysicalDevice())->GetNGXSupport();
++    if (!(descriptor.denoise ? driverSupport.denoise : driverSupport.upscale) ||
++        descriptor.outputSize.width > kMaxOutputDimension ||
++        descriptor.outputSize.height > kMaxOutputDimension) {
++        return nullptr;
++    }
++    std::shared_ptr<NGXRuntime> runtime =
++        ToBackend(device->GetPhysicalDevice())->GetOrStartNGXRuntime();
++    if (runtime == nullptr ||
++        !(descriptor.denoise ? runtime->GetSupport().denoise : runtime->GetSupport().upscale)) {
++        return nullptr;
++    }
++    auto engine = std::make_unique<NGXUpscaleEngine>(device, std::move(runtime), descriptor);
++    if (!engine->Initialize()) {
++        return nullptr;
++    }
++    return engine;
++}
++
++#else  // defined(DAWN_UPSCALE_NGX)
++
++class UpscaleLibraries {};
++class NGXRuntime {};
++
++UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir, const wchar_t* dataDir) {
++    return nullptr;
++}
++
++NGXSupport GetNGXSupport(IDXGIAdapter* adapter) {
++    return {};
++}
++
++std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime(ComPtr<ID3D12Device> d3d12Device) {
++    return nullptr;
++}
++
++std::unique_ptr<UpscaleEngine> CreateNGXUpscaleEngine(Device* device,
++                                                      const UpscalerDescriptor& descriptor) {
++    return nullptr;
++}
++
++#endif  // defined(DAWN_UPSCALE_NGX)
++
++}  // namespace dawn::native::d3d12
+diff --git a/src/dawn/native/d3d12/UpscaleNGXD3D12.h b/src/dawn/native/d3d12/UpscaleNGXD3D12.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d66a7e9c06293012a32c6880fed20e53df90f501
+--- /dev/null
++++ b/src/dawn/native/d3d12/UpscaleNGXD3D12.h
+@@ -0,0 +1,61 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef SRC_DAWN_NATIVE_D3D12_UPSCALENGXD3D12_H_
++#define SRC_DAWN_NATIVE_D3D12_UPSCALENGXD3D12_H_
++
++#include <memory>
++
++#include "src/dawn/native/d3d12/UpscalerD3D12.h"
++#include "src/dawn/native/d3d12/d3d12_platform.h"
++
++namespace dawn::native::d3d12 {
++
++// NVIDIA's DLSS Super Resolution and, to denoise, DLSS Ray Reconstruction. All of this does nothing
++// in builds without DAWN_UPSCALE_NGX, or in processes that did not call PreloadUpscaleLibraries.
++
++struct NGXSupport {
++    bool upscale = false;
++    bool denoise = false;
++};
++// Asks the driver about the preloaded libraries. Doesn't start NGX.
++NGXSupport GetNGXSupport(IDXGIAdapter* adapter);
++
++// NGX is started once for each ID3D12Device, and all the dawn::native::Devices on it share it. The
++// PhysicalDevice keeps it alive.
++class NGXRuntime;
++// Starts NGX, which takes seconds, or returns the running one. Can be called on any thread. Returns
++// null if it isn't possible.
++std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime(ComPtr<ID3D12Device> d3d12Device);
++
++// Returns null if NGX cannot do it.
++std::unique_ptr<UpscaleEngine> CreateNGXUpscaleEngine(Device* device,
++                                                      const UpscalerDescriptor& descriptor);
++
++}  // namespace dawn::native::d3d12
++
++#endif  // SRC_DAWN_NATIVE_D3D12_UPSCALENGXD3D12_H_
+diff --git a/src/dawn/native/d3d12/UpscalerD3D12.cpp b/src/dawn/native/d3d12/UpscalerD3D12.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6fb71a78f5511141db536f54ca0f2b53293c6d9
+--- /dev/null
++++ b/src/dawn/native/d3d12/UpscalerD3D12.cpp
+@@ -0,0 +1,468 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "src/dawn/native/d3d12/UpscalerD3D12.h"
++
++#include <string>
++#include <utility>
++
++#include "src/dawn/native/BindGroup.h"
++#include "src/dawn/native/Buffer.h"
++#include "src/dawn/native/Commands.h"
++#include "src/dawn/native/ComputePipeline.h"
++#include "src/dawn/native/InternalPipelineStore.h"
++#include "src/dawn/native/Sampler.h"
++#include "src/dawn/native/ShaderModule.h"
++#include "src/dawn/native/d3d12/BufferD3D12.h"
++#include "src/dawn/native/d3d12/CommandRecordingContext.h"
++#include "src/dawn/native/d3d12/DeviceD3D12.h"
++#include "src/dawn/native/d3d12/TextureD3D12.h"
++#include "src/dawn/native/d3d12/UpscaleNGXD3D12.h"
++#include "src/dawn/native/utils/NativeHelpers.h"
++
++namespace dawn::native::d3d12 {
++
++namespace {
++
++// Tries the engines in order of preference. The place to add other ones (FSR, XeSS).
++std::unique_ptr<UpscaleEngine> CreateEngine(Device* device, const UpscalerDescriptor& descriptor) {
++    if (device->IsToggleEnabled(Toggle::D3D12DisableVendorUpscalers)) {
++        return nullptr;
++    }
++    if (std::unique_ptr<UpscaleEngine> engine = CreateNGXUpscaleEngine(device, descriptor)) {
++        return engine;
++    }
++    return nullptr;
++}
++
++// The built-in filter: bilinear, or with `denoise` a 3x3 filter that preserves depth edges.
++// FORMAT, DENOISE and Finish() are defined in front of it.
++constexpr char kFilterShader[] = R"(
++struct Params {
++    // Shift of the projected geometry in input pixels.
++    jitter : vec2f,
++    // The part of the input textures that is used.
++    inputSize : vec2f,
++}
++@group(0) @binding(0) var color : texture_2d<f32>;
++@group(0) @binding(1) var depth : texture_2d<f32>;
++@group(0) @binding(2) var output : texture_storage_2d<FORMAT, write>;
++@group(0) @binding(3) var linearSampler : sampler;
++@group(0) @binding(4) var<uniform> params : Params;
++
++// `p` is a position in input pixels.
++fn Sample(t : texture_2d<f32>, p : vec2f) -> vec4f {
++    let clamped = clamp(p, vec2f(0.5), params.inputSize - 0.5);
++    return textureSampleLevel(t, linearSampler, clamped / vec2f(textureDimensions(t)), 0);
++}
++
++fn Filter(p : vec2f) -> vec4f {
++    if (!DENOISE) {
++        return Sample(color, p);
++    }
++    let last = vec2i(params.inputSize) - 1;
++    let center = clamp(vec2i(floor(p)), vec2i(0), last);
++    let centerDepth = textureLoad(depth, center, 0).r;
++    var sum = vec4f(0);
++    var weights = 0.0;
++    for (var y = -1; y <= 1; y++) {
++        for (var x = -1; x <= 1; x++) {
++            let q = clamp(center + vec2i(x, y), vec2i(0), last);
++            let d = vec2f(q) + 0.5 - p;
++            let depthDifference = abs(textureLoad(depth, q, 0).r - centerDepth);
++            let w = 1.0 / (1.0 + 2.0 * dot(d, d) + 1000.0 * depthDifference);
++            sum += textureLoad(color, q, 0) * w;
++            weights += w;
++        }
++    }
++    return sum / max(weights, 0.0001);
++}
++
++@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id : vec3u) {
++    let outputSize = textureDimensions(output);
++    if (any(id.xy >= outputSize)) {
++        return;
++    }
++    let p = (vec2f(id.xy) + 0.5) / vec2f(outputSize) * params.inputSize + params.jitter;
++    textureStore(output, id.xy, Finish(id.xy, p));
++}
++)";
++
++constexpr char kFinish[] = R"(
++fn Finish(id : vec2u, p : vec2f) -> vec4f {
++    return Filter(p);
++}
++)";
++
++constexpr char kFinishWithBackground[] = R"(
++@group(0) @binding(5) var background : texture_2d<f32>;
++@group(0) @binding(6) var reactiveMask : texture_2d<f32>;
++
++fn Finish(id : vec2u, p : vec2f) -> vec4f {
++    let mask = clamp(Sample(reactiveMask, p).r, 0.0, 1.0);
++    let old = textureLoad(background, id, 0);
++    if (mask == 0.0) {
++        return old;
++    }
++    return mix(old, Filter(p), mask);
++}
++)";
++
++const char* GetTexelFormatName(wgpu::TextureFormat format) {
++    switch (format) {
++        case wgpu::TextureFormat::RGBA16Float:
++            return "rgba16float";
++        case wgpu::TextureFormat::RG11B10Ufloat:
++            return "rg11b10ufloat";
++        case wgpu::TextureFormat::RGBA8Unorm:
++            return "rgba8unorm";
++        case wgpu::TextureFormat::BGRA8Unorm:
++            return "bgra8unorm";
++        case wgpu::TextureFormat::RGB10A2Unorm:
++            return "rgb10a2unorm";
++        default:
++            // The list of formats is in ValidateUpscalerDescriptor.
++            DAWN_UNREACHABLE();
++    }
++}
++
++// Returns null if the format cannot be written by shaders on this device. No texture can then be the
++// output of the upscaler.
++ResultOrError<Ref<ComputePipelineBase>> GetOrCreateFilterPipeline(Device* device,
++                                                                  wgpu::TextureFormat outputFormat,
++                                                                  bool denoise,
++                                                                  bool hasBackground) {
++    if (!device->GetValidInternalFormat(outputFormat).SupportsWriteOnlyStorageUsage()) {
++        return Ref<ComputePipelineBase>();
++    }
++    InternalPipelineStore* store = device->GetInternalPipelineStore();
++    Ref<ComputePipelineBase>& pipeline =
++        store->upscaleFilterPipelines[{outputFormat, denoise, hasBackground}];
++    if (pipeline != nullptr) {
++        return pipeline;
++    }
++
++    std::string source = std::string("const DENOISE = ") +
++                         (denoise ? "true" : "false") + ";\n" + kFilterShader +
++                         (hasBackground ? kFinishWithBackground : kFinish);
++    const std::string kFormat = "FORMAT";
++    source.replace(source.find(kFormat), kFormat.size(), GetTexelFormatName(outputFormat));
++
++    Ref<ShaderModuleBase> module;
++    DAWN_TRY_ASSIGN(module, utils::CreateShaderModule(device, source.c_str()));
++    constexpr wgpu::ShaderStage kCompute = wgpu::ShaderStage::Compute;
++    Ref<BindGroupLayoutBase> bgl;
++    if (hasBackground) {
++        DAWN_TRY_ASSIGN(
++            bgl, utils::MakeBindGroupLayout(
++                     device, {
++                                 {0, kCompute, wgpu::TextureSampleType::Float},
++                                 {1, kCompute, wgpu::TextureSampleType::UnfilterableFloat},
++                                 {2, kCompute, wgpu::StorageTextureAccess::WriteOnly, outputFormat},
++                                 {3, kCompute, wgpu::SamplerBindingType::Filtering},
++                                 {4, kCompute, wgpu::BufferBindingType::Uniform},
++                                 {5, kCompute, wgpu::TextureSampleType::Float},
++                                 {6, kCompute, wgpu::TextureSampleType::Float},
++                             }));
++    } else {
++        DAWN_TRY_ASSIGN(
++            bgl, utils::MakeBindGroupLayout(
++                     device, {
++                                 {0, kCompute, wgpu::TextureSampleType::Float},
++                                 {1, kCompute, wgpu::TextureSampleType::UnfilterableFloat},
++                                 {2, kCompute, wgpu::StorageTextureAccess::WriteOnly, outputFormat},
++                                 {3, kCompute, wgpu::SamplerBindingType::Filtering},
++                                 {4, kCompute, wgpu::BufferBindingType::Uniform},
++                             }));
++    }
++    Ref<PipelineLayoutBase> layout;
++    DAWN_TRY_ASSIGN(layout, utils::MakeBasicPipelineLayout(device, bgl));
++
++    ComputePipelineDescriptor descriptor = {};
++    descriptor.layout = layout.Get();
++    descriptor.compute.module = module.Get();
++    descriptor.compute.entryPoint = "main";
++    DAWN_TRY_ASSIGN(pipeline, device->CreateComputePipeline(&descriptor));
++    return pipeline;
++}
++
++bool IsTypelessColor(const Texture* texture) {
++    // Depth is always typeless when it can be sampled, which the engines know how to read.
++    if (texture->GetFormat().HasDepthOrStencil()) {
++        return false;
++    }
++    return texture->GetD3D12Resource()->GetDesc().Format != texture->GetD3D12Format();
++}
++
++}  // namespace
++
++UpscaleFilterDispatch::UpscaleFilterDispatch() = default;
++UpscaleFilterDispatch::UpscaleFilterDispatch(UpscaleFilterDispatch&&) = default;
++UpscaleFilterDispatch& UpscaleFilterDispatch::operator=(UpscaleFilterDispatch&&) = default;
++UpscaleFilterDispatch::~UpscaleFilterDispatch() = default;
++
++// static
++ResultOrError<Ref<Upscaler>> Upscaler::Create(Device* device,
++                                              const UpscalerDescriptor* descriptor) {
++    Ref<Upscaler> upscaler = AcquireRef(new Upscaler(device, descriptor));
++    DAWN_TRY(upscaler->Initialize());
++    return upscaler;
++}
++
++Upscaler::~Upscaler() = default;
++
++MaybeError Upscaler::Initialize() {
++    Device* device = ToBackend(GetDevice());
++    const UpscalerDescriptor& desc = GetDescriptor();
++
++    // Also needed with an engine, for the frames that it cannot do. Made here because compiling it
++    // takes too long for a submit.
++    [[maybe_unused]] Ref<ComputePipelineBase> pipeline;
++    DAWN_TRY_ASSIGN(pipeline,
++                    GetOrCreateFilterPipeline(device, desc.outputFormat, desc.denoise, false));
++
++    mEngine = CreateEngine(device, desc);
++    if (mEngine != nullptr && desc.reactiveMaskFormat != wgpu::TextureFormat::Undefined &&
++        !mEngine->HandlesReactiveMask()) {
++        DAWN_TRY_ASSIGN(pipeline,
++                        GetOrCreateFilterPipeline(device, desc.outputFormat, desc.denoise, true));
++    }
++    SetKind(mEngine != nullptr ? mEngine->GetKind() : wgpu::UpscalerKind::Spatial);
++    return {};
++}
++
++void Upscaler::DestroyImpl(DestroyReason reason) {
++    mEngine = nullptr;
++    mCopies = {};
++    UpscalerBase::DestroyImpl(reason);
++}
++
++ResultOrError<std::optional<UpscaleFilterDispatch>> Upscaler::Record(
++    CommandRecordingContext* commandContext,
++    const UpscaleCmd& cmd) {
++    Texture* background = nullptr;
++    if (mEngine != nullptr) {
++        bool done;
++        DAWN_TRY_ASSIGN(done, RecordWithEngine(commandContext, cmd));
++        if (done && !BlendsReactiveMask(cmd)) {
++            return std::optional<UpscaleFilterDispatch>();
++        }
++        if (done) {
++            background = ToBackend(mCopies[kOutput].Get());
++        }
++    }
++    UpscaleFilterDispatch dispatch;
++    DAWN_TRY_ASSIGN(dispatch, PrepareFilter(commandContext, cmd, background));
++    return std::optional<UpscaleFilterDispatch>(std::move(dispatch));
++}
++
++bool Upscaler::BlendsReactiveMask(const UpscaleCmd& cmd) const {
++    return cmd.reactiveMask != nullptr && !mEngine->HandlesReactiveMask();
++}
++
++ResultOrError<bool> Upscaler::RecordWithEngine(CommandRecordingContext* commandContext,
++                                               const UpscaleCmd& cmd) {
++    Device* device = ToBackend(GetDevice());
++    ID3D12GraphicsCommandList* commandList = commandContext->GetCommandList();
++
++    UpscaleResources resources;
++    struct Slot {
++        TextureBase* texture;
++        raw_ptr<ID3D12Resource>* resource;
++    };
++    const std::array<Slot, kTextureCount> slots = {{
++        {cmd.output.Get(), &resources.output},
++        {cmd.color.Get(), &resources.color},
++        {cmd.depth.Get(), &resources.depth},
++        {cmd.motion.Get(), &resources.motion},
++        {cmd.exposure.Get(), &resources.exposure},
++        {cmd.reactiveMask.Get(), &resources.reactiveMask},
++        {cmd.diffuseAlbedo.Get(), &resources.diffuseAlbedo},
++        {cmd.specularAlbedo.Get(), &resources.specularAlbedo},
++        {cmd.normalRoughness.Get(), &resources.normalRoughness},
++        {cmd.specularHitDistance.Get(), &resources.specularHitDistance},
++    }};
++
++    std::array<Texture*, kTextureCount> used = {};
++    for (size_t i = 0; i < kTextureCount; ++i) {
++        if (slots[i].texture == nullptr) {
++            continue;
++        }
++        Texture* texture = ToBackend(slots[i].texture);
++        // Also done for the output: the engines are not trusted to write all of it.
++        DAWN_TRY(texture->EnsureSubresourceContentInitialized(commandContext,
++                                                              texture->GetAllSubresources()));
++        used[i] = texture;
++        if (!IsTypelessColor(texture) && !(i == kOutput && BlendsReactiveMask(cmd))) {
++            continue;
++        }
++
++        if (mCopies[i] == nullptr) {
++            TextureDescriptor descriptor = {};
++            descriptor.label = "Dawn_UpscalerCopy";
++            descriptor.size = {texture->GetBaseSize().width, texture->GetBaseSize().height, 1};
++            descriptor.format = texture->GetFormat().format;
++            descriptor.usage = i == kOutput
++                                   ? wgpu::TextureUsage::StorageBinding |
++                                         wgpu::TextureUsage::TextureBinding |
++                                         wgpu::TextureUsage::CopySrc
++                                   : wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
++            DAWN_TRY_ASSIGN(mCopies[i], device->CreateTexture(&descriptor));
++        }
++        Texture* copy = ToBackend(mCopies[i].Get());
++        if (i != kOutput) {
++            texture->TrackUsageAndTransitionNow(commandContext, wgpu::TextureUsage::CopySrc,
++                                                texture->GetAllSubresources());
++            copy->TrackUsageAndTransitionNow(commandContext, wgpu::TextureUsage::CopyDst,
++                                             copy->GetAllSubresources());
++            commandList->CopyResource(copy->GetD3D12Resource(), texture->GetD3D12Resource());
++            copy->SetIsSubresourceContentInitialized(true, copy->GetAllSubresources());
++        } else {
++            DAWN_TRY(copy->EnsureSubresourceContentInitialized(commandContext,
++                                                               copy->GetAllSubresources()));
++        }
++        used[i] = copy;
++    }
++
++    for (size_t i = 0; i < kTextureCount; ++i) {
++        if (used[i] == nullptr) {
++            continue;
++        }
++        used[i]->TrackUsageAndTransitionNow(commandContext,
++                                            i == kOutput
++                                                ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
++                                                : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                                            used[i]->GetAllSubresources());
++        *slots[i].resource = used[i]->GetD3D12Resource();
++    }
++
++    if (!mEngine->Record(commandContext, cmd, resources)) {
++        return false;
++    }
++
++    Texture* output = ToBackend(cmd.output.Get());
++    if (used[kOutput] != output && !BlendsReactiveMask(cmd)) {
++        used[kOutput]->TrackUsageAndTransitionNow(commandContext, wgpu::TextureUsage::CopySrc,
++                                                  used[kOutput]->GetAllSubresources());
++        output->TrackUsageAndTransitionNow(commandContext, wgpu::TextureUsage::CopyDst,
++                                           output->GetAllSubresources());
++        commandList->CopyResource(output->GetD3D12Resource(), used[kOutput]->GetD3D12Resource());
++    }
++    return true;
++}
++
++ResultOrError<UpscaleFilterDispatch> Upscaler::PrepareFilter(
++    CommandRecordingContext* commandContext,
++    const UpscaleCmd& cmd,
++    Texture* background) {
++    Device* device = ToBackend(GetDevice());
++    const UpscalerDescriptor& desc = GetDescriptor();
++
++    UpscaleFilterDispatch result;
++    DAWN_TRY_ASSIGN(result.pipeline,
++                    GetOrCreateFilterPipeline(device, desc.outputFormat, desc.denoise,
++                                              background != nullptr));
++    // The output was created with StorageBinding.
++    DAWN_ASSERT(result.pipeline != nullptr);
++
++    Texture* color = ToBackend(cmd.color.Get());
++    Texture* depth = ToBackend(cmd.depth.Get());
++    Texture* output = ToBackend(cmd.output.Get());
++    Texture* mask = background != nullptr ? ToBackend(cmd.reactiveMask.Get()) : nullptr;
++    for (Texture* texture : {color, depth, output, background, mask}) {
++        if (texture == nullptr) {
++            continue;
++        }
++        // The filter writes all of the output.
++        if (texture == output) {
++            texture->SetIsSubresourceContentInitialized(true, texture->GetAllSubresources());
++        } else {
++            DAWN_TRY(texture->EnsureSubresourceContentInitialized(commandContext,
++                                                                  texture->GetAllSubresources()));
++        }
++        texture->TrackUsageAndTransitionNow(commandContext,
++                                            texture == output
++                                                ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
++                                                : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                                            texture->GetAllSubresources());
++    }
++
++    Ref<BufferBase> params;
++    DAWN_TRY_ASSIGN(params, utils::CreateBufferFromData(
++                                device, "Dawn_UpscaleFilterParams", wgpu::BufferUsage::Uniform,
++                                {cmd.jitterX, cmd.jitterY, static_cast<float>(cmd.inputSize.width),
++                                 static_cast<float>(cmd.inputSize.height)}));
++    {
++        auto scopedUse = params->UseInternal();
++        ToBackend(params)->TrackUsageAndTransitionNow(commandContext, wgpu::BufferUsage::Uniform);
++    }
++
++    SamplerDescriptor samplerDesc = {};
++    samplerDesc.magFilter = wgpu::FilterMode::Linear;
++    samplerDesc.minFilter = wgpu::FilterMode::Linear;
++    Ref<SamplerBase> sampler;
++    DAWN_TRY_ASSIGN(sampler, device->CreateSampler(&samplerDesc));
++
++    Ref<TextureViewBase> colorView;
++    DAWN_TRY_ASSIGN(colorView, color->CreateView());
++    Ref<TextureViewBase> depthView;
++    DAWN_TRY_ASSIGN(depthView, depth->CreateView());
++    Ref<TextureViewBase> outputView;
++    DAWN_TRY_ASSIGN(outputView, output->CreateView());
++
++    Ref<BindGroupLayoutBase> bgl;
++    DAWN_TRY_ASSIGN(bgl, result.pipeline->GetBindGroupLayout(0));
++    if (background != nullptr) {
++        Ref<TextureViewBase> backgroundView;
++        DAWN_TRY_ASSIGN(backgroundView, background->CreateView());
++        Ref<TextureViewBase> maskView;
++        DAWN_TRY_ASSIGN(maskView, mask->CreateView());
++        DAWN_TRY_ASSIGN(result.bindGroup,
++                        utils::MakeBindGroup(device, bgl,
++                                             {{0, colorView},
++                                              {1, depthView},
++                                              {2, outputView},
++                                              {3, sampler},
++                                              {4, params},
++                                              {5, backgroundView},
++                                              {6, maskView}},
++                                             UsageValidationMode::Internal));
++    } else {
++        DAWN_TRY_ASSIGN(
++            result.bindGroup,
++            utils::MakeBindGroup(
++                device, bgl,
++                {{0, colorView}, {1, depthView}, {2, outputView}, {3, sampler}, {4, params}},
++                UsageValidationMode::Internal));
++    }
++
++    result.workgroupCountX = (desc.outputSize.width + 7) / 8;
++    result.workgroupCountY = (desc.outputSize.height + 7) / 8;
++    return result;
++}
++
++}  // namespace dawn::native::d3d12
+diff --git a/src/dawn/native/d3d12/UpscalerD3D12.h b/src/dawn/native/d3d12/UpscalerD3D12.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0200b5c112c80f822f7a0273d9e3c26807ad9be9
+--- /dev/null
++++ b/src/dawn/native/d3d12/UpscalerD3D12.h
+@@ -0,0 +1,140 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef SRC_DAWN_NATIVE_D3D12_UPSCALERD3D12_H_
++#define SRC_DAWN_NATIVE_D3D12_UPSCALERD3D12_H_
++
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <optional>
++
++#include "partition_alloc/pointers/raw_ptr.h"
++#include "src/dawn/native/Upscaler.h"
++#include "src/dawn/native/d3d12/d3d12_platform.h"
++
++namespace dawn::native {
++struct UpscaleCmd;
++}  // namespace dawn::native
++
++namespace dawn::native::d3d12 {
++
++class CommandRecordingContext;
++class Device;
++class Texture;
++
++// The resources of one frame, ready to be used by an UpscaleEngine: inputs are in
++// NON_PIXEL_SHADER_RESOURCE, the output in UNORDERED_ACCESS, everything is initialized and resident.
++// Optional ones that the application doesn't use are null.
++struct UpscaleResources {
++    raw_ptr<ID3D12Resource> color = nullptr;
++    raw_ptr<ID3D12Resource> depth = nullptr;
++    raw_ptr<ID3D12Resource> motion = nullptr;
++    raw_ptr<ID3D12Resource> output = nullptr;
++    raw_ptr<ID3D12Resource> exposure = nullptr;
++    raw_ptr<ID3D12Resource> reactiveMask = nullptr;
++    raw_ptr<ID3D12Resource> diffuseAlbedo = nullptr;
++    raw_ptr<ID3D12Resource> specularAlbedo = nullptr;
++    raw_ptr<ID3D12Resource> normalRoughness = nullptr;
++    raw_ptr<ID3D12Resource> specularHitDistance = nullptr;
++};
++
++// An upscaler of a GPU vendor. It owns the history of one Upscaler.
++class UpscaleEngine {
++  public:
++    virtual ~UpscaleEngine() = default;
++
++    virtual wgpu::UpscalerKind GetKind() const = 0;
++
++    // If not, the Upscaler blends the image with the one of the built-in filter where the mask is.
++    virtual bool HandlesReactiveMask() const = 0;
++
++    // Records the upscale of a frame in the command list. It may change the descriptor heaps, the
++    // root signatures, the pipeline and the root arguments, but must leave the resources in the
++    // state that they are in. Returns false when the engine cannot do this frame, and then the
++    // built-in filter is used. An engine keeps objects used by the GPU alive with
++    // Device::ReferenceUntilUnused, also when it is deleted.
++    virtual bool Record(CommandRecordingContext* commandContext,
++                        const UpscaleCmd& cmd,
++                        const UpscaleResources& resources) = 0;
++};
++
++// The dispatch of the built-in filter, recorded by the CommandBuffer with its own binding tracker.
++struct UpscaleFilterDispatch {
++    UpscaleFilterDispatch();
++    UpscaleFilterDispatch(UpscaleFilterDispatch&&);
++    UpscaleFilterDispatch& operator=(UpscaleFilterDispatch&&);
++    ~UpscaleFilterDispatch();
++
++    Ref<ComputePipelineBase> pipeline;
++    Ref<BindGroupBase> bindGroup;
++    uint32_t workgroupCountX = 0;
++    uint32_t workgroupCountY = 0;
++};
++
++// Upscaler on top of the engine of the GPU vendor if there is one that can do it, or of a built-in
++// filter without history. Everything is recorded in the command list of the CommandBuffer.
++class Upscaler final : public UpscalerBase {
++  public:
++    static ResultOrError<Ref<Upscaler>> Create(Device* device,
++                                               const UpscalerDescriptor* descriptor);
++
++    // Records the upscale. If it returns a dispatch, it is the work that is left to do. In all cases
++    // the bindings and the pipeline of the command list are undefined after the call.
++    ResultOrError<std::optional<UpscaleFilterDispatch>> Record(
++        CommandRecordingContext* commandContext,
++        const UpscaleCmd& cmd);
++
++  private:
++    using UpscalerBase::UpscalerBase;
++    ~Upscaler() override;
++
++    MaybeError Initialize();
++    void DestroyImpl(DestroyReason reason) override;
++
++    ResultOrError<bool> RecordWithEngine(CommandRecordingContext* commandContext,
++                                         const UpscaleCmd& cmd);
++    // With `background`, the filter is only used where the reactive mask is.
++    ResultOrError<UpscaleFilterDispatch> PrepareFilter(CommandRecordingContext* commandContext,
++                                                       const UpscaleCmd& cmd,
++                                                       Texture* background);
++    bool BlendsReactiveMask(const UpscaleCmd& cmd) const;
++
++    // Null when only the built-in filter is used.
++    std::unique_ptr<UpscaleEngine> mEngine;
++
++    // Textures with view formats can be typeless. The engines get a typed copy of them. The index is
++    // the one of the texture in RecordWithEngine. The one of the output is also used when the
++    // reactive mask has to be blended.
++    static constexpr size_t kTextureCount = 10;
++    static constexpr size_t kOutput = 0;
++    std::array<Ref<TextureBase>, kTextureCount> mCopies;
++};
++
++}  // namespace dawn::native::d3d12
++
++#endif  // SRC_DAWN_NATIVE_D3D12_UPSCALERD3D12_H_
+diff --git a/src/dawn/native/metal/UpscalerMTL.mm b/src/dawn/native/metal/UpscalerMTL.mm
+index 9c93a637e9e31a1b9cddeaddac2e5293f0a36b94..6999a972025c3c3a84dd0558d37c196d55874238 100644
+--- a/src/dawn/native/metal/UpscalerMTL.mm
++++ b/src/dawn/native/metal/UpscalerMTL.mm
+@@ -226,6 +226,7 @@ MaybeUnknownError Upscaler::Initialize() {
+     if (mScaler == nil) {
+         return DAWN_OUT_OF_MEMORY_ERROR("MetalFX failed to create the upscaler.");
+     }
++    SetKind(desc.denoise ? wgpu::UpscalerKind::Learned : wgpu::UpscalerKind::Temporal);
+     return {};
+ }
+ 
+diff --git a/src/dawn/tests/DawnTest.cpp b/src/dawn/tests/DawnTest.cpp
+index e6f13e01094c2b42f0f5bad88b4197bd31bae1f8..753c2f522a4a9fbca00654a12b91af6df975e6a7 100644
+--- a/src/dawn/tests/DawnTest.cpp
++++ b/src/dawn/tests/DawnTest.cpp
+@@ -100,6 +100,10 @@
+ #include "dawn/replay/Replay.h"
+ #endif
+ 
++#if defined(DAWN_ENABLE_BACKEND_D3D12)
++#include "dawn/native/D3D12Backend.h"
++#endif  // DAWN_ENABLE_BACKEND_D3D12
++
+ #if defined(DAWN_ENABLE_BACKEND_OPENGL)
+ #include "dawn/native/OpenGLBackend.h"
+ #endif  // DAWN_ENABLE_BACKEND_OPENGL
+@@ -364,6 +368,15 @@ DawnTestEnvironment::DawnTestEnvironment(int argc, char** argv) {
+ 
+     ParseArgs(argc, argv);
+ 
++#if defined(DAWN_ENABLE_BACKEND_D3D12)
++    // The folder with the upscalers of NVIDIA. Without it wgpu::Upscaler uses a built-in filter.
++    if (std::string dir = GetEnvironmentVar("DAWN_UPSCALE_LIBRARY_DIR").first; !dir.empty()) {
++        mUpscaleLibraries =
++            native::d3d12::PreloadUpscaleLibraries(std::wstring(dir.begin(), dir.end()).c_str());
++        DAWN_ASSERT(mUpscaleLibraries != nullptr);
++    }
++#endif  // DAWN_ENABLE_BACKEND_D3D12
++
+     if (mBackendValidationLevel != native::BackendValidationLevel::Disabled) {
+         mPlatformDebugLogger =
+             std::unique_ptr<utils::PlatformDebugLogger>(utils::CreatePlatformDebugLogger());
+diff --git a/src/dawn/tests/DawnTest.h b/src/dawn/tests/DawnTest.h
+index 1e8560bf974a024ddb262469b67266e6d38ab93a..966fca0c60ff44f2474579e1dbec766b6600c26b 100644
+--- a/src/dawn/tests/DawnTest.h
++++ b/src/dawn/tests/DawnTest.h
+@@ -315,6 +315,9 @@ class DawnTestEnvironment : public testing::Environment {
+     std::vector<TestAdapterProperties> mAdapterProperties;
+ 
+     std::unique_ptr<utils::PlatformDebugLogger> mPlatformDebugLogger;
++
++    // The result of native::d3d12::PreloadUpscaleLibraries.
++    std::shared_ptr<void> mUpscaleLibraries;
+ };
+ 
+ class DawnTestBase {
+diff --git a/src/dawn/tests/end2end/UpscaleTests.cpp b/src/dawn/tests/end2end/UpscaleTests.cpp
+index da65d39da39fb18d8a28f3f5ec5710ee62e38950..f22d4d95fa854c0fff4b033a13749d6d5c318ef6 100644
+--- a/src/dawn/tests/end2end/UpscaleTests.cpp
++++ b/src/dawn/tests/end2end/UpscaleTests.cpp
+@@ -200,6 +200,30 @@ class UpscaleTests : public DawnTest {
+         return inputs;
+     }
+ 
++    wgpu::UpscalerKind GetKind(const wgpu::Upscaler& upscaler) {
++        if (UsesWire()) {
++            // It is only known after an answer of the server.
++            WaitForAllOperations();
++        }
++        return upscaler.GetKind();
++    }
++
++    // How far a channel of a flat image may be off.
++    float GetFlatTolerance(bool denoise) {
++        if (denoise) {
++            return 0.036f;
++        }
++        // DLSS is a neural network as well.
++        return IsD3D12() ? 0.0075f : 0.005f;
++    }
++
++    // Whether the upscaler keeps nothing from frame to frame.
++    bool IsSpatial(const wgpu::Upscaler& upscaler) {
++        const wgpu::UpscalerKind kind = GetKind(upscaler);
++        EXPECT_NE(kind, wgpu::UpscalerKind::Undefined);
++        return kind == wgpu::UpscalerKind::Spatial;
++    }
++
+     void Submit(std::function<void(wgpu::CommandEncoder)> record) {
+         wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
+         record(encoder);
+@@ -250,6 +274,17 @@ class UpscaleTests : public DawnTest {
+         return pixels;
+     }
+ 
++    // The largest difference of a channel.
++    static float Worst(const Pixels& a, const Pixels& b) {
++        float worst = 0.0f;
++        for (size_t i = 0; i < a.size(); ++i) {
++            for (size_t c = 0; c < 4; ++c) {
++                worst = std::max(worst, std::abs(a[i][c] - b[i][c]));
++            }
++        }
++        return worst;
++    }
++
+     void ExpectUniform(const Pixels& pixels,
+                        std::array<float, 3> expected,
+                        float tolerance,
+@@ -267,6 +302,37 @@ class UpscaleTests : public DawnTest {
+     }
+ };
+ 
++// The application can know what makes the image.
++TEST_P(UpscaleTests, Kind) {
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++        wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++        const wgpu::UpscalerKind kind = GetKind(upscaler);
++        if (HasToggleEnabled("d3d12_disable_vendor_upscalers")) {
++            EXPECT_EQ(kind, wgpu::UpscalerKind::Spatial);
++        } else if (IsMetal()) {
++            EXPECT_EQ(kind, denoise ? wgpu::UpscalerKind::Learned : wgpu::UpscalerKind::Temporal);
++        } else if (denoise) {
++            // The feature is only there with a denoiser.
++            EXPECT_EQ(kind, wgpu::UpscalerKind::Learned);
++        } else {
++            EXPECT_NE(kind, wgpu::UpscalerKind::Undefined);
++        }
++        RecordProperty(denoise ? "denoise" : "upscale", static_cast<int>(kind));
++
++        // It stays the same after the upscaler is destroyed.
++        upscaler.Destroy();
++        EXPECT_EQ(kind, upscaler.GetKind());
++
++        desc.outputSize = {1, 1};
++        ASSERT_DEVICE_ERROR(upscaler = device.CreateUpscaler(&desc));
++        EXPECT_EQ(GetKind(upscaler), wgpu::UpscalerKind::Undefined);
++    }
++}
++
+ // Creation works for various ratios, and not outside of them.
+ TEST_P(UpscaleTests, CreationSizes) {
+     for (bool denoise : {false, true}) {
+@@ -455,7 +521,8 @@ TEST_P(UpscaleTests, Formats) {
+         }
+         // The denoiser is a neural network that is about 0.02 off even for a flat image. The
+         // largest step of the output formats is 1 / 64, for the blue of RG11B10Ufloat.
+-        const float tolerance = denoise ? 0.02f + 1.0f / 64.0f : 0.005f;
++        constexpr float kLargestStep = 1.0f / 64.0f;
++        const float tolerance = denoise ? 0.02f + kLargestStep : GetFlatTolerance(false);
+         auto Test = [&](const char* what, std::function<void(wgpu::UpscalerDescriptor*)> change) {
+             wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
+             change(&desc);
+@@ -467,7 +534,9 @@ TEST_P(UpscaleTests, Formats) {
+                     encoder.Upscale(upscaler, &inputs);
+                 }
+             });
+-            ExpectUniform(Read(inputs.output), kExpected, tolerance,
++            const bool isCoarse = desc.outputFormat == Format::RG11B10Ufloat;
++            ExpectUniform(Read(inputs.output), kExpected,
++                          isCoarse ? std::max(tolerance, kLargestStep) : tolerance,
+                           std::string(denoise ? "denoise " : "upscale ") + what);
+         };
+ 
+@@ -493,6 +562,12 @@ TEST_P(UpscaleTests, Formats) {
+         Test("reactive", [](auto* d) { d->reactiveMaskFormat = Format::R8Unorm; });
+         Test("reactive", [](auto* d) { d->reactiveMaskFormat = Format::R16Float; });
+         Test("autoExposure", [](auto* d) { d->autoExposure = true; });
++        for (wgpu::UpscaleQuality quality :
++             {wgpu::UpscaleQuality::NativeAA, wgpu::UpscaleQuality::Quality,
++              wgpu::UpscaleQuality::Balanced, wgpu::UpscaleQuality::Performance}) {
++            // Also the ones that aren't made for this ratio.
++            Test("quality", [&](auto* d) { d->quality = quality; });
++        }
+         if (denoise) {
+             for (Format format : {Format::RGBA8Unorm, Format::RGBA16Float, Format::RG11B10Ufloat,
+                                   Format::RGB10A2Unorm}) {
+@@ -631,6 +706,9 @@ TEST_P(UpscaleTests, JitterAndMotionDirection) {
+                 // The denoiser removes details that aren't in the guides: give the color as albedo.
+                 desc.diffuseAlbedoFormat = desc.colorFormat;
+             }
++            if (IsSpatial(device.CreateUpscaler(&desc))) {
++                continue;
++            }
+             std::array<double, kSigns.size()> errors;
+             for (size_t i = 0; i < kSigns.size(); ++i) {
+                 wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
+@@ -716,11 +794,11 @@ TEST_P(UpscaleTests, Reset) {
+         const wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
+         wgpu::UpscaleInputs inputs = MakeInputs(desc);
+ 
+-        auto Run = [&](bool withPast, bool reset) {
++        auto Run = [&](const char* past, bool reset) {
+             wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
+             Submit([&](auto encoder) {
+-                if (withPast) {
+-                    EncodeFill(encoder, inputs.color, "vec4f(1.0, 0.0, 0.0, 1.0)");
++                if (past != nullptr) {
++                    EncodeFill(encoder, inputs.color, past);
+                     encoder.Upscale(upscaler, &inputs);
+                     encoder.Upscale(upscaler, &inputs);
+                 }
+@@ -732,10 +810,23 @@ TEST_P(UpscaleTests, Reset) {
+             return Read(inputs.output);
+         };
+ 
+-        const Pixels fresh = Run(false, false);
+-        EXPECT_EQ(fresh, Run(false, true)) << "first use is a reset " << denoise;
+-        EXPECT_EQ(fresh, Run(true, true)) << "explicit reset " << denoise;
+-        EXPECT_NE(fresh, Run(true, false)) << "history is used " << denoise;
++        constexpr char kRed[] = "vec4f(1.0, 0.0, 0.0, 1.0)";
++        constexpr char kGreen[] = "vec4f(0.0, 9.0, 0.0, 1.0)";
++        const Pixels fresh = Run(nullptr, false);
++        EXPECT_EQ(fresh, Run(nullptr, true)) << "first use is a reset " << denoise;
++        const Pixels reset = Run(kRed, true);
++        // DLSS leaves 0.0002 of 0.6.
++        EXPECT_LE(Worst(reset, Run(kGreen, true)), IsD3D12() ? 0.001f : 0.0f)
++            << "nothing is left of the past " << denoise;
++        if (!IsD3D12()) {
++            // NGX counts the frames also over a reset, which changes the image a little.
++            EXPECT_EQ(fresh, reset) << "explicit reset " << denoise;
++        }
++        if (IsSpatial(device.CreateUpscaler(&desc))) {
++            EXPECT_EQ(fresh, Run(kRed, false)) << "there is no history " << denoise;
++        } else {
++            EXPECT_NE(Run(kGreen, false), Run(kRed, false)) << "history is used " << denoise;
++        }
+     }
+ }
+ 
+@@ -758,7 +849,7 @@ TEST_P(UpscaleTests, DynamicInputSize) {
+                            std::to_string(size.height) + ".0)");
+             encoder.Upscale(upscaler, &inputs);
+         });
+-        ExpectUniform(Read(inputs.output), {0.25f, 0.5f, 0.75f}, 0.005f,
++        ExpectUniform(Read(inputs.output), {0.25f, 0.5f, 0.75f}, GetFlatTolerance(false),
+                       "input width " + std::to_string(size.width));
+     }
+ 
+@@ -768,6 +859,51 @@ TEST_P(UpscaleTests, DynamicInputSize) {
+     ASSERT_DEVICE_ERROR(encoder.Finish());
+ }
+ 
++// The images do not depend on what the upscalers of a device that is gone have seen. Those can be the
++// ones of another page.
++TEST_P(UpscaleTests, NothingFromOtherDevices) {
++    wgpu::Device mainDevice = device;
++    wgpu::Queue mainQueue = queue;
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        const wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++        auto Run = [&](const char* color, uint32_t frames) {
++            wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++            wgpu::UpscaleInputs inputs = MakeInputs(desc);
++            Submit([&](auto encoder) {
++                EncodeFill(encoder, inputs.color, color);
++                for (uint32_t i = 0; i < frames; ++i) {
++                    encoder.Upscale(upscaler, &inputs);
++                }
++            });
++            return Read(inputs.output);
++        };
++
++        std::array<Pixels, 2> expected;
++        for (const char* other : {"vec4f(900.0, 0.0, 0.0, 1.0)", "vec4f(0.0, 9.0, 0.0, 1.0)",
++                                  "vec4f(fract(p.x * 0.37) * 50.0, p.y, 3.0, 1.0)", kPattern}) {
++            device = CreateDevice();
++            queue = device.GetQueue();
++            for (uint32_t i = 0; i < expected.size(); ++i) {
++                const Pixels pixels = Run(kPattern, 2 + i);
++                if (expected[i].empty()) {
++                    expected[i] = pixels;
++                }
++                EXPECT_EQ(0.0f, Worst(expected[i], pixels))
++                    << "denoise " << denoise << " frames " << 2 + i << " before " << other;
++            }
++            for (uint32_t i = 0; i < 3; ++i) {
++                Run(other, 5);
++            }
++            device.Destroy();
++        }
++    }
++    device = mainDevice;
++    queue = mainQueue;
++}
++
+ // Usages that let the backend write to the output without a copy don't change the result.
+ TEST_P(UpscaleTests, OutputUsages) {
+     for (bool denoise : {false, true}) {
+@@ -784,7 +920,8 @@ TEST_P(UpscaleTests, OutputUsages) {
+             });
+             return Read(inputs.output);
+         };
+-        EXPECT_EQ(Run(kOutputUsage), Run(kOutputUsage | wgpu::TextureUsage::RenderAttachment));
++        const Pixels expected = Run(kOutputUsage);
++        EXPECT_EQ(0.0f, Worst(expected, Run(kOutputUsage | wgpu::TextureUsage::RenderAttachment)));
+     }
+ }
+ 
+@@ -797,7 +934,7 @@ TEST_P(UpscaleTests, LazyClear) {
+     const wgpu::Texture color = inputs.color;
+     inputs.color = MakeTexture(desc.colorFormat, kInputSize, kInputUsage);
+     Submit([&](auto encoder) { encoder.Upscale(upscaler, &inputs); });
+-    ExpectUniform(Read(inputs.output), {0, 0, 0}, 0.0f, "color never written");
++    ExpectUniform(Read(inputs.output), {0, 0, 0}, 1e-6f, "color never written");
+ 
+     inputs.color = color;
+     inputs.reset = true;
+@@ -852,7 +989,575 @@ TEST_P(UpscaleTests, DeviceLoss) {
+     upscaler.Destroy();
+ }
+ 
+-DAWN_INSTANTIATE_TEST(UpscaleTests, D3D12Backend(), MetalBackend());
++// Upscaling changes the bindings of the command list, and that must not be visible in the passes
++// around it.
++TEST_P(UpscaleTests, PassesAroundUpscale) {
++    wgpu::ShaderModule module = utils::CreateShaderModule(device, R"(
++        @group(0) @binding(0) var t : texture_2d<f32>;
++        @group(0) @binding(1) var s : sampler;
++        @group(1) @binding(0) var<uniform> add : vec4f;
++        @group(1) @binding(1) var<storage, read_write> result : array<vec4f>;
++
++        @compute @workgroup_size(1) fn cs() {
++            let i = u32(add.w);
++            result[i] = result[i] + vec4f(textureSampleLevel(t, s, vec2f(0.5), 0).rgb + add.rgb, 1);
++        }
++
++        @vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4f {
++            return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
++        }
++        @fragment fn fs() -> @location(0) vec4f {
++            return vec4f(textureSampleLevel(t, s, vec2f(0.5), 0).rgb + add.rgb, 1);
++        }
++    )");
++    constexpr wgpu::ShaderStage kStages = wgpu::ShaderStage::Compute | wgpu::ShaderStage::Fragment;
++    wgpu::BindGroupLayout textureLayout = utils::MakeBindGroupLayout(
++        device, {{0, kStages, wgpu::TextureSampleType::Float},
++                 {1, kStages, wgpu::SamplerBindingType::Filtering}});
++    wgpu::BindGroupLayout bufferLayout = utils::MakeBindGroupLayout(
++        device, {{0, kStages, wgpu::BufferBindingType::Uniform, true},
++                 {1, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage}});
++    wgpu::PipelineLayout layout =
++        utils::MakePipelineLayout(device, {textureLayout, bufferLayout});
++
++    wgpu::ComputePipelineDescriptor computeDesc;
++    computeDesc.layout = layout;
++    computeDesc.compute.module = module;
++    wgpu::ComputePipeline computePipeline = device.CreateComputePipeline(&computeDesc);
++    utils::ComboRenderPipelineDescriptor renderDesc;
++    renderDesc.layout = layout;
++    renderDesc.vertex.module = module;
++    renderDesc.cFragment.module = module;
++    renderDesc.cTargets[0].format = wgpu::TextureFormat::RGBA16Float;
++    wgpu::RenderPipeline renderPipeline = device.CreateRenderPipeline(&renderDesc);
++
++    std::array<float, 128> uniforms = {};
++    uniforms[0] = 1.0f;   // Offset 0: red + 1, slot 0.
++    uniforms[65] = 2.0f;  // Offset 256: green + 2, slot 1.
++    uniforms[67] = 1.0f;
++    wgpu::Buffer uniform = utils::CreateBufferFromData(
++        device, uniforms.data(), sizeof(uniforms), wgpu::BufferUsage::Uniform);
++    wgpu::SamplerDescriptor samplerDesc;
++    samplerDesc.magFilter = wgpu::FilterMode::Linear;
++    wgpu::Sampler sampler = device.CreateSampler(&samplerDesc);
++
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++        wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++        wgpu::UpscaleInputs inputs = MakeInputs(desc);
++        wgpu::Texture flat = MakeTexture(wgpu::TextureFormat::RGBA16Float, {8, 8}, kInputUsage);
++        wgpu::Texture target = MakeTexture(wgpu::TextureFormat::RGBA16Float, {4, 4}, kInputUsage);
++        wgpu::BufferDescriptor bufferDesc;
++        bufferDesc.size = 32;
++        bufferDesc.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
++        wgpu::Buffer result = device.CreateBuffer(&bufferDesc);
++        wgpu::BindGroup textureGroup = utils::MakeBindGroup(
++            device, textureLayout, {{0, flat.CreateView()}, {1, sampler}});
++        wgpu::BindGroup bufferGroup =
++            utils::MakeBindGroup(device, bufferLayout, {{0, uniform, 0, 16}, {1, result}});
++
++        Submit([&](wgpu::CommandEncoder encoder) {
++            EncodeFill(encoder, flat, "vec4f(0.25, 0.5, 0.75, 1.0)");
++            // Six uses, below the limit of a submit.
++            for (uint32_t i = 0; i < 3; ++i) {
++                const uint32_t offset = (i % 2) * 256;
++                wgpu::ComputePassEncoder compute = encoder.BeginComputePass();
++                compute.SetPipeline(computePipeline);
++                compute.SetBindGroup(0, textureGroup);
++                compute.SetBindGroup(1, bufferGroup, 1, &offset);
++                compute.DispatchWorkgroups(1);
++                compute.End();
++                encoder.Upscale(upscaler, &inputs);
++
++                utils::ComboRenderPassDescriptor passDesc({target.CreateView()});
++                wgpu::RenderPassEncoder render = encoder.BeginRenderPass(&passDesc);
++                render.SetPipeline(renderPipeline);
++                render.SetBindGroup(0, textureGroup);
++                render.SetBindGroup(1, bufferGroup, 1, &offset);
++                render.Draw(3);
++                render.End();
++                encoder.Upscale(upscaler, &inputs);
++            }
++        });
++
++        const std::array<float, 8> kExpected = {2 * 1.25f, 2 * 0.5f, 2 * 0.75f, 2,
++                                                0.25f,     2.5f,     0.75f,     1};
++        EXPECT_BUFFER_FLOAT_RANGE_EQ(kExpected.data(), result, 0, 8);
++        ExpectUniform(Read(target), {1.25f, 0.5f, 0.75f}, 0.0f, "render pass after upscale");
++    }
++}
++
++// Uses that the GPU hasn't finished don't affect each other.
++TEST_P(UpscaleTests, ManyFramesInFlight) {
++    constexpr uint32_t kSubmits = 24;
++    constexpr uint32_t kUses = 8;
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++        auto Run = [&](bool wait) {
++            wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++            wgpu::UpscaleInputs inputs = MakeInputs(desc);
++            for (uint32_t i = 0; i < kSubmits; ++i) {
++                Submit([&](auto encoder) {
++                    for (uint32_t j = 0; j < kUses; ++j) {
++                        const uint32_t frame = i * kUses + j;
++                        inputs.jitterX = static_cast<float>(frame % 7) / 7.0f - 0.4f;
++                        inputs.jitterY = static_cast<float>(frame % 5) / 5.0f - 0.4f;
++                        encoder.Upscale(upscaler, &inputs);
++                    }
++                });
++                if (wait) {
++                    WaitForAllOperations();
++                }
++            }
++            return Read(inputs.output);
++        };
++        EXPECT_EQ(Run(true), Run(false)) << "denoise " << denoise;
++    }
++}
++
++// The motion scale converts any unit to input pixels.
++TEST_P(UpscaleTests, MotionScale) {
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++        auto Run = [&](float divX, float divY, float scaleX, float scaleY) {
++            wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++            wgpu::UpscaleInputs inputs = MakeInputs(desc);
++            Submit([&](wgpu::CommandEncoder encoder) {
++                EncodeFill(encoder, inputs.motion,
++                           absl::StrFormat("vec4f(%f, %f, 0, 0)", -1.5f / divX, -0.75f / divY));
++            });
++            inputs.motionScaleX = scaleX;
++            inputs.motionScaleY = scaleY;
++            for (uint32_t i = 0; i < 6; ++i) {
++                Submit([&](wgpu::CommandEncoder encoder) {
++                    EncodeFill(encoder, inputs.color,
++                               absl::StrFormat("vec4f(0.5 + 0.4 * sin((p.x - %f) * 0.9), 0.5 + 0.4 "
++                                               "* sin((p.y - %f) * 0.7), 0.5, 1.0)",
++                                               1.5f * i, 0.75f * i));
++                    encoder.Upscale(upscaler, &inputs);
++                });
++            }
++            return Read(inputs.output);
++        };
++        auto Difference = [](const Pixels& a, const Pixels& b) {
++            float worst = 0.0f;
++            for (size_t i = 0; i < a.size(); ++i) {
++                worst = std::max({worst, std::abs(a[i][0] - b[i][0]), std::abs(a[i][1] - b[i][1])});
++            }
++            return worst;
++        };
++        const Pixels expected = Run(1, 1, 1, 1);
++        EXPECT_LE(Difference(expected, Run(8, 4, 8, 4)), 0.002f) << "denoise " << denoise;
++        EXPECT_LE(Difference(expected, Run(-2, 1, -2, 1)), 0.002f) << "denoise " << denoise;
++        if (!IsSpatial(device.CreateUpscaler(&desc))) {
++            EXPECT_GE(Difference(expected, Run(1, 1, 0, 0)), 0.02f) << "denoise " << denoise;
++        }
++    }
++}
++
++// The reactive mask makes the current frame count more.
++TEST_P(UpscaleTests, ReactiveMask) {
++    wgpu::UpscalerDescriptor desc = MakeDescriptor(false);
++    desc.reactiveMaskFormat = wgpu::TextureFormat::R8Unorm;
++    DAWN_TEST_UNSUPPORTED_IF(IsSpatial(device.CreateUpscaler(&desc)));
++
++    auto Run = [&](const char* mask) {
++        desc.reactiveMaskFormat =
++            mask != nullptr ? wgpu::TextureFormat::R8Unorm : wgpu::TextureFormat::Undefined;
++        wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++        wgpu::UpscaleInputs inputs = MakeInputs(desc);
++        Submit([&](wgpu::CommandEncoder encoder) {
++            if (mask != nullptr) {
++                EncodeFill(encoder, inputs.reactiveMask, mask);
++            }
++            for (const char* offset : {"0.0", "2.0", "4.0", "6.0"}) {
++                EncodeFill(encoder, inputs.color,
++                           absl::StrFormat("vec4f(0.5 + 0.4 * sin((p.x + %s) * 0.9))", offset));
++                encoder.Upscale(upscaler, &inputs);
++            }
++        });
++        return Read(inputs.output);
++    };
++    const Pixels none = Run("vec4f(0.0)");
++    const Pixels half = Run("vec4f(select(0.0, 1.0, p.x > 48.0))");
++    if (IsD3D12()) {
++        EXPECT_EQ(none, Run(nullptr)) << "a mask of zero changes nothing";
++    }
++    // Only the part with the mask is different.
++    double left = 0.0;
++    double right = 0.0;
++    for (uint32_t y = 0; y < kOutputSize.height; ++y) {
++        for (uint32_t x = 0; x < kOutputSize.width; ++x) {
++            const size_t i = y * kOutputSize.width + x;
++            const double error = std::abs(none[i][0] - half[i][0]);
++            left += x < kOutputSize.width / 2 - 16 ? error : 0.0;
++            right += x >= kOutputSize.width / 2 + 16 ? error : 0.0;
++        }
++    }
++    EXPECT_GT(right, 4.0 * left);
++    EXPECT_GT(right, 1.0);
++}
++
++// Textures that can be viewed with another format can be a special case in the backend.
++TEST_P(UpscaleTests, ViewFormats) {
++    wgpu::UpscalerDescriptor desc = MakeDescriptor(false);
++    desc.hdr = false;
++    desc.colorFormat = wgpu::TextureFormat::RGBA8Unorm;
++    desc.outputFormat = wgpu::TextureFormat::RGBA8Unorm;
++
++    auto Run = [&](bool viewFormats) {
++        wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++        wgpu::UpscaleInputs inputs = MakeInputs(desc);
++        if (viewFormats) {
++            const wgpu::TextureFormat srgb = wgpu::TextureFormat::RGBA8UnormSrgb;
++            wgpu::TextureDescriptor textureDesc;
++            textureDesc.format = wgpu::TextureFormat::RGBA8Unorm;
++            textureDesc.viewFormatCount = 1;
++            textureDesc.viewFormats = &srgb;
++            textureDesc.size = {desc.maxInputSize.width, desc.maxInputSize.height};
++            textureDesc.usage = kInputUsage;
++            inputs.color = device.CreateTexture(&textureDesc);
++            textureDesc.size = {desc.outputSize.width, desc.outputSize.height};
++            textureDesc.usage = kOutputUsage;
++            inputs.output = device.CreateTexture(&textureDesc);
++        }
++        for (uint32_t i = 0; i < 3; ++i) {
++            Submit([&](auto encoder) {
++                EncodeFill(encoder, inputs.color, kPattern);
++                inputs.jitterX = 0.2f * i;
++                encoder.Upscale(upscaler, &inputs);
++            });
++        }
++        return Read(inputs.output);
++    };
++    EXPECT_EQ(Run(false), Run(true));
++}
++
++// No number that is not finite is accepted, and the ones that are finite do no harm.
++TEST_P(UpscaleTests, ExtremeNumbers) {
++    constexpr float kMax = std::numeric_limits<float>::max();
++    constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
++    constexpr float kInfinity = std::numeric_limits<float>::infinity();
++    using Field = float wgpu::UpscaleInputs::*;
++    const std::array<Field, 9> kFields = {
++        &wgpu::UpscaleInputs::jitterX,      &wgpu::UpscaleInputs::jitterY,
++        &wgpu::UpscaleInputs::motionScaleX, &wgpu::UpscaleInputs::motionScaleY,
++        &wgpu::UpscaleInputs::preExposure,  &wgpu::UpscaleInputs::frameTimeMs,
++        &wgpu::UpscaleInputs::cameraNear,   &wgpu::UpscaleInputs::cameraFar,
++        &wgpu::UpscaleInputs::cameraFovY};
++
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++        wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++        const wgpu::UpscaleInputs valid = MakeInputs(desc);
++        auto Encode = [&](const wgpu::UpscaleInputs& inputs) {
++            wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++            encoder.Upscale(upscaler, &inputs);
++            return encoder.Finish();
++        };
++
++        for (float bad : {kNaN, kInfinity, -kInfinity}) {
++            for (Field field : kFields) {
++                wgpu::UpscaleInputs inputs = valid;
++                inputs.*field = bad;
++                ASSERT_DEVICE_ERROR(Encode(inputs));
++            }
++            for (size_t i = 0; i < 16; ++i) {
++                std::array<float, 16> matrix = kIdentity;
++                matrix[i] = bad;
++                wgpu::UpscaleInputs inputs = valid;
++                inputs.worldToView = matrix.data();
++                ASSERT_DEVICE_ERROR(Encode(inputs));
++                inputs = valid;
++                inputs.viewToClip = matrix.data();
++                ASSERT_DEVICE_ERROR(Encode(inputs));
++            }
++        }
++
++        std::vector<wgpu::UpscaleInputs> extreme;
++        auto Add = [&](std::function<void(wgpu::UpscaleInputs*)> change) {
++            extreme.push_back(valid);
++            change(&extreme.back());
++        };
++        std::array<float, 16> zero = {};
++        std::array<float, 16> huge;
++        huge.fill(kMax);
++        for (float value : {kMax, -kMax, 1e-45f, 0.0f}) {
++            Add([&](auto* i) { i->motionScaleX = i->motionScaleY = value; });
++            Add([&](auto* i) { i->cameraNear = i->cameraFar = i->cameraFovY = value; });
++            if (value > 0.0f) {
++                Add([&](auto* i) { i->preExposure = value; });
++                Add([&](auto* i) { i->frameTimeMs = value; });
++            }
++        }
++        for (float value : {-0.5f, 0.5f}) {
++            Add([&](auto* i) { i->jitterX = i->jitterY = value; });
++        }
++        Add([&](auto* i) { i->worldToView = i->viewToClip = zero.data(); });
++        Add([&](auto* i) { i->worldToView = i->viewToClip = huge.data(); });
++        for (const wgpu::UpscaleInputs& inputs : extreme) {
++            wgpu::CommandBuffer commands = Encode(inputs);
++            queue.Submit(1, &commands);
++        }
++
++        // The textures can contain anything.
++        wgpu::UpscaleInputs inputs = valid;
++        inputs.color = MakeTexture(desc.colorFormat, desc.maxInputSize, kInputUsage);
++        inputs.depth = MakeTexture(desc.depthFormat, desc.maxInputSize, kInputUsage);
++        inputs.motion = MakeTexture(desc.motionFormat, desc.maxInputSize, kInputUsage);
++        Submit([&](auto encoder) {
++            const std::string notFinite = "vec4f(log(p.x - 40.0), p.y / (p.x - 20.5), 6e4, -6e4)";
++            EncodeFill(encoder, inputs.color, notFinite);
++            EncodeFill(encoder, inputs.depth, notFinite);
++            EncodeFill(encoder, inputs.motion, notFinite);
++            for (uint32_t i = 0; i < 4; ++i) {
++                encoder.Upscale(upscaler, &inputs);
++            }
++        });
++
++        // And `reset` gives a good image after all of that.
++        wgpu::UpscaleInputs last = valid;
++        last.reset = true;
++        Submit([&](auto encoder) {
++            EncodeFill(encoder, last.color, "vec4f(0.25, 0.5, 0.75, 1.0)");
++            encoder.Upscale(upscaler, &last);
++        });
++        ExpectUniform(Read(last.output), {0.25f, 0.5f, 0.75f}, GetFlatTolerance(denoise),
++                      "after reset");
++    }
++}
++
++// All the sizes that are valid can be used, also the ones that the upscaler of the platform cannot
++// do.
++TEST_P(UpscaleTests, SizesAtTheLimits) {
++    const uint32_t max = GetSupportedLimits().maxTextureDimension2D;
++    struct Sizes {
++        wgpu::Extent2D input;
++        wgpu::Extent2D output;
++    };
++    const std::vector<Sizes> kSizes = {
++        {{32, 32}, {32, 32}},           {{11, 11}, {32, 32}},
++        {{33, 47}, {97, 139}},          {{max, 32}, {max, 32}},
++        {{32, max}, {32, max}},         {{(max + 2) / 3, 11}, {max, 32}},
++        {{11, (max + 2) / 3}, {32, max}},
++        // One axis is scaled and the other isn't.
++        {{100, 50}, {100, 150}},        {{50, 100}, {150, 100}},
++    };
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        for (const Sizes& sizes : kSizes) {
++            wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++            desc.maxInputSize = sizes.input;
++            desc.outputSize = sizes.output;
++            wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++            wgpu::UpscaleInputs inputs = MakeInputs(desc);
++            Submit([&](auto encoder) {
++                EncodeFill(encoder, inputs.color, "vec4f(0.25, 0.5, 0.75, 1.0)");
++                encoder.Upscale(upscaler, &inputs);
++                encoder.Upscale(upscaler, &inputs);
++            });
++            // The denoiser of MetalFX is far off for outputs this small, but it has to write them.
++            const float tolerance = denoise && IsMetal() ? 0.75f : GetFlatTolerance(denoise);
++            ExpectUniform(Read(inputs.output), {0.25f, 0.5f, 0.75f}, tolerance,
++                          absl::StrFormat("denoise %d output %u x %u", denoise, sizes.output.width,
++                                          sizes.output.height));
++        }
++    }
++}
++
++// Inputs may be the same texture, the output may not be any of them.
++TEST_P(UpscaleTests, Aliasing) {
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++        desc.maxInputSize = desc.outputSize;
++        desc.motionFormat = wgpu::TextureFormat::RGBA16Float;
++        using Slot = wgpu::Texture wgpu::UpscaleInputs::*;
++        std::vector<Slot> slots = {&wgpu::UpscaleInputs::color, &wgpu::UpscaleInputs::motion};
++        if (denoise) {
++            desc.diffuseAlbedoFormat = desc.specularAlbedoFormat = wgpu::TextureFormat::RGBA16Float;
++            slots.insert(slots.end(), {&wgpu::UpscaleInputs::diffuseAlbedo,
++                                       &wgpu::UpscaleInputs::specularAlbedo,
++                                       &wgpu::UpscaleInputs::normalRoughness});
++        }
++        wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++        wgpu::UpscaleInputs valid = MakeInputs(desc);
++        for (Slot slot : slots) {
++            wgpu::UpscaleInputs inputs = valid;
++            inputs.*slot = inputs.output;
++            wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++            encoder.Upscale(upscaler, &inputs);
++            ASSERT_DEVICE_ERROR(encoder.Finish());
++        }
++        for (Slot slot : slots) {
++            valid.*slot = valid.color;
++        }
++        Submit([&](auto encoder) { encoder.Upscale(upscaler, &valid); });
++    }
++}
++
++// Each texture can be destroyed between the encoding and the submit.
++TEST_P(UpscaleTests, DestroyedTextures) {
++    using Slot = wgpu::Texture wgpu::UpscaleInputs::*;
++    std::vector<Slot> slots = {&wgpu::UpscaleInputs::color, &wgpu::UpscaleInputs::depth,
++                               &wgpu::UpscaleInputs::motion, &wgpu::UpscaleInputs::output,
++                               &wgpu::UpscaleInputs::exposure, &wgpu::UpscaleInputs::reactiveMask};
++    const bool denoise = HasDenoise();
++    if (denoise) {
++        slots.insert(slots.end(), {&wgpu::UpscaleInputs::diffuseAlbedo,
++                                   &wgpu::UpscaleInputs::specularAlbedo,
++                                   &wgpu::UpscaleInputs::normalRoughness,
++                                   &wgpu::UpscaleInputs::specularHitDistance});
++    }
++    wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++    desc.reactiveMaskFormat = wgpu::TextureFormat::R8Unorm;
++    wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++    for (Slot slot : slots) {
++        wgpu::UpscaleInputs inputs = MakeInputs(desc);
++        inputs.exposure = MakeTexture(wgpu::TextureFormat::R16Float, {1, 1}, kInputUsage);
++        Submit([&](auto encoder) {
++            EncodeFill(encoder, inputs.exposure, "vec4f(1.0)");
++            encoder.Upscale(upscaler, &inputs);
++        });
++        wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++        encoder.Upscale(upscaler, &inputs);
++        wgpu::CommandBuffer commands = encoder.Finish();
++        // The GPU may still be using it for the first submit.
++        (inputs.*slot).Destroy();
++        ASSERT_DEVICE_ERROR(queue.Submit(1, &commands));
++    }
++}
++
++// Upscalers can be made and dropped without end, used or not.
++TEST_P(UpscaleTests, CreateAndDrop) {
++    for (bool denoise : {false, true}) {
++        if (denoise && !HasDenoise()) {
++            continue;
++        }
++        wgpu::UpscalerDescriptor desc = MakeDescriptor(denoise);
++        wgpu::Upscaler first = device.CreateUpscaler(&desc);
++        const bool isSpatial = IsSpatial(first);
++        wgpu::UpscaleInputs inputs = MakeInputs(desc);
++        Submit([&](auto encoder) {
++            EncodeFill(encoder, inputs.color, "vec4f(0.25, 0.5, 0.75, 1.0)");
++        });
++        for (uint32_t i = 0; i < 200; ++i) {
++            wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++            if (i % 4 == 0) {
++                Submit([&](auto encoder) { encoder.Upscale(upscaler, &inputs); });
++            }
++            if (i % 3 == 0) {
++                upscaler.Destroy();
++            }
++        }
++        ExpectUniform(Read(inputs.output), {0.25f, 0.5f, 0.75f}, GetFlatTolerance(denoise),
++                      "last one");
++        WaitForAllOperations();
++        // They leave nothing behind that would make the next one worse.
++        EXPECT_EQ(isSpatial, IsSpatial(device.CreateUpscaler(&desc)));
++
++        // Many at the same time.
++        std::vector<wgpu::Upscaler> upscalers;
++        for (uint32_t i = 0; i < 24; ++i) {
++            upscalers.push_back(device.CreateUpscaler(&desc));
++        }
++        Submit([&](auto encoder) {
++            for (wgpu::Upscaler& upscaler : upscalers) {
++                encoder.Upscale(upscaler, &inputs);
++            }
++        });
++        ExpectUniform(Read(inputs.output), {0.25f, 0.5f, 0.75f}, GetFlatTolerance(denoise),
++                      "many at the same time");
++    }
++}
++
++// Objects of another device are refused, and devices don't disturb each other.
++TEST_P(UpscaleTests, OtherDevice) {
++    // The wire client cannot mix devices in this test.
++    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
++
++    wgpu::Device mainDevice = device;
++    wgpu::Queue mainQueue = queue;
++    wgpu::UpscalerDescriptor desc = MakeDescriptor(HasDenoise());
++    wgpu::Upscaler upscaler = device.CreateUpscaler(&desc);
++    wgpu::UpscaleInputs inputs = MakeInputs(desc);
++    Submit([&](auto encoder) { encoder.Upscale(upscaler, &inputs); });
++    const Pixels expected = Read(inputs.output);
++
++    device = CreateDevice();
++    queue = device.GetQueue();
++    wgpu::Upscaler otherUpscaler = device.CreateUpscaler(&desc);
++    wgpu::UpscaleInputs otherInputs = MakeInputs(desc);
++    Submit([&](auto encoder) { encoder.Upscale(otherUpscaler, &otherInputs); });
++    EXPECT_EQ(expected, Read(otherInputs.output));
++
++    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++    encoder.Upscale(upscaler, &otherInputs);
++    ASSERT_DEVICE_ERROR_ON(device, encoder.Finish());
++    wgpu::UpscaleInputs mixed = otherInputs;
++    mixed.motion = inputs.motion;
++    encoder = device.CreateCommandEncoder();
++    encoder.Upscale(otherUpscaler, &mixed);
++    ASSERT_DEVICE_ERROR_ON(device, encoder.Finish());
++
++    // The first device still works after the second one is gone.
++    Submit([&](auto e) { e.Upscale(otherUpscaler, &otherInputs); });
++    device.Destroy();
++    otherUpscaler = nullptr;
++    otherInputs = {};
++    mixed = {};
++    device = mainDevice;
++    queue = mainQueue;
++    Submit([&](auto e) { e.Upscale(upscaler, &inputs); });
++    upscaler = device.CreateUpscaler(&desc);
++    Submit([&](auto e) { e.Upscale(upscaler, &inputs); });
++    EXPECT_EQ(expected, Read(inputs.output));
++}
++
++// The device is lost, or destroyed, while the GPU works on it.
++TEST_P(UpscaleTests, DeviceLossWithWorkInFlight) {
++    wgpu::UpscalerDescriptor desc = MakeDescriptor(HasDenoise());
++    desc.maxInputSize = {1280, 720};
++    desc.outputSize = {2560, 1440};
++    std::vector<wgpu::Upscaler> upscalers;
++    for (uint32_t i = 0; i < 4; ++i) {
++        upscalers.push_back(device.CreateUpscaler(&desc));
++    }
++    wgpu::UpscaleInputs inputs = MakeInputs(desc);
++    for (uint32_t i = 0; i < 8; ++i) {
++        Submit([&](auto encoder) {
++            for (uint32_t j = 0; j < 16; ++j) {
++                encoder.Upscale(upscalers[j % upscalers.size()], &inputs);
++            }
++        });
++    }
++    upscalers.pop_back();
++    LoseDeviceForTesting();
++    upscalers.pop_back();
++    Submit([&](auto encoder) { encoder.Upscale(upscalers[0], &inputs); });
++}
++
++DAWN_INSTANTIATE_TEST(UpscaleTests,
++                      D3D12Backend(),
++                      D3D12Backend({"d3d12_always_use_typeless_formats_for_castable_texture"}),
++                      D3D12Backend({"d3d12_disable_vendor_upscalers"}),
++                      MetalBackend());
+ 
+ // Without the features nothing can be created.
+ class UpscaleNoFeatureTests : public DawnTest {};
+diff --git a/src/dawn/wire/BUILD.gn b/src/dawn/wire/BUILD.gn
+index 72a5e4cb94d280ed1cfaf2de3a3f13d0ea6ddc83..173455c4253ded2fe44d80c142c7134208b570c8 100644
+--- a/src/dawn/wire/BUILD.gn
++++ b/src/dawn/wire/BUILD.gn
+@@ -177,6 +177,8 @@ source_set("client_sources") {
+     "client/Surface.h",
+     "client/Texture.cpp",
+     "client/Texture.h",
++    "client/Upscaler.cpp",
++    "client/Upscaler.h",
+   ]
+ 
+   public_deps = [
+@@ -209,6 +211,7 @@ source_set("server_sources") {
+     "server/ServerQueue.cpp",
+     "server/ServerShaderModule.cpp",
+     "server/ServerSurface.cpp",
++    "server/ServerUpscaler.cpp",
+   ]
+ 
+   if (is_win) {
+diff --git a/src/dawn/wire/CMakeLists.txt b/src/dawn/wire/CMakeLists.txt
+index b34a2c49eeeb31fa38023e9727d8f99f83d5d960..940ac33e2e0b08e531412104989e072501619f70 100644
+--- a/src/dawn/wire/CMakeLists.txt
++++ b/src/dawn/wire/CMakeLists.txt
+@@ -62,6 +62,7 @@ set(private_headers
+     "client/ShaderModule.h"
+     "client/Surface.h"
+     "client/Texture.h"
++    "client/Upscaler.h"
+     "ObjectHandle.h"
+     "server/ObjectStorage.h"
+     "server/Server.h"
+@@ -94,6 +95,7 @@ set(sources
+     "client/ShaderModule.cpp"
+     "client/Surface.cpp"
+     "client/Texture.cpp"
++    "client/Upscaler.cpp"
+     "ObjectHandle.cpp"
+     "server/Server.cpp"
+     "server/ServerAdapter.cpp"
+@@ -105,6 +107,7 @@ set(sources
+     "server/ServerQueue.cpp"
+     "server/ServerShaderModule.cpp"
+     "server/ServerSurface.cpp"
++    "server/ServerUpscaler.cpp"
+     "SupportedFeatures.cpp"
+     "Wire.cpp"
+     "WireClient.cpp"
+diff --git a/src/dawn/wire/client/ApiObjects.h b/src/dawn/wire/client/ApiObjects.h
+index 6f7f2601c85f0b12a0610d7f647a39af17653b25..1be1a534b854ca18c59e2896f82947dbd9e28b44 100644
+--- a/src/dawn/wire/client/ApiObjects.h
++++ b/src/dawn/wire/client/ApiObjects.h
+@@ -41,5 +41,6 @@
+ #include "src/dawn/wire/client/ShaderModule.h"
+ #include "src/dawn/wire/client/Surface.h"
+ #include "src/dawn/wire/client/Texture.h"
++#include "src/dawn/wire/client/Upscaler.h"
+ 
+ #endif  // SRC_DAWN_WIRE_CLIENT_APIOBJECTS_H_
+diff --git a/src/dawn/wire/client/ClientDoers.cpp b/src/dawn/wire/client/ClientDoers.cpp
+index 3b437bbb34d504e06dc01fa636b3777255472523..b7241553c788fb266b69cb435615d4c04951cd77 100644
+--- a/src/dawn/wire/client/ClientDoers.cpp
++++ b/src/dawn/wire/client/ClientDoers.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include "src/dawn/wire/client/Client.h"
+ #include "src/dawn/wire/client/Device.h"
++#include "src/dawn/wire/client/Upscaler.h"
+ #include "src/utils/assert.h"
+ 
+ namespace dawn::wire::client {
+@@ -65,4 +66,22 @@ WireResult Client::DoDeviceLoggingCallback(Device* device,
+     return WireResult::Success;
+ }
+ 
++WireResult Client::DoUpscalerKindCallback(Upscaler* upscaler, wgpu::UpscalerKind kind) {
++    switch (kind) {
++        case wgpu::UpscalerKind::Undefined:
++        case wgpu::UpscalerKind::Learned:
++        case wgpu::UpscalerKind::Temporal:
++        case wgpu::UpscalerKind::Spatial:
++            break;
++        default:
++            return WireResult::FatalError;
++    }
++    if (upscaler == nullptr) {
++        // The upscaler might have been released so this isn't an error.
++        return WireResult::Success;
++    }
++    upscaler->OnKind(kind);
++    return WireResult::Success;
++}
++
+ }  // namespace dawn::wire::client
+diff --git a/src/dawn/wire/client/Device.cpp b/src/dawn/wire/client/Device.cpp
+index 6f04f4ccbc663053f92c5be38bf4671c58a8254a..ba72c2d91aa807618a214abac0f7cc50dc3e91f2 100644
+--- a/src/dawn/wire/client/Device.cpp
++++ b/src/dawn/wire/client/Device.cpp
+@@ -409,6 +409,10 @@ Texture* Device::APICreateErrorTexture(const TextureDescriptor* descriptor) {
+     return Texture::CreateError(this, descriptor);
+ }
+ 
++Upscaler* Device::APICreateUpscaler(const UpscalerDescriptor* descriptor) {
++    return Upscaler::Create(this, descriptor);
++}
++
+ Adapter* Device::APIGetAdapter() const {
+     Ref<Adapter> adapter = mAdapter;
+     return ReturnToAPI2(std::move(adapter));
+diff --git a/src/dawn/wire/client/Device.h b/src/dawn/wire/client/Device.h
+index dd1f44de6cce8c2d7f89332176a8b4ba997e6e8e..9694ecbc01fa764152fc6666769f96532cda3749 100644
+--- a/src/dawn/wire/client/Device.h
++++ b/src/dawn/wire/client/Device.h
+@@ -90,6 +90,7 @@ class Device final : public RefCountedWithExternalCount<ObjectWithEventsBase> {
+     ShaderModule* APICreateShaderModule(const ShaderModuleDescriptor* descriptor);
+     Texture* APICreateTexture(const TextureDescriptor* descriptor);
+     Texture* APICreateErrorTexture(const TextureDescriptor* descriptor);
++    Upscaler* APICreateUpscaler(const UpscalerDescriptor* descriptor);
+ 
+     wgpu::Status APIGetLimits(Limits* limits) const;
+     Future APIGetLostFuture();
+diff --git a/src/dawn/wire/client/Upscaler.cpp b/src/dawn/wire/client/Upscaler.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e3e3f08da096e0fa29a70f57c4aca6f2deb5a2f
+--- /dev/null
++++ b/src/dawn/wire/client/Upscaler.cpp
+@@ -0,0 +1,72 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "src/dawn/wire/client/Upscaler.h"
++
++#include <utility>
++
++#include "src/dawn/wire/client/Client.h"
++#include "src/dawn/wire/client/Device.h"
++
++namespace dawn::wire::client {
++
++// static
++Upscaler* Upscaler::Create(Device* device, const UpscalerDescriptor* descriptor) {
++    Client* client = device->GetClient();
++    Ref<Upscaler> upscaler = client->Make<Upscaler>();
++
++    DeviceCreateUpscalerCmd cmd;
++    cmd.self = ToAPI(device);
++    cmd.descriptor = ToWireCmd(descriptor);
++    cmd.result = upscaler->GetWireHandle(client);
++    client->SerializeCommand(std::move(cmd));
++
++    // Ask right away, so that applications don't have to wait for it later.
++    UpscalerQueryKindCmd queryCmd;
++    queryCmd.upscalerId = upscaler->GetWireHandle(client).id;
++    client->SerializeCommand(std::move(queryCmd));
++
++    return ReturnToAPI2(std::move(upscaler));
++}
++
++Upscaler::Upscaler(const ObjectBaseParams& params) : ObjectBase(params) {}
++
++Upscaler::~Upscaler() = default;
++
++ObjectType Upscaler::GetObjectType() const {
++    return ObjectType::Upscaler;
++}
++
++wgpu::UpscalerKind Upscaler::APIGetKind() const {
++    return mKind;
++}
++
++void Upscaler::OnKind(wgpu::UpscalerKind kind) {
++    mKind = kind;
++}
++
++}  // namespace dawn::wire::client
+diff --git a/src/dawn/wire/client/Upscaler.h b/src/dawn/wire/client/Upscaler.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7480dfbfb6e3a93faa334f332852fd8be17610ea
+--- /dev/null
++++ b/src/dawn/wire/client/Upscaler.h
+@@ -0,0 +1,62 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef SRC_DAWN_WIRE_CLIENT_UPSCALER_H_
++#define SRC_DAWN_WIRE_CLIENT_UPSCALER_H_
++
++#include <webgpu/webgpu.h>
++
++#include <atomic>
++
++#include "src/dawn/wire/client/ObjectBase.h"
++
++namespace dawn::wire::client {
++
++class Device;
++
++class Upscaler final : public ObjectBase {
++  public:
++    static Upscaler* Create(Device* device, const UpscalerDescriptor* descriptor);
++
++    explicit Upscaler(const ObjectBaseParams& params);
++    ~Upscaler() override;
++
++    ObjectType GetObjectType() const override;
++
++    // Undefined until the server has answered. The answer comes before the one of an error scope
++    // that is popped after the creation.
++    wgpu::UpscalerKind APIGetKind() const;
++
++    void OnKind(wgpu::UpscalerKind kind);
++
++  private:
++    std::atomic<wgpu::UpscalerKind> mKind = wgpu::UpscalerKind::Undefined;
++};
++
++}  // namespace dawn::wire::client
++
++#endif  // SRC_DAWN_WIRE_CLIENT_UPSCALER_H_
+diff --git a/src/dawn/wire/server/ServerUpscaler.cpp b/src/dawn/wire/server/ServerUpscaler.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..80ec33f8da5e16dde4056355e45074b9b128db9d
+--- /dev/null
++++ b/src/dawn/wire/server/ServerUpscaler.cpp
+@@ -0,0 +1,43 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include <utility>
++
++#include "src/dawn/wire/server/Server.h"
++
++namespace dawn::wire::server {
++
++WireResult Server::DoUpscalerQueryKind(Known<WGPUUpscaler> upscaler) {
++    ReturnUpscalerKindCallbackCmd cmd;
++    cmd.upscaler = upscaler.AsHandle();
++    cmd.kind = FromAPI(mProcs->upscalerGetKind(upscaler->handle));
++    SerializeCommand(std::move(cmd));
++    Flush();
++    return WireResult::Success;
++}
++
++}  // namespace dawn::wire::server

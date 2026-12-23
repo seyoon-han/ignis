@@ -1,0 +1,389 @@
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 41badb70101c97a7f46eb7294af2c50482d86a20..bd8520b1bfb1e35cb3091c67fb9beaa41c839674 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -602,6 +602,7 @@
+ #include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_user_profile.h"
+ #include "chrome/browser/ui/webui/util/webui_util_desktop.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/chrome_content_browser_client_isolated_web_apps_part.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_error_page.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
+ #include "chrome/browser/web_applications/locks/app_lock.h"
+@@ -3319,6 +3320,10 @@ void ChromeContentBrowserClient::AppendExtraCommandLineSwitches(
+         !command_line->HasSwitch(switches::kDisableBreakpad)) {
+       command_line->AppendSwitch(switches::kDisableBreakpad);
+     }
++#if !BUILDFLAG(IS_ANDROID)
++    web_app::MaybeUseStrongGpuForIgnisGame(
++        browser_command_line, g_browser_process->local_state(), command_line);
++#endif
+   }
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index d5faf4d16f086adb9a15730eb7feab879fc3d433..d0b7f177417ffa0e15ec3ecb9fdb4c4121be24a1 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -344,6 +344,7 @@
+ #include "components/headless/policy/headless_mode_prefs.h"  // nogncheck crbug.com/40147906
+ #include "components/live_caption/live_caption_controller.h"
+ #include "components/live_caption/live_translate_controller.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h"
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
+ #if !BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_DESKTOP_ANDROID)  // nocheck
+@@ -2095,6 +2096,7 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
+ #if !BUILDFLAG(IS_ANDROID)
+   registry->RegisterStringPref(prefs::kNonMilestoneUpdateToastVersion, "");
+   registry->RegisterBooleanPref(prefs::kSilentPrintingEnabled, false);
++  web_app::RegisterIgnisStrongGpuLocalStatePrefs(registry);
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
+   registry->RegisterListPref(
+diff --git a/chrome/browser/web_applications/BUILD.gn b/chrome/browser/web_applications/BUILD.gn
+index d6b12749b4da9a187366f3542832fac6cb869f44..3da9bdf345b4c52d2f684cf78cf7be8c2a81892a 100644
+--- a/chrome/browser/web_applications/BUILD.gn
++++ b/chrome/browser/web_applications/BUILD.gn
+@@ -142,6 +142,8 @@ source_set("web_applications") {
+     "isolated_web_apps/isolated_web_app_trust_checker.h",
+     "isolated_web_apps/isolated_web_app_user_installed_manager.cc",
+     "isolated_web_apps/isolated_web_app_user_installed_manager.h",
++    "isolated_web_apps/ignis_strong_gpu.cc",
++    "isolated_web_apps/ignis_strong_gpu.h",
+     "isolated_web_apps/jobs/prepare_install_info_job.cc",
+     "isolated_web_apps/jobs/prepare_install_info_job.h",
+     "isolated_web_apps/policy/isolated_web_app_installer.cc",
+@@ -600,6 +602,7 @@ source_set("web_applications") {
+     "//components/webapps/services/web_app_origin_association:lib",
+     "//content/browser/background_fetch:background_fetch_proto",
+     "//content/public/browser",
++    "//gpu/config",
+     "//mojo/core/embedder",
+     "//mojo/core/embedder:features",
+     "//mojo/public/cpp/bindings",
+@@ -1005,6 +1008,7 @@ source_set("web_applications_unit_tests") {
+     "isolated_web_apps/install/isolated_web_app_dev_install_manager_unittest.cc",
+     "isolated_web_apps/install/isolated_web_app_install_source_unittest.cc",
+     "isolated_web_apps/install/non_installed_bundle_inspection_context_unittest.cc",
++    "isolated_web_apps/ignis_strong_gpu_unittest.cc",
+     "isolated_web_apps/isolated_web_app_features_unittest.cc",
+     "isolated_web_apps/isolated_web_app_metrics_helper_unittest.cc",
+     "isolated_web_apps/isolated_web_app_throttle_unittest.cc",
+@@ -1173,6 +1177,7 @@ source_set("web_applications_unit_tests") {
+     "//content/public/browser",
+     "//content/public/common",
+     "//content/test:test_support",
++    "//gpu/config",
+     "//net:test_support",
+     "//services/data_decoder/public/cpp:test_support",
+     "//services/metrics/public/cpp:ukm_builders",
+diff --git a/chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.cc b/chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.cc
+index cd641c317751b6b0713cb8625caff5fad461db40..a2a7af2161d22eeba534387e33a88b4959ed94ec 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.cc
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/web_applications/callback_utils.h"
+ #include "chrome/browser/web_applications/commands/command_metrics.h"
+ #include "chrome/browser/web_applications/commands/web_app_command.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/install/isolated_web_app_install_source.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/install/non_installed_bundle_inspection_context.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/jobs/prepare_install_info_job.h"
+@@ -433,6 +434,7 @@ void InstallIsolatedWebAppCommand::OnFinalizeInstall(
+     webapps::InstallResultCode install_result_code) {
+   install_job_.reset();
+   if (install_result_code == webapps::InstallResultCode::kSuccessNewInstall) {
++    RememberIgnisGameApp(&profile(), url_info_.app_id());
+     ReportSuccess(attempted_version);
+   } else {
+     ReportFailure(
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.cc b/chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..28fb6885831adef4b8df9ceae1aef12d12f71263
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.cc
+@@ -0,0 +1,99 @@
++// Copyright 2026 The Ignis Authors
++
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h"
++
++#include <string>
++
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/common/chrome_switches.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "gpu/config/gpu_driver_bug_workaround_type.h"
++#include "gpu/config/gpu_switches.h"
++
++namespace web_app {
++
++namespace {
++
++// Dictionary from app id to a dictionary whose keys are the directories of the
++// profiles that have the app.
++constexpr char kIgnisGameAppsPref[] = "ignis.game_apps";
++
++// kIgnisInstallGameSwitch of ignis_game_install.h, which is a layer above, and
++// the switch that opens a packaged game (components/ignis/lockdown).
++constexpr char kInstallGameSwitch[] = "ignis-install-game";
++constexpr char kPackagedGameSwitch[] = "ignis-app";
++
++bool WasStartedForGame(const base::CommandLine& command_line,
++                       const PrefService* local_state) {
++  if (command_line.HasSwitch(kInstallGameSwitch) ||
++      command_line.HasSwitch(kPackagedGameSwitch)) {
++    return true;
++  }
++  // The same switch starts every other installed web app. Those stay on the
++  // card that saves the battery.
++  return local_state &&
++         local_state->GetDict(kIgnisGameAppsPref)
++             .contains(command_line.GetSwitchValueASCII(switches::kAppId));
++}
++
++}  // namespace
++
++void RegisterIgnisStrongGpuLocalStatePrefs(PrefRegistrySimple* registry) {
++  registry->RegisterDictionaryPref(kIgnisGameAppsPref);
++}
++
++void RememberIgnisGameApp(Profile* profile, const webapps::AppId& app_id) {
++  PrefService* local_state = g_browser_process->local_state();
++  if (!local_state || profile->IsOffTheRecord()) {
++    return;
++  }
++  ScopedDictPrefUpdate(local_state, kIgnisGameAppsPref)
++      ->EnsureDict(app_id)
++      ->Set(profile->GetBaseName().AsUTF8Unsafe(), true);
++}
++
++void ForgetIgnisGameApp(Profile* profile, const webapps::AppId& app_id) {
++  PrefService* local_state = g_browser_process->local_state();
++  if (!local_state || profile->IsOffTheRecord() ||
++      !local_state->GetDict(kIgnisGameAppsPref).contains(app_id)) {
++    return;
++  }
++  ScopedDictPrefUpdate update(local_state, kIgnisGameAppsPref);
++  base::DictValue* profiles = update->EnsureDict(app_id);
++  profiles->Remove(profile->GetBaseName().AsUTF8Unsafe());
++  if (profiles->empty()) {
++    update->Remove(app_id);
++  }
++}
++
++void MaybeUseStrongGpuForIgnisGame(
++    const base::CommandLine& browser_command_line,
++    const PrefService* local_state,
++    base::CommandLine* gpu_command_line) {
++  const std::string strong =
++      gpu::GpuDriverBugWorkaroundTypeToString(gpu::FORCE_HIGH_PERFORMANCE_GPU);
++  const std::string weak =
++      gpu::GpuDriverBugWorkaroundTypeToString(gpu::FORCE_LOW_POWER_GPU);
++  // "0" takes a choice back. For the strong card that is a choice as well.
++  const bool user_chose = gpu_command_line->HasSwitch(strong) ||
++                          (gpu_command_line->HasSwitch(weak) &&
++                           gpu_command_line->GetSwitchValueASCII(weak) != "0");
++  // The strong card may be the one that does not work, and a GPU process that
++  // keeps crashing costs the browser its graphics acceleration altogether.
++  const std::string crash_count =
++      gpu_command_line->GetSwitchValueASCII(switches::kGpuRecentCrashCount);
++  if (!crash_count.empty() && crash_count != "0") {
++    return;
++  }
++  if (!user_chose && WasStartedForGame(browser_command_line, local_state)) {
++    gpu_command_line->AppendSwitch(strong);
++  }
++}
++
++}  // namespace web_app
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h b/chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..806d276cc5c2ae62a3f0e3996123b6e39ba34d99
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h
+@@ -0,0 +1,42 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CHROME_BROWSER_WEB_APPLICATIONS_ISOLATED_WEB_APPS_IGNIS_STRONG_GPU_H_
++#define CHROME_BROWSER_WEB_APPLICATIONS_ISOLATED_WEB_APPS_IGNIS_STRONG_GPU_H_
++
++#include "components/webapps/common/web_app_id.h"
++
++class PrefRegistrySimple;
++class PrefService;
++class Profile;
++
++namespace base {
++class CommandLine;
++}
++
++namespace web_app {
++
++// On a computer with two graphics cards Chromium draws everything on the one
++// that the system names first, which on most laptops is the weak one. A browser
++// process that was started for a game app gets the strong one instead. The
++// choice holds for the whole GPU process, so it has to be made before it
++// starts. By then no profile is loaded, which is why the ids of installed game
++// apps are kept in the local state as well.
++
++void RegisterIgnisStrongGpuLocalStatePrefs(PrefRegistrySimple* registry);
++
++// The app was installed in this profile, or removed from it.
++void RememberIgnisGameApp(Profile* profile, const webapps::AppId& app_id);
++void ForgetIgnisGameApp(Profile* profile, const webapps::AppId& app_id);
++
++// Adds the choice to the command line of a new GPU process. Does nothing if
++// this browser process was not started for a game app, or if the user chose a
++// card with a switch, or if the GPU process has crashed lately: then Chromium's
++// own choice gets its turn. `gpu_command_line` tells the last two already.
++void MaybeUseStrongGpuForIgnisGame(
++    const base::CommandLine& browser_command_line,
++    const PrefService* local_state,
++    base::CommandLine* gpu_command_line);
++
++}  // namespace web_app
++
++#endif  // CHROME_BROWSER_WEB_APPLICATIONS_ISOLATED_WEB_APPS_IGNIS_STRONG_GPU_H_
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu_unittest.cc b/chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..46ded0c5c4ae8b6c7a75d911c5844b4ddf3a0225
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu_unittest.cc
+@@ -0,0 +1,109 @@
++// Copyright 2026 The Ignis Authors
++
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h"
++
++#include <set>
++#include <string>
++
++#include "base/command_line.h"
++#include "chrome/common/chrome_switches.h"
++#include "chrome/test/base/testing_browser_process.h"
++#include "chrome/test/base/testing_profile_manager.h"
++#include "content/public/test/browser_task_environment.h"
++#include "gpu/config/gpu_driver_bug_list.h"
++#include "gpu/config/gpu_driver_bug_workaround_type.h"
++#include "gpu/config/gpu_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace web_app {
++namespace {
++
++constexpr char kGame[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
++constexpr char kOther[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
++
++class IgnisStrongGpuTest : public testing::Test {
++ protected:
++  void SetUp() override { ASSERT_TRUE(profiles_.SetUp()); }
++
++  // What the GPU process makes of the command line that it gets.
++  std::set<int> CardFor(const std::string& name,
++                        const std::string& value,
++                        const std::string& user_switch = "",
++                        const std::string& user_value = "") {
++    base::CommandLine browser(base::CommandLine::NO_PROGRAM);
++    base::CommandLine gpu(base::CommandLine::NO_PROGRAM);
++    if (!name.empty()) {
++      browser.AppendSwitchASCII(name, value);
++    }
++    if (!user_switch.empty()) {
++      gpu.AppendSwitchASCII(user_switch, user_value);
++    }
++    MaybeUseStrongGpuForIgnisGame(
++        browser, TestingBrowserProcess::GetGlobal()->local_state(), &gpu);
++    std::set<int> workarounds;
++    gpu::GpuDriverBugList::AppendWorkaroundsFromCommandLine(&workarounds, gpu);
++    return workarounds;
++  }
++
++  const std::set<int> kStrong = {gpu::FORCE_HIGH_PERFORMANCE_GPU};
++  const std::set<int> kWeak = {gpu::FORCE_LOW_POWER_GPU};
++  const std::set<int> kNoChoice = {};
++
++  content::BrowserTaskEnvironment task_environment_;
++  TestingProfileManager profiles_{TestingBrowserProcess::GetGlobal()};
++};
++
++TEST_F(IgnisStrongGpuTest, OnlyForGameApps) {
++  RememberIgnisGameApp(profiles_.CreateTestingProfile("one"), kGame);
++
++  EXPECT_EQ(kStrong, CardFor(switches::kAppId, kGame));
++  EXPECT_EQ(kStrong, CardFor("ignis-install-game", "game.swbn"));
++  EXPECT_EQ(kStrong, CardFor("ignis-app", "game.swbn"));
++  EXPECT_EQ(kNoChoice, CardFor("", ""));
++  EXPECT_EQ(kNoChoice, CardFor(switches::kAppId, ""));
++  EXPECT_EQ(kNoChoice, CardFor(switches::kAppId, kOther));
++  EXPECT_EQ(kNoChoice, CardFor(switches::kApp, "https://example.com/"));
++}
++
++TEST_F(IgnisStrongGpuTest, TheUserDecides) {
++  RememberIgnisGameApp(profiles_.CreateTestingProfile("one"), kGame);
++
++  EXPECT_EQ(kWeak, CardFor(switches::kAppId, kGame, "force_low_power_gpu"));
++  EXPECT_EQ(kNoChoice, CardFor(switches::kAppId, kGame,
++                               "force_high_performance_gpu", "0"));
++  EXPECT_EQ(kStrong,
++            CardFor(switches::kAppId, kGame, "force_high_performance_gpu"));
++  EXPECT_EQ(kStrong,
++            CardFor(switches::kAppId, kGame, "force_low_power_gpu", "0"));
++  EXPECT_EQ(kStrong, CardFor("", "", "force_high_performance_gpu"));
++}
++
++TEST_F(IgnisStrongGpuTest, NotAfterACrash) {
++  RememberIgnisGameApp(profiles_.CreateTestingProfile("one"), kGame);
++
++  EXPECT_EQ(kStrong, CardFor(switches::kAppId, kGame,
++                             switches::kGpuRecentCrashCount, "0"));
++  EXPECT_EQ(kNoChoice, CardFor(switches::kAppId, kGame,
++                               switches::kGpuRecentCrashCount, "1"));
++  EXPECT_EQ(kNoChoice, CardFor(switches::kAppId, kGame,
++                               switches::kGpuRecentCrashCount, "12"));
++}
++
++TEST_F(IgnisStrongGpuTest, UntilItIsGoneFromEveryProfile) {
++  TestingProfile* one = profiles_.CreateTestingProfile("one");
++  TestingProfile* two = profiles_.CreateTestingProfile("two");
++  RememberIgnisGameApp(one, kGame);
++  RememberIgnisGameApp(two, kGame);
++  RememberIgnisGameApp(two, kGame);
++
++  ForgetIgnisGameApp(two, kGame);
++  EXPECT_EQ(kStrong, CardFor(switches::kAppId, kGame));
++  ForgetIgnisGameApp(two, kGame);
++  EXPECT_EQ(kStrong, CardFor(switches::kAppId, kGame));
++  ForgetIgnisGameApp(one, kGame);
++  EXPECT_EQ(kNoChoice, CardFor(switches::kAppId, kGame));
++  ForgetIgnisGameApp(one, kOther);
++}
++
++}  // namespace
++}  // namespace web_app
+diff --git a/chrome/browser/web_applications/isolated_web_apps/web_app_isolation_delegate_impl.cc b/chrome/browser/web_applications/isolated_web_apps/web_app_isolation_delegate_impl.cc
+index ac835a57f4006e9b90bb5ab432305571d2ce3f69..69e8d37697ebb539fa0e11f1106ecc5339e118a6 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/web_app_isolation_delegate_impl.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/web_app_isolation_delegate_impl.cc
+@@ -10,6 +10,7 @@
+ #include "base/barrier_closure.h"
+ #include "base/memory/ptr_util.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_strong_gpu.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/jobs/get_isolated_web_app_size_job.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/remove_isolated_web_app_data.h"
+@@ -53,6 +54,8 @@ void WebAppIsolationDelegateImpl::ClearAppResourcesOnUninstall(
+   profile_->GetPrefs()->SetBoolean(
+       prefs::kShouldGarbageCollectStoragePartitions, true);
+ 
++  ForgetIgnisGameApp(&profile_.get(), app_id);
++
+   url::Origin iwa_origin = url::Origin::Create(app->scope());
+   auto location = app->isolation_data()->location();
+ 

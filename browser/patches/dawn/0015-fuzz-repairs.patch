@@ -1,0 +1,431 @@
+Repairs from fuzzing, and tests.
+
+Acceleration structure builds: a command buffer listed the index buffer of the application as an
+input, but nothing kept that buffer alive when no pass copied the indices: for every update, and for
+geometries without primitives. A page that released the buffer before the submit made the queue
+read, and write the state of, freed memory in the GPU process. The command now holds a reference.
+
+Tint, SPIR-V: a ray description that is constant and breaks Vulkan's rules (conflicting flags,
+t_min < 0, t_max < 0, t_min > t_max) made the whole module invalid SPIR-V, although the instruction
+stands in a block that never runs. The driver of a page that writes such a shader then compiles a
+module that Vulkan does not define. Such constants now pass through a select that gives a legal
+value. Shaders without constant ray descriptions do not change.
+
+Tests of 0001 expected `= var undef`, which the disassembler of this Dawn writes as `= var`.
+
+diff --git a/src/dawn/native/CommandEncoder.cpp b/src/dawn/native/CommandEncoder.cpp
+index ab3ccb72c..0e3baf9dc 100644
+--- a/src/dawn/native/CommandEncoder.cpp
++++ b/src/dawn/native/CommandEncoder.cpp
+@@ -2452,7 +2452,10 @@ void CommandEncoder::APIBuildAccelerationStructure(
+                                 geometry.indexBuffer = indices;
+                                 geometry.indexOffset = indexOffsets[i];
+                                 // The build only uses the copy, but the original is an input too.
++                                // Nothing else references it when there is no pass that copies
++                                // it: for updates, and for geometries without primitives.
+                                 if (data.indexBuffer != nullptr) {
++                                    geometry.originalIndexBuffer = data.indexBuffer;
+                                     mTopLevelBuffers.insert(data.indexBuffer);
+                                 }
+                             }
+diff --git a/src/dawn/native/Commands.h b/src/dawn/native/Commands.h
+index 8a801294d..6ce967659 100644
+--- a/src/dawn/native/Commands.h
++++ b/src/dawn/native/Commands.h
+@@ -364,6 +364,9 @@ struct BuildAccelerationStructureGeometryCmd {
+     uint32_t vertexCount = 0;
+     Ref<BufferBase> indexBuffer;
+     uint64_t indexOffset = 0;
++    // The index buffer of the application. The build reads `indexBuffer`, a copy, but the command
++    // buffer lists the original as an input, so it must live as long as the command buffer.
++    Ref<BufferBase> originalIndexBuffer;
+ 
+     // AABBs
+     Ref<BufferBase> aabbBuffer;
+diff --git a/src/dawn/tests/end2end/AccelerationStructureTests.cpp b/src/dawn/tests/end2end/AccelerationStructureTests.cpp
+index 4fc0bf224..533454a8f 100644
+--- a/src/dawn/tests/end2end/AccelerationStructureTests.cpp
++++ b/src/dawn/tests/end2end/AccelerationStructureTests.cpp
+@@ -879,6 +879,38 @@ TEST_P(AccelerationStructureValidationTests, BuildInputBufferState) {
+     }
+ }
+ 
++// The command buffer keeps its inputs alive: the application can release them before the submit.
++// Index buffers are the interesting case: the build reads a copy of them, and nothing is copied
++// for updates and for geometries without primitives. Needs ASan to fail reliably.
++TEST_P(AccelerationStructureValidationTests, InputsReleasedBeforeSubmit) {
++    constexpr auto kUpdate = wgpu::AccelerationStructureBuildMode::Update;
++    for (uint32_t primitiveCount : {1u, 0u}) {
++        wgpu::AccelerationStructure blas =
++            CreateBlas({TriangleLayout(3, 1, wgpu::IndexFormat::Uint32)},
++                       wgpu::AccelerationStructureFlags::AllowUpdate);
++        for (auto mode : {wgpu::AccelerationStructureBuildMode::Build, kUpdate}) {
++            wgpu::Buffer vertices = CreateInputBuffer(TriangleVertices(1.0));
++            wgpu::Buffer indices = CreateInputBuffer(std::vector<uint32_t>{0, 1, 2});
++            wgpu::CommandBuffer commands = EncodeBuildCommands(
++                blas, {TriangleData(vertices, 3, primitiveCount, indices)}, 0, mode);
++            vertices = nullptr;
++            indices = nullptr;
++            queue.Submit(1, &commands);
++        }
++    }
++
++    // Destroying the index buffer is still an error for updates, which do not read it.
++    wgpu::AccelerationStructure blas = CreateBlas({TriangleLayout(3, 1, wgpu::IndexFormat::Uint32)},
++                                                  wgpu::AccelerationStructureFlags::AllowUpdate);
++    wgpu::Buffer vertices = CreateInputBuffer(TriangleVertices(1.0));
++    wgpu::Buffer indices = CreateInputBuffer(std::vector<uint32_t>{0, 1, 2});
++    Build(blas, {TriangleData(vertices, 3, 1, indices)});
++    wgpu::CommandBuffer commands =
++        EncodeBuildCommands(blas, {TriangleData(vertices, 3, 1, indices)}, 0, kUpdate);
++    indices.Destroy();
++    ASSERT_DEVICE_ERROR(queue.Submit(1, &commands));
++}
++
+ // Updates require the AllowUpdate flag.
+ TEST_P(AccelerationStructureValidationTests, UpdateRequiresAllowUpdate) {
+     wgpu::Buffer vertices = CreateInputBuffer(TriangleVertices(1.0));
+diff --git a/src/tint/lang/core/ir/transform/rename_conflicts_test.cc b/src/tint/lang/core/ir/transform/rename_conflicts_test.cc
+index e230d752f..9b9c3a106 100644
+--- a/src/tint/lang/core/ir/transform/rename_conflicts_test.cc
++++ b/src/tint/lang/core/ir/transform/rename_conflicts_test.cc
+@@ -1185,10 +1185,10 @@ RayIntersection = struct @align(16) {
+ }
+ 
+ $B1: {  # root
+-  %v1:ptr<private, RayDesc, read_write> = var undef
+-  %v2:ptr<private, RayIntersection, read_write> = var undef
+-  %v3:ptr<private, RayDesc, read_write> = var undef
+-  %v4:ptr<private, RayIntersection, read_write> = var undef
++  %v1:ptr<private, RayDesc, read_write> = var
++  %v2:ptr<private, RayIntersection, read_write> = var
++  %v3:ptr<private, RayDesc, read_write> = var
++  %v4:ptr<private, RayIntersection, read_write> = var
+ }
+ 
+ )";
+@@ -1227,10 +1227,10 @@ RayIntersection = struct @align(16) {
+ }
+ 
+ $B1: {  # root
+-  %v1:ptr<private, RayDesc_1, read_write> = var undef
+-  %v2:ptr<private, RayIntersection_1, read_write> = var undef
+-  %v3:ptr<private, RayDesc, read_write> = var undef
+-  %v4:ptr<private, RayIntersection, read_write> = var undef
++  %v1:ptr<private, RayDesc_1, read_write> = var
++  %v2:ptr<private, RayIntersection_1, read_write> = var
++  %v3:ptr<private, RayDesc, read_write> = var
++  %v4:ptr<private, RayIntersection, read_write> = var
+ }
+ 
+ )";
+diff --git a/src/tint/lang/spirv/writer/raise/ray_query.cc b/src/tint/lang/spirv/writer/raise/ray_query.cc
+index 339840e44..97f413302 100644
+--- a/src/tint/lang/spirv/writer/raise/ray_query.cc
++++ b/src/tint/lang/spirv/writer/raise/ray_query.cc
+@@ -396,8 +396,20 @@ struct State {
+         ray_ok = b.And(ray_ok, t_ok);
+         auto* valid = b.And(flags_ok, ray_ok);
+ 
++        // SPIR-V is invalid if it has an OpRayQueryInitializeKHR with constant operands that are known
++        // to break the rules above, even in a block that is never executed. Hide such constants.
++        auto legal = [&](core::ir::Value* value, core::ir::Value* safe) -> core::ir::Value* {
++            if (!value->Is<core::ir::Constant>()) {
++                return value;
++            }
++            return b.Call(value->Type(), core::BuiltinFn::kSelect, safe, value, valid);
++        };
++
+         auto* if_valid = b.If(valid);
+         b.Append(if_valid->True(), [&] {
++            flags = legal(flags, b.Constant(0_u));
++            t_min = legal(t_min, b.Constant(0_f));
++            t_max = legal(t_max, b.Constant(0_f));
+             b.Call<spirv::ir::BuiltinCall>(ty.void_(), spirv::BuiltinFn::kRayQueryInitialize, rq,
+                                            as, flags, cull_mask, origin, t_min, dir, t_max);
+             StoreState(state, kInitialized);
+diff --git a/src/tint/lang/spirv/writer/raise/ray_query_test.cc b/src/tint/lang/spirv/writer/raise/ray_query_test.cc
+index 828c9dafb..fb6c5e431 100644
+--- a/src/tint/lang/spirv/writer/raise/ray_query_test.cc
++++ b/src/tint/lang/spirv/writer/raise/ray_query_test.cc
+@@ -67,7 +67,7 @@ TEST_F(SpirvWriter_RayQueryTest, NoModify) {
+ 
+     auto* src = R"(
+ $B1: {  # root
+-  %v:ptr<private, u32, read_write> = var undef
++  %v:ptr<private, u32, read_write> = var
+ }
+ 
+ %foo = func():u32 {
+@@ -111,12 +111,12 @@ RayDesc = struct @align(16) {
+ }
+ 
+ $B1: {  # root
+-  %tlas:ptr<handle, acceleration_structure, read> = var undef @binding_point(0, 0)
++  %tlas:ptr<handle, acceleration_structure, read> = var @binding_point(0, 0)
+ }
+ 
+ %foo = func(%desc:RayDesc):void {
+   $B2: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %5:acceleration_structure = load %tlas
+     %6:void = rayQueryInitialize %rq, %5, %desc
+     ret
+@@ -141,12 +141,12 @@ tint_ray_query_state = struct @align(4) {
+ }
+ 
+ $B1: {  # root
+-  %tlas:ptr<handle, acceleration_structure, read> = var undef @binding_point(0, 0)
++  %tlas:ptr<handle, acceleration_structure, read> = var @binding_point(0, 0)
+ }
+ 
+ %foo = func(%desc:RayDesc):void {
+   $B2: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %rq_state:ptr<function, tint_ray_query_state, read_write> = var tint_ray_query_state(0u, 0.0f)
+     %6:acceleration_structure = load %tlas
+     %7:u32 = access %desc, 0u
+@@ -215,7 +215,7 @@ TEST_F(SpirvWriter_RayQueryTest, Proceed) {
+     auto* src = R"(
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %3:bool = rayQueryProceed %rq
+     %p:bool = let %3
+     ret
+@@ -232,7 +232,7 @@ tint_ray_query_state = struct @align(4) {
+ 
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %rq_state:ptr<function, tint_ray_query_state, read_write> = var tint_ray_query_state(0u, 0.0f)
+     %4:ptr<function, u32, read_write> = access %rq_state, 0u
+     %5:u32 = load %4
+@@ -275,7 +275,7 @@ TEST_F(SpirvWriter_RayQueryTest, GenerateIntersection) {
+     auto* src = R"(
+ %foo = func(%hit_t:f32):void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %4:void = rayQueryGenerateIntersection %rq, %hit_t
+     ret
+   }
+@@ -291,7 +291,7 @@ tint_ray_query_state = struct @align(4) {
+ 
+ %foo = func(%hit_t:f32):void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %rq_state:ptr<function, tint_ray_query_state, read_write> = var tint_ray_query_state(0u, 0.0f)
+     %5:ptr<function, u32, read_write> = access %rq_state, 0u
+     %6:u32 = load %5
+@@ -349,7 +349,7 @@ TEST_F(SpirvWriter_RayQueryTest, ConfirmIntersection) {
+     auto* src = R"(
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %3:void = rayQueryConfirmIntersection %rq
+     ret
+   }
+@@ -365,7 +365,7 @@ tint_ray_query_state = struct @align(4) {
+ 
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %rq_state:ptr<function, tint_ray_query_state, read_write> = var tint_ray_query_state(0u, 0.0f)
+     %4:ptr<function, u32, read_write> = access %rq_state, 0u
+     %5:u32 = load %4
+@@ -399,7 +399,7 @@ TEST_F(SpirvWriter_RayQueryTest, Terminate) {
+     auto* src = R"(
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %3:void = rayQueryTerminate %rq
+     ret
+   }
+@@ -415,7 +415,7 @@ tint_ray_query_state = struct @align(4) {
+ 
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %rq_state:ptr<function, tint_ray_query_state, read_write> = var tint_ray_query_state(0u, 0.0f)
+     %4:ptr<function, u32, read_write> = access %rq_state, 0u
+     %5:u32 = load %4
+@@ -468,7 +468,7 @@ RayIntersection = struct @align(16) {
+ 
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %3:RayIntersection = rayQueryGetCommittedIntersection %rq
+     %i:RayIntersection = let %3
+     ret
+@@ -499,7 +499,7 @@ tint_ray_query_state = struct @align(4) {
+ 
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %rq_state:ptr<function, tint_ray_query_state, read_write> = var tint_ray_query_state(0u, 0.0f)
+     %4:ptr<function, u32, read_write> = access %rq_state, 0u
+     %5:u32 = load %4
+@@ -576,7 +576,7 @@ RayIntersection = struct @align(16) {
+ 
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %3:RayIntersection = rayQueryGetCandidateIntersection %rq
+     %i:RayIntersection = let %3
+     ret
+@@ -607,7 +607,7 @@ tint_ray_query_state = struct @align(4) {
+ 
+ %foo = func():void {
+   $B1: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %rq_state:ptr<function, tint_ray_query_state, read_write> = var tint_ray_query_state(0u, 0.0f)
+     %4:ptr<function, u32, read_write> = access %rq_state, 0u
+     %5:u32 = load %4
+@@ -665,7 +665,7 @@ TEST_F(SpirvWriter_RayQueryTest, PrivateVar) {
+ 
+     auto* src = R"(
+ $B1: {  # root
+-  %rq:ptr<private, ray_query, read_write> = var undef
++  %rq:ptr<private, ray_query, read_write> = var
+ }
+ 
+ %foo = func():void {
+@@ -684,8 +684,8 @@ tint_ray_query_state = struct @align(4) {
+ }
+ 
+ $B1: {  # root
+-  %rq:ptr<private, ray_query, read_write> = var undef
+-  %rq_state:ptr<private, tint_ray_query_state, read_write> = var undef
++  %rq:ptr<private, ray_query, read_write> = var
++  %rq_state:ptr<private, tint_ray_query_state, read_write> = var
+ }
+ 
+ %foo = func():void {
+@@ -749,7 +749,7 @@ TEST_F(SpirvWriter_RayQueryTest, PointerParameters) {
+ 
+     auto* src = R"(
+ $B1: {  # root
+-  %prq:ptr<private, ray_query, read_write> = var undef
++  %prq:ptr<private, ray_query, read_write> = var
+ }
+ 
+ %bar = func(%a:ptr<function, ray_query, read_write>, %x:u32, %b:ptr<private, ray_query, read_write>):void {
+@@ -762,7 +762,7 @@ $B1: {  # root
+ }
+ %foo = func():void {
+   $B3: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %11:void = call %bar, %rq, 1u, %prq
+     %12:void = call %bar, %rq, 2u, %prq
+     ret
+@@ -778,8 +778,8 @@ tint_ray_query_state = struct @align(4) {
+ }
+ 
+ $B1: {  # root
+-  %prq:ptr<private, ray_query, read_write> = var undef
+-  %prq_state:ptr<private, tint_ray_query_state, read_write> = var undef
++  %prq:ptr<private, ray_query, read_write> = var
++  %prq_state:ptr<private, tint_ray_query_state, read_write> = var
+ }
+ 
+ %bar = func(%a:ptr<function, ray_query, read_write>, %x:u32, %b:ptr<private, ray_query, read_write>, %a_state:ptr<function, tint_ray_query_state, read_write>, %b_state:ptr<private, tint_ray_query_state, read_write>):void {
+@@ -826,7 +826,7 @@ $B1: {  # root
+ }
+ %foo = func():void {
+   $B7: {
+-    %rq:ptr<function, ray_query, read_write> = var undef
++    %rq:ptr<function, ray_query, read_write> = var
+     %rq_state:ptr<function, tint_ray_query_state, read_write> = var tint_ray_query_state(0u, 0.0f)
+     %27:void = call %bar, %rq, 1u, %prq, %rq_state, %prq_state
+     %28:void = call %bar, %rq, 2u, %prq, %rq_state, %prq_state
+@@ -858,7 +858,7 @@ TEST_F(SpirvWriter_RayQueryTest, VarInLoop) {
+   $B1: {
+     loop [b: $B2, c: $B3] {  # loop_1
+       $B2: {  # body
+-        %rq:ptr<function, ray_query, read_write> = var undef
++        %rq:ptr<function, ray_query, read_write> = var
+         %3:void = rayQueryTerminate %rq
+         continue  # -> $B3
+       }
+@@ -884,7 +884,7 @@ tint_ray_query_state = struct @align(4) {
+   $B1: {
+     loop [b: $B2, c: $B3] {  # loop_1
+       $B2: {  # body
+-        %rq:ptr<function, ray_query, read_write> = var undef
++        %rq:ptr<function, ray_query, read_write> = var
+         %rq_state:ptr<function, tint_ray_query_state, read_write> = var tint_ray_query_state(0u, 0.0f)
+         %4:ptr<function, u32, read_write> = access %rq_state, 0u
+         %5:u32 = load %4
+diff --git a/src/tint/lang/spirv/writer/ray_query_test.cc b/src/tint/lang/spirv/writer/ray_query_test.cc
+index 861c20e06..e650276e4 100644
+--- a/src/tint/lang/spirv/writer/ray_query_test.cc
++++ b/src/tint/lang/spirv/writer/ray_query_test.cc
+@@ -182,6 +182,53 @@ TEST_F(SpirvWriterRayQueryTest, Initialize_ValidatesRay) {
+     EXPECT_INST("OpFOrdLessThanEqual %bool");
+ }
+ 
++// A ray description that breaks the rules of Vulkan must not make the module invalid SPIR-V, even if
++// all of it, or only a part, is constant. Generate() validates the module.
++TEST_F(SpirvWriterRayQueryTest, Initialize_ConstantInvalidRay) {
++    struct Case {
++        uint32_t flags;
++        float t_min;
++        float t_max;
++    };
++    const Case kCases[] = {
++        {0x300u, 0.f, 1.f},  // Skips triangles and AABBs.
++        {0x110u, 0.f, 1.f},  // Skips triangles and culls them.
++        {0x030u, 0.f, 1.f},  // Culls both faces.
++        {0x003u, 0.f, 1.f},  // Opaque and not opaque.
++        {0xffffffffu, 0.f, 1.f},
++        {0u, -1.f, 1.f},
++        {0u, 0.f, -1.f},
++        {0u, 2.f, 1.f},
++        {1u, 0.f, 1.f},  // Valid.
++    };
++    auto* tlas = Tlas();
++    auto* origin = b.FunctionParam("origin", ty.vec3f());
++    auto* fn = b.Function("foo", ty.void_());
++    fn->SetParams({origin});
++    b.Append(fn->Block(), [&] {
++        auto* rq = b.Var("rq", ty.ptr(function, ty.ray_query()));
++        for (auto& c : kCases) {
++            // All constant.
++            b.Call(ty.void_(), core::BuiltinFn::kRayQueryInitialize, rq, b.Load(tlas),
++                   b.Composite(RayDesc(), u32(c.flags), 0xff_u, f32(c.t_min), f32(c.t_max),
++                               b.Zero<vec3<f32>>(), b.Zero<vec3<f32>>()));
++            // Only the origin is not constant.
++            b.Call(ty.void_(), core::BuiltinFn::kRayQueryInitialize, rq, b.Load(tlas),
++                   b.Construct(RayDesc(), u32(c.flags), 0xff_u, f32(c.t_min), f32(c.t_max), origin,
++                               b.Zero<vec3<f32>>()));
++        }
++        b.Return(fn);
++    });
++    auto* ep = b.ComputeFunction("main");
++    b.Append(ep->Block(), [&] {
++        b.Call(fn, b.Zero<vec3<f32>>());
++        b.Return(ep);
++    });
++
++    auto result = Generate();
++    ASSERT_EQ(result, Success) << result.Failure() << output_;
++}
++
+ TEST_F(SpirvWriterRayQueryTest, Proceed) {
+     ComputeWithRayQuery([&](core::ir::Var* rq) {
+         auto* p = b.Call(ty.bool_(), core::BuiltinFn::kRayQueryProceed, rq);

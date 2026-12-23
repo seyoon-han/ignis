@@ -1,0 +1,3977 @@
+diff --git a/src/dawn/native/ResourceTable.cpp b/src/dawn/native/ResourceTable.cpp
+index f9b210d74fcb3ba00155e6792627957c8ca720db..f88b1de6e7dddab559a1cf098324e19fef370a2d 100644
+--- a/src/dawn/native/ResourceTable.cpp
++++ b/src/dawn/native/ResourceTable.cpp
+@@ -681,6 +681,10 @@ void ResourceTableBase::MarkStateDirty(ResourceTableSlot slot) {
+     }
+ }
+ 
++bool ResourceTableBase::ContainsTexture(TextureBase* texture) const {
++    return mTextureState.contains(texture);
++}
++
+ void ResourceTableBase::OnTextureStateChange(TextureBase* texture) {
+     DAWN_ASSERT(mTextureState.contains(texture));
+     mDirtyStateTextures.insert(texture);
+diff --git a/src/dawn/native/ResourceTable.h b/src/dawn/native/ResourceTable.h
+index 64f7f0280d1f212d6e812c67d58f90b09227960e..10248f7e45b04e8a0a4c45107b0666e8c11ebcea 100644
+--- a/src/dawn/native/ResourceTable.h
++++ b/src/dawn/native/ResourceTable.h
+@@ -95,6 +95,9 @@ class ResourceTableBase : public ApiObjectBase, public WeakRefSupport<ResourceTa
+     static tint::ResourceType ComputeTypeId(
+         const std::variant<std::monostate, Ref<TextureViewBase>, Ref<SamplerBase>>& resource);
+ 
++    // Returns whether `texture` is in at least one slot of the table.
++    bool ContainsTexture(TextureBase* texture) const;
++
+     // Notify the table of a texture state change (destroyed, begin/end access)
+     void OnTextureStateChange(TextureBase* texture);
+     void OnTextureDestroyed(TextureBase* texture);
+diff --git a/src/dawn/native/metal/BindGroupTrackerMTL.h b/src/dawn/native/metal/BindGroupTrackerMTL.h
+index 41c81afcac62d53f9cd8546266e8826c03907f49..74b07d8504ddd86f2b04e8483ddf005c04a526f6 100644
+--- a/src/dawn/native/metal/BindGroupTrackerMTL.h
++++ b/src/dawn/native/metal/BindGroupTrackerMTL.h
+@@ -55,9 +55,14 @@ class BindGroupTracker : public BindGroupTrackerBase<true> {
+ 
+     template <typename Encoder>
+     void Apply(Encoder encoder) {
++        // The resource table slots may be used by the buffers of pipelines that don't use a
++        // resource table, so the table is bound again when the pipeline layout changes.
++        const bool layoutChanged = mLastAppliedPipeline == nullptr ||
++                                   mLastAppliedPipeline->GetLayout() != mPipeline->GetLayout();
+         BeforeApply();
+ 
+-        if (mResourceTable != mLastAppliedResourceTable) {
++        if (mResourceTable != nullptr && mPipeline->GetLayout()->UsesResourceTable() &&
++            (mResourceTable != mLastAppliedResourceTable || layoutChanged)) {
+             ApplyResourceTable(encoder);
+             mLastAppliedResourceTable = mResourceTable;
+         }
+@@ -72,6 +77,16 @@ class BindGroupTracker : public BindGroupTrackerBase<true> {
+ 
+     void SetResourceTable(ResourceTable* resourceTable) { mResourceTable = resourceTable; }
+ 
++    // Called when commands continue in a new encoder: nothing is bound in it yet.
++    void OnEncoderChanged() {
++        mLastAppliedPipeline = nullptr;
++        mLastAppliedResourceTable = nullptr;
++        for (auto stage : IterateStages(kAllStages)) {
++            mBoundTextures[stage].clear();
++            mBoundSamplers[stage].clear();
++        }
++    }
++
+   private:
+     // Handles a call to SetBindGroup, directing the commands to the correct encoder.
+     // There is a single function that takes both encoders to factor code. Other approaches
+diff --git a/src/dawn/native/metal/CommandBufferMTL.h b/src/dawn/native/metal/CommandBufferMTL.h
+index b315ba80b8dd13f9590eec7ec2cb855a4f8169b6..d050af84bcd652e218d6662df4f9363b6e9485cd 100644
+--- a/src/dawn/native/metal/CommandBufferMTL.h
++++ b/src/dawn/native/metal/CommandBufferMTL.h
+@@ -86,7 +86,8 @@ class CommandBuffer final : public CommandBufferBase {
+ 
+     MaybeError RecordComputePass(CommandRecordingContext* commandContext,
+                                  BeginComputePassCmd* computePassCmd,
+-                                 const ComputePassResourceUsage& resourceUsage);
++                                 const ComputePassResourceUsage& resourceUsage,
++                                 const std::vector<bool>& newEncoderBeforeDispatch);
+ 
+     MaybeError RecordBeginRenderPass(CommandRecordingContext* commandContext,
+                                      BeginRenderPassCmd* cmd,
+diff --git a/src/dawn/native/metal/CommandBufferMTL.mm b/src/dawn/native/metal/CommandBufferMTL.mm
+index f244a3802139a65e82fd953c0a373c77b38a1c07..1dc00f8642bc6ec325cea3b3142d4daf19cfd311 100644
+--- a/src/dawn/native/metal/CommandBufferMTL.mm
++++ b/src/dawn/native/metal/CommandBufferMTL.mm
+@@ -29,7 +29,11 @@
+ 
+ #include <tint/tint.h>
+ 
++#include <algorithm>
++#include <vector>
++
+ #include "absl/container/flat_hash_map.h"
++#include "absl/container/flat_hash_set.h"
+ #include "partition_alloc/pointers/raw_ptr.h"
+ #include "src/dawn/common/Range.h"
+ #include "src/dawn/native/CommandEncoder.h"
+@@ -150,7 +154,10 @@ void SampleBufferAttachment<MTLComputePassDescriptor>::SetEndSampleIndex(
+ }
+ 
+ template <typename PassDescriptor, typename BeginPass>
+-void SetSampleBufferAttachments(PassDescriptor* descriptor, BeginPass* cmd) {
++void SetSampleBufferAttachments(PassDescriptor* descriptor,
++                                BeginPass* cmd,
++                                bool sampleBeginning = true,
++                                bool sampleEnd = true) {
+     QuerySetBase* querySet = cmd->timestampWrites.querySet.Get();
+     if (querySet == nullptr) {
+         return;
+@@ -161,18 +168,23 @@ void SetSampleBufferAttachments(PassDescriptor* descriptor, BeginPass* cmd) {
+ 
+     QueryIndex beginningOfPassWriteIndex = cmd->timestampWrites.beginningOfPassWriteIndex;
+     sampleBufferAttachment.SetStartSampleIndex(
+-        descriptor, beginningOfPassWriteIndex != kQuerySetIndexUndefinedTyped
+-                        ? NSUInteger{querySetMTL->GetSampleIndex(beginningOfPassWriteIndex)}
+-                        : MTLCounterDontSample);
++        descriptor,
++        sampleBeginning && beginningOfPassWriteIndex != kQuerySetIndexUndefinedTyped
++            ? NSUInteger{querySetMTL->GetSampleIndex(beginningOfPassWriteIndex)}
++            : MTLCounterDontSample);
+ 
+     QueryIndex endOfPassWriteIndex = cmd->timestampWrites.endOfPassWriteIndex;
+     sampleBufferAttachment.SetEndSampleIndex(
+-        descriptor, endOfPassWriteIndex != kQuerySetIndexUndefinedTyped
++        descriptor, sampleEnd && endOfPassWriteIndex != kQuerySetIndexUndefinedTyped
+                         ? NSUInteger{querySetMTL->GetSampleIndex(endOfPassWriteIndex)}
+                         : MTLCounterDontSample);
+ }
+ 
+-NSRef<MTLComputePassDescriptor> CreateMTLComputePassDescriptor(BeginComputePassCmd* computePass) {
++// When a compute pass is split in several encoders, the first one writes the beginning of pass
++// timestamp and the last one the end of pass timestamp.
++NSRef<MTLComputePassDescriptor> CreateMTLComputePassDescriptor(BeginComputePassCmd* computePass,
++                                                               bool firstEncoder,
++                                                               bool lastEncoder) {
+     // Note that this creates a descriptor that's autoreleased so we don't use AcquireNSRef
+     NSRef<MTLComputePassDescriptor> descriptorRef =
+         [MTLComputePassDescriptor computePassDescriptor];
+@@ -182,11 +194,51 @@ NSRef<MTLComputePassDescriptor> CreateMTLComputePassDescriptor(BeginComputePassC
+     // access to the same resources, which we may support it later. See crbug.com/425987598
+     descriptor.dispatchType = MTLDispatchTypeSerial;
+ 
+-    SetSampleBufferAttachments(descriptor, computePass);
++    if (firstEncoder || lastEncoder) {
++        SetSampleBufferAttachments(descriptor, computePass, firstEncoder, lastEncoder);
++    }
+ 
+     return descriptorRef;
+ }
+ 
++// Metal can't copy inside a compute encoder, so the pending updates of the resource tables used in a
++// compute pass are applied before the pass begins, each with the writable textures of the first
++// dispatch that uses the table. Table textures that a dispatch writes are hidden from it, so when
++// that set changes between two dispatches using the same table, the table is updated again in
++// between: the compute encoder ends there and a new one begins. Returns, for each dispatch, whether
++// it needs a new encoder.
++ResultOrError<std::vector<bool>> PrepareComputePassResourceTables(
++    CommandRecordingContext* commandContext,
++    const ComputePassResourceUsage& resourceUsage) {
++    std::vector<bool> newEncoderBeforeDispatch(resourceUsage.dispatchUsages.size(), false);
++    absl::flat_hash_map<ResourceTableBase*, absl::flat_hash_set<TextureBase*>> hiddenTextures;
++
++    for (size_t i = 0; i < resourceUsage.dispatchUsages.size(); ++i) {
++        const SyncScopeResourceUsage& scope = resourceUsage.dispatchUsages[i];
++        ResourceTableBase* table = scope.resourceTable;
++        if (table == nullptr) {
++            continue;
++        }
++
++        absl::flat_hash_set<TextureBase*> writables = GatherWritableTextures(scope);
++        absl::flat_hash_set<TextureBase*> hidden;
++        for (TextureBase* texture : writables) {
++            if (table->ContainsTexture(texture)) {
++                hidden.insert(texture);
++            }
++        }
++
++        auto [iter, firstUse] = hiddenTextures.try_emplace(table);
++        if (firstUse) {
++            DAWN_TRY(ToBackend(table)->ApplyPendingUpdates(commandContext, writables));
++        } else if (iter->second != hidden) {
++            newEncoderBeforeDispatch[i] = true;
++        }
++        iter->second = std::move(hidden);
++    }
++    return newEncoderBeforeDispatch;
++}
++
+ NSRef<MTLRenderPassDescriptor> CreateMTLRenderPassDescriptor(
+     const Device* device,
+     BeginRenderPassCmd* renderPass,
+@@ -679,6 +731,11 @@ MaybeError CommandBuffer::RecordBeginComputePass(CommandRecordingContext* comman
+     for (const SyncScopeResourceUsage& scope : resourceUsage.dispatchUsages) {
+         DAWN_TRY(LazyClearSyncScope(scope, commandContext));
+     }
++
++    std::vector<bool> newEncoderBeforeDispatch;
++    DAWN_TRY_ASSIGN(newEncoderBeforeDispatch,
++                    PrepareComputePassResourceTables(commandContext, resourceUsage));
++
+     // A macOS 26 Apple GPU driver bug causes kIOGPUCommandBufferCallbackErrorOutOfMemory
+     // when doing a compute pass with no timestamps followed by a compute pass with only an end
+     // timestamp (crbug.com/448394568). Insert an empty blit encoder here so that can't happen.
+@@ -690,7 +747,7 @@ MaybeError CommandBuffer::RecordBeginComputePass(CommandRecordingContext* comman
+     }
+     commandContext->EndBlit();
+ 
+-    DAWN_TRY(RecordComputePass(commandContext, cmd, resourceUsage));
++    DAWN_TRY(RecordComputePass(commandContext, cmd, resourceUsage, newEncoderBeforeDispatch));
+ 
+     (*nextComputePassNumber)++;
+     return {};
+@@ -698,43 +755,108 @@ MaybeError CommandBuffer::RecordBeginComputePass(CommandRecordingContext* comman
+ 
+ MaybeError CommandBuffer::RecordComputePass(CommandRecordingContext* commandContext,
+                                             BeginComputePassCmd* computePassCmd,
+-                                            const ComputePassResourceUsage& resourceUsage) {
++                                            const ComputePassResourceUsage& resourceUsage,
++                                            const std::vector<bool>& newEncoderBeforeDispatch) {
+     uint64_t currentDispatch = 0;
+     ComputePipeline* lastPipeline = nullptr;
+     StorageBufferLengthTracker storageBufferLengths{GetDevice()};
+     BindGroupTracker bindGroups(&storageBufferLengths,
+                                 GetDevice()->IsToggleEnabled(Toggle::MetalUseArgumentBuffers));
++    ImmediateTracker<ComputeImmediatesTracker, id<MTLComputeCommandEncoder>> immediates = {};
+ 
+-    id<MTLComputeCommandEncoder> encoder;
++    // The resource tables made resident in the current encoder.
++    absl::flat_hash_set<ResourceTableBase*> residentTables;
++    // The debug groups that are open, to open them again in a new encoder.
++    std::vector<NSRef<NSString>> debugGroups;
++
++    // The pass is recorded in more than one encoder when a resource table must be updated between
++    // two dispatches (see PrepareComputePassResourceTables).
++    const size_t encoderCount =
++        1 + static_cast<size_t>(std::ranges::count(newEncoderBeforeDispatch, true));
++    size_t encoderIndex = 0;
++    const bool hasEndOfPassTimestamp =
++        computePassCmd->timestampWrites.endOfPassWriteIndex != kQuerySetIndexUndefinedTyped;
++
++    auto BeginEncoder = [&]() -> id<MTLComputeCommandEncoder> {
++        const bool firstEncoder = encoderIndex == 0;
++        const bool lastEncoder = encoderIndex + 1 == encoderCount;
++        encoderIndex++;
++
++        id<MTLComputeCommandEncoder> newEncoder;
++        // When counter sampling is supported at stage boundary, begin a configurable compute pass
++        // encoder which is supported since macOS 11.0+ and iOS 14.0+ and set timestamp writes to
++        // compute pass descriptor, otherwise begin a default compute pass encoder, and simulate
++        // timestamp writes using sampleCountersInBuffer API at the beginning and end of compute
++        // pass.
++        if (ToBackend(GetDevice())->UseCounterSamplingAtStageBoundary()) {
++            NSRef<MTLComputePassDescriptor> descriptor =
++                CreateMTLComputePassDescriptor(computePassCmd, firstEncoder, lastEncoder);
++            newEncoder = commandContext->BeginCompute(descriptor.Get());
+ 
+-    // When counter sampling is supported at stage boundary, begin a configurable compute pass
+-    // encoder which is supported since macOS 11.0+ and iOS 14.0+ and set timestamp writes to
+-    // compute pass descriptor, otherwise begin a default compute pass encoder, and simulate
+-    // timestamp writes using sampleCountersInBuffer API at the beginning and end of compute
+-    // pass.
+-    if (ToBackend(GetDevice())->UseCounterSamplingAtStageBoundary()) {
+-        NSRef<MTLComputePassDescriptor> descriptor = CreateMTLComputePassDescriptor(computePassCmd);
+-        encoder = commandContext->BeginCompute(descriptor.Get());
++        } else {
++            newEncoder = commandContext->BeginCompute();
+ 
+-    } else {
+-        encoder = commandContext->BeginCompute();
+-
+-        if (computePassCmd->timestampWrites.beginningOfPassWriteIndex !=
+-            kQuerySetIndexUndefinedTyped) {
+-            DAWN_ASSERT(ToBackend(GetDevice())->UseCounterSamplingAtCommandBoundary());
+-
+-            QuerySet* querySet = ToBackend(computePassCmd->timestampWrites.querySet.Get());
+-            [encoder sampleCountersInBuffer:querySet->GetCounterSampleBuffer()
+-                              atSampleIndex:NSUInteger(querySet->GetSampleIndex(
+-                                                computePassCmd->timestampWrites
+-                                                    .beginningOfPassWriteIndex))
+-                                withBarrier:YES];
++            if (firstEncoder && computePassCmd->timestampWrites.beginningOfPassWriteIndex !=
++                                    kQuerySetIndexUndefinedTyped) {
++                DAWN_ASSERT(ToBackend(GetDevice())->UseCounterSamplingAtCommandBoundary());
++
++                QuerySet* querySet = ToBackend(computePassCmd->timestampWrites.querySet.Get());
++                [newEncoder sampleCountersInBuffer:querySet->GetCounterSampleBuffer()
++                                     atSampleIndex:NSUInteger(querySet->GetSampleIndex(
++                                                       computePassCmd->timestampWrites
++                                                           .beginningOfPassWriteIndex))
++                                       withBarrier:YES];
++            }
+         }
+-    }
+-    SetDebugName(GetDevice(), encoder, "Dawn_ComputePassEncoder", computePassCmd->label);
++        SetDebugName(GetDevice(), newEncoder, "Dawn_ComputePassEncoder", computePassCmd->label);
++        return newEncoder;
++    };
++
++    id<MTLComputeCommandEncoder> encoder = BeginEncoder();
++
++    // Updates the resource table of the next dispatch in a new encoder if it needs it.
++    auto BeginNewEncoderIfNeeded = [&]() -> MaybeError {
++        if (!newEncoderBeforeDispatch[currentDispatch]) {
++            return {};
++        }
++
++        for (size_t i = 0; i < debugGroups.size(); ++i) {
++            [encoder popDebugGroup];
++        }
++        commandContext->EndCompute();
++
++        const SyncScopeResourceUsage& scope = resourceUsage.dispatchUsages[currentDispatch];
++        DAWN_TRY(ToBackend(scope.resourceTable)
++                     ->ApplyPendingUpdates(commandContext, GatherWritableTextures(scope)));
++        // See the macOS 26 driver bug in RecordBeginComputePass: the last encoder may only have
++        // the end of pass timestamp.
++        if (ToBackend(GetDevice())->UseCounterSamplingAtStageBoundary() &&
++            hasEndOfPassTimestamp && encoderIndex + 1 == encoderCount) {
++            commandContext->EnsureBlit();
++        }
++        commandContext->EndBlit();
++
++        // Nothing is set in the new encoder yet.
++        encoder = BeginEncoder();
++        for (const NSRef<NSString>& label : debugGroups) {
++            [encoder pushDebugGroup:label.Get()];
++        }
++        lastPipeline->Encode(encoder);
++        bindGroups.OnEncoderChanged();
++        immediates.OnEncoderChanged();
++        residentTables.clear();
++        return {};
++    };
++
++    auto MakeDispatchResourcesResident = [&]() {
++        const SyncScopeResourceUsage& scope = resourceUsage.dispatchUsages[currentDispatch];
++        MetalComputePassMakeResourcesResident(GetDevice(), encoder, scope);
++        if (scope.resourceTable != nullptr && residentTables.insert(scope.resourceTable).second) {
++            ToBackend(scope.resourceTable)->UseResources(encoder);
++        }
++    };
+ 
+     Command type;
+-    ImmediateTracker<ComputeImmediatesTracker, id<MTLComputeCommandEncoder>> immediates = {};
+     while (mCommands.NextCommandId(&type)) {
+         switch (type) {
+             case Command::EndComputePass: {
+@@ -762,17 +884,19 @@ MaybeError CommandBuffer::RecordComputePass(CommandRecordingContext* commandCont
+ 
+             case Command::Dispatch: {
+                 DispatchCmd* dispatch = mCommands.NextCommand<DispatchCmd>();
++                DAWN_TRY(BeginNewEncoderIfNeeded());
+ 
+-                // Skip noop dispatches, it can causes issues on some systems.
++                // Skip noop dispatches, it can causes issues on some systems. They still have a
++                // resource usage entry.
+                 if (dispatch->x == 0 || dispatch->y == 0 || dispatch->z == 0) {
++                    currentDispatch++;
+                     break;
+                 }
+ 
+                 bindGroups.Apply(encoder);
+                 storageBufferLengths.Apply(lastPipeline);
+                 immediates.Apply(encoder, &storageBufferLengths);
+-                MetalComputePassMakeResourcesResident(
+-                    GetDevice(), encoder, resourceUsage.dispatchUsages[currentDispatch]);
++                MakeDispatchResourcesResident();
+ 
+                 [encoder dispatchThreadgroups:MTLSizeMake(dispatch->x, dispatch->y, dispatch->z)
+                         threadsPerThreadgroup:lastPipeline->GetLocalWorkGroupSize()];
+@@ -782,12 +906,12 @@ MaybeError CommandBuffer::RecordComputePass(CommandRecordingContext* commandCont
+ 
+             case Command::DispatchIndirect: {
+                 DispatchIndirectCmd* dispatch = mCommands.NextCommand<DispatchIndirectCmd>();
++                DAWN_TRY(BeginNewEncoderIfNeeded());
+ 
+                 bindGroups.Apply(encoder);
+                 storageBufferLengths.Apply(lastPipeline);
+                 immediates.Apply(encoder, &storageBufferLengths);
+-                MetalComputePassMakeResourcesResident(
+-                    GetDevice(), encoder, resourceUsage.dispatchUsages[currentDispatch]);
++                MakeDispatchResourcesResident();
+ 
+                 Buffer* buffer = ToBackend(dispatch->indirectBuffer.Get());
+                 buffer->TrackUsage();
+@@ -842,6 +966,7 @@ MaybeError CommandBuffer::RecordComputePass(CommandRecordingContext* commandCont
+                 mCommands.NextCommand<PopDebugGroupCmd>();
+ 
+                 [encoder popDebugGroup];
++                debugGroups.pop_back();
+                 break;
+             }
+ 
+@@ -849,6 +974,7 @@ MaybeError CommandBuffer::RecordComputePass(CommandRecordingContext* commandCont
+                 PushDebugGroupCmd* cmd = mCommands.NextCommand<PushDebugGroupCmd>();
+                 NSRef<NSString> label = NextNSString(&mCommands, cmd->length);
+                 [encoder pushDebugGroup:label.Get()];
++                debugGroups.push_back(std::move(label));
+                 break;
+             }
+ 
+@@ -866,8 +992,9 @@ MaybeError CommandBuffer::RecordComputePass(CommandRecordingContext* commandCont
+             }
+ 
+             case Command::SetResourceTable: {
+-                return DAWN_UNRECOVERABLE_ERROR(
+-                    "ResourceTable currently not supported in Compute passes on Metal.");
++                SetResourceTableCmd* cmd = mCommands.NextCommand<SetResourceTableCmd>();
++                bindGroups.SetResourceTable(ToBackend(cmd->table.Get()));
++                break;
+             }
+ 
+             default: {
+diff --git a/src/dawn/native/metal/ImmediatesTrackerMTL.h b/src/dawn/native/metal/ImmediatesTrackerMTL.h
+index 544b03d619afa43dacbbab012963937653a41767..587dce588d88667adf49801577ee8dd749f1ad44 100644
+--- a/src/dawn/native/metal/ImmediatesTrackerMTL.h
++++ b/src/dawn/native/metal/ImmediatesTrackerMTL.h
+@@ -59,6 +59,13 @@ class ImmediateTracker : public T {
+   public:
+     ImmediateTracker() = default;
+ 
++    // Called when commands continue in a new encoder: the immediates must be uploaded again.
++    void OnEncoderChanged() {
++        if (this->mLastPipeline != nullptr) {
++            this->mDirty = this->mLastPipeline->GetImmediateMask();
++        }
++    }
++
+     // Applies immediates and buffer length data to the Metal command encoder.
+     // This method uploads both immediate values and storage buffer lengths
+     // to a single buffer, with buffer lengths appended after immediates.
+diff --git a/src/dawn/native/metal/PhysicalDeviceMTL.mm b/src/dawn/native/metal/PhysicalDeviceMTL.mm
+index 704a60fe2e90d4d9e6dccc00d7fe57bfb9929a39..4286272fa3a631ba1d3cda3683082d983de0e955 100644
+--- a/src/dawn/native/metal/PhysicalDeviceMTL.mm
++++ b/src/dawn/native/metal/PhysicalDeviceMTL.mm
+@@ -833,7 +833,11 @@ void PhysicalDevice::InitializeSupportedFeaturesImpl() {
+     if ([*mDevice argumentBuffersSupport] == MTLArgumentBuffersTier2 &&
+         // TODO(crbug.com/473444514): ResourceTable causes timeouts on Intel mac.
+         !gpu_info::IsIntel(GetVendorId())) {
+-        EnableFeature(Feature::ChromiumExperimentalSamplingResourceTable);
++        // Resource tables use gpuResourceID: don't offer them where creating one would lose the
++        // device.
++        if (@available(macOS 13.0, iOS 16.0, *)) {
++            EnableFeature(Feature::ChromiumExperimentalSamplingResourceTable);
++        }
+     }
+ 
+     if (Upscaler::SupportsTemporalUpscale(*mDevice)) {
+diff --git a/src/dawn/native/metal/ResourceTableMTL.h b/src/dawn/native/metal/ResourceTableMTL.h
+index ef6cb9f37118e471ef210c368f335e86a3ae6d1c..70e615bd07fe53b4413545dd4a597c25026dd19e 100644
+--- a/src/dawn/native/metal/ResourceTableMTL.h
++++ b/src/dawn/native/metal/ResourceTableMTL.h
+@@ -71,6 +71,8 @@ class ResourceTable final : public ResourceTableBase {
+     MaybeError UpdateMetadataBuffer(CommandRecordingContext* recordingContext,
+                                     const std::vector<MetadataUpdate>& updates);
+     MaybeError UpdateResourceBindings(const std::vector<ResourceDiff>& diffs);
++    // The textures that must be made resident for the encoders that use the table.
++    std::vector<id<MTLResource>> GatherResidentTextures() const;
+ 
+     NSPRef<id<MTLBuffer>> mArgBuffer;
+     ityp::vector<ResourceTableSlot, Ref<TextureView>> mTextureViews;
+diff --git a/src/dawn/native/metal/ResourceTableMTL.mm b/src/dawn/native/metal/ResourceTableMTL.mm
+index 9c2e72e22087ea13a13dbf836b467c9e664148cd..6c5583b90410702cbad695306293c8d869d0f02b 100644
+--- a/src/dawn/native/metal/ResourceTableMTL.mm
++++ b/src/dawn/native/metal/ResourceTableMTL.mm
+@@ -166,7 +166,11 @@ MaybeError ResourceTable::UpdateResourceBindings(const std::vector<ResourceDiff>
+             MatchVariant(
+                 diff.added,
+                 [&](std::monostate) {
+-                    contents[slot] = MTLResourceID{0};
++                    // The slot is emptied by Remove() or by destroying its texture. Commands that
++                    // were submitted earlier may still be reading the old resource ID from the
++                    // argument buffer, which the CPU writes directly, so it is left in place. New
++                    // commands won't read it: the metadata buffer marks the slot empty and the
++                    // shader substitutes a default resource.
+                     mTextureViews[diff.slot] = nullptr;
+                 },
+                 [&](Ref<TextureViewBase> textureView) {
+@@ -174,6 +178,7 @@ MaybeError ResourceTable::UpdateResourceBindings(const std::vector<ResourceDiff>
+                     // slot is marked as empty in the metadata buffer and the partially-bound
+                     // descriptor array does not require a valid descriptor for unused slots.
+                     if (textureView->GetTexture()->IsDestroyed()) {
++                        mTextureViews[diff.slot] = nullptr;
+                         return;
+                     }
+ 
+@@ -202,17 +207,30 @@ MaybeError ResourceTable::UpdateResourceBindings(const std::vector<ResourceDiff>
+     return {};
+ }
+ 
++std::vector<id<MTLResource>> ResourceTable::GatherResidentTextures() const {
++    std::vector<id<MTLResource>> resources;
++    resources.reserve(size_t(mTextureViews.size()));
++    for (const Ref<TextureView>& view : mTextureViews) {
++        if (view != nullptr && !view->GetTexture()->IsDestroyed() &&
++            view->GetTexture()->HasAccess()) {
++            resources.push_back(view->GetMTLTexture());
++        }
++    }
++    return resources;
++}
++
+ void ResourceTable::UseResources(id<MTLComputeCommandEncoder> encoder) {
+     if (@available(macOS 13.0, iOS 16.0, *)) {
+         Buffer* metadataBuffer = ToBackend(GetMetadataBuffer());
+         auto scopedUse = metadataBuffer->UseInternal();
+         metadataBuffer->TrackUsage();
+ 
+-        for (const Ref<TextureView>& view : mTextureViews) {
+-            if (view != nullptr && !view->GetTexture()->IsDestroyed() &&
+-                view->GetTexture()->HasAccess()) {
+-                [encoder useResource:view->GetMTLTexture() usage:MTLResourceUsageRead];
+-            }
++        // One call for the whole table: tables can have tens of thousands of textures.
++        std::vector<id<MTLResource>> resources = GatherResidentTextures();
++        if (!resources.empty()) {
++            [encoder useResources:resources.data()
++                            count:resources.size()
++                            usage:MTLResourceUsageRead];
+         }
+     } else {
+         DAWN_UNRECOVERABLE_ERROR("ResourceTable requires macOS 13 or iOS 16");
+@@ -225,13 +243,12 @@ void ResourceTable::UseResources(id<MTLRenderCommandEncoder> encoder) {
+         auto scopedUse = metadataBuffer->UseInternal();
+         metadataBuffer->TrackUsage();
+ 
+-        for (const Ref<TextureView>& view : mTextureViews) {
+-            if (view != nullptr && !view->GetTexture()->IsDestroyed() &&
+-                view->GetTexture()->HasAccess()) {
+-                [encoder useResource:view->GetMTLTexture()
+-                               usage:MTLResourceUsageRead
+-                              stages:MTLRenderStageVertex | MTLRenderStageFragment];
+-            }
++        std::vector<id<MTLResource>> resources = GatherResidentTextures();
++        if (!resources.empty()) {
++            [encoder useResources:resources.data()
++                            count:resources.size()
++                            usage:MTLResourceUsageRead
++                           stages:MTLRenderStageVertex | MTLRenderStageFragment];
+         }
+     } else {
+         DAWN_UNRECOVERABLE_ERROR("ResourceTable requires macOS 13 or iOS 16");
+diff --git a/src/dawn/native/metal/UtilsMetal.h b/src/dawn/native/metal/UtilsMetal.h
+index 3416afc39429732881d2d697dd59b673c2818538..741dceb0e91d71888e2199b794e7079ed3b8b1cc 100644
+--- a/src/dawn/native/metal/UtilsMetal.h
++++ b/src/dawn/native/metal/UtilsMetal.h
+@@ -149,6 +149,7 @@ MaybeError EncodeMetalRenderPass(Device* device,
+                                  EncodeInsideRenderPass encodeInside,
+                                  BeginRenderPassCmd* renderPassCmd = nullptr);
+ 
++// Does not handle the resource table: compute passes make it resident once per encoder.
+ void MetalComputePassMakeResourcesResident(DeviceBase* device,
+                                            id<MTLComputeCommandEncoder> encoder,
+                                            const SyncScopeResourceUsage& resourceUsage);
+diff --git a/src/dawn/native/metal/UtilsMetal.mm b/src/dawn/native/metal/UtilsMetal.mm
+index 8319377d8d4765da2f43e9d27bf31b9133fa0e6b..7a94c335a07fc504d24d702e5f378b2ad7af5a29 100644
+--- a/src/dawn/native/metal/UtilsMetal.mm
++++ b/src/dawn/native/metal/UtilsMetal.mm
+@@ -971,9 +971,6 @@ void MetalComputePassMakeResourcesResident(DeviceBase* device,
+     if (device->IsToggleEnabled(Toggle::MetalUseArgumentBuffers)) {
+         MakeResourcesResident(encoder, resourceUsage);
+     }
+-    if (resourceUsage.resourceTable != nullptr) {
+-        ToBackend(resourceUsage.resourceTable)->UseResources(encoder);
+-    }
+ }
+ 
+ MaybeError EncodeEmptyMetalRenderPass(Device* device,
+diff --git a/src/dawn/tests/end2end/AccelerationStructureTests.cpp b/src/dawn/tests/end2end/AccelerationStructureTests.cpp
+index 533454a8fb8db13c67804700d6af21f3cec3a653..14f893e3aa2997c29970b84ac07bf957e4977b3e 100644
+--- a/src/dawn/tests/end2end/AccelerationStructureTests.cpp
++++ b/src/dawn/tests/end2end/AccelerationStructureTests.cpp
+@@ -32,6 +32,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "absl/strings/str_format.h"
+ #include "src/dawn/tests/DawnTest.h"
+ #include "src/dawn/utils/ComboRenderPipelineDescriptor.h"
+ #include "src/dawn/utils/WGPUHelpers.h"
+@@ -2252,5 +2253,297 @@ TEST_P(RayQueryTests, CandidateStateAndBuildSnapshot) {
+ 
+ DAWN_INSTANTIATE_TEST(RayQueryTests, D3D12Backend(), MetalBackend(), VulkanBackend());
+ 
++// Ray queries and a resource table in the same compute shader: a hit picks its texture by index.
++class RayQueryResourceTableTests : public RayQueryTests {
++  protected:
++    std::vector<wgpu::FeatureName> GetRequiredFeatures() override {
++        std::vector<wgpu::FeatureName> features = RayQueryTests::GetRequiredFeatures();
++        if (SupportsFeatures({wgpu::FeatureName::ChromiumExperimentalSamplingResourceTable})) {
++            features.push_back(wgpu::FeatureName::ChromiumExperimentalSamplingResourceTable);
++        }
++        return features;
++    }
++
++    void SetUp() override {
++        RayQueryTests::SetUp();
++        if (IsSkipped()) {
++            return;
++        }
++        DAWN_TEST_UNSUPPORTED_IF(
++            !device.HasFeature(wgpu::FeatureName::ChromiumExperimentalSamplingResourceTable));
++    }
++
++    wgpu::Texture MakeU32Texture(uint32_t value) {
++        wgpu::TextureDescriptor desc{
++            .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst,
++            .size = {1, 1},
++            .format = wgpu::TextureFormat::R32Uint,
++        };
++        wgpu::Texture texture = device.CreateTexture(&desc);
++        wgpu::TexelCopyTextureInfo dst = utils::CreateTexelCopyTextureInfo(texture);
++        wgpu::TexelCopyBufferLayout layout = {};
++        wgpu::Extent3D size = {1, 1, 1};
++        queue.WriteTexture(&dst, &value, sizeof(value), &layout, &size);
++        return texture;
++    }
++};
++
++TEST_P(RayQueryResourceTableTests, HitPicksTextureByIndex) {
++    wgpu::AccelerationStructure blas = CreateBuiltTriangleBlas();
++    wgpu::AccelerationStructure tlas = CreateTlas(2);
++    WriteInstances(tlas, 0, {blas}, {MakeInstance(0, 0), MakeInstance(0, 1, {2, 0, 0})});
++    Build(tlas, {}, 2);
++
++    // Slot 3 stays empty: a miss reads it.
++    wgpu::ResourceTableDescriptor tableDesc{.size = 4};
++    wgpu::ResourceTable table = device.CreateResourceTable(&tableDesc);
++    std::array<wgpu::Texture, 2> textures = {MakeU32Texture(111), MakeU32Texture(222)};
++    for (uint32_t i = 0; i < 2; ++i) {
++        wgpu::BindingResource resource = {.textureView = textures[i].CreateView()};
++        EXPECT_EQ(wgpu::Status::Success, table.Update(i, &resource));
++    }
++
++    wgpu::ComputePipelineDescriptor descriptor;
++    descriptor.compute.module = utils::CreateShaderModule(device, R"(
++        enable chromium_experimental_ray_query;
++        enable chromium_experimental_resource_table;
++        @group(0) @binding(0) var tlas : acceleration_structure;
++        @group(0) @binding(1) var<storage, read> rays : array<vec4f>;
++        @group(0) @binding(2) var<storage, read_write> results : array<u32>;
++        @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id : vec3u) {
++            var rq : ray_query;
++            rayQueryInitialize(&rq, tlas,
++                               RayDesc(0u, 0xFFu, 0.0, 100.0, rays[id.x].xyz, vec3f(0, 0, 1)));
++            while (rayQueryProceed(&rq)) {
++                rayQueryConfirmIntersection(&rq);
++            }
++            let hit = rayQueryGetCommittedIntersection(&rq);
++            var slot = 3u;
++            if (hit.kind != 0u) {
++                slot = hit.instance_custom_data;
++            }
++            results[id.x] = textureLoad(getResource<texture_2d<u32>>(slot), vec2u(0), 0).x;
++        }
++    )");
++    wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&descriptor);
++
++    std::vector<float> rays = {0.25, 0.25, 0, 0, 2.25, 0.25, 0, 0, 5, 5, 0, 0};
++    wgpu::Buffer rayBuffer = utils::CreateBufferFromData(
++        device, rays.data(), rays.size() * sizeof(float), wgpu::BufferUsage::Storage);
++    wgpu::Buffer results =
++        CreateBuffer(3 * sizeof(uint32_t), wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc);
++
++    wgpu::AccelerationStructureBindingEntry accelerationStructureEntry;
++    accelerationStructureEntry.accelerationStructure = tlas;
++    std::array<wgpu::BindGroupEntry, 3> entries;
++    entries[0].binding = 0;
++    entries[0].nextInChain = &accelerationStructureEntry;
++    entries[1].binding = 1;
++    entries[1].buffer = rayBuffer;
++    entries[2].binding = 2;
++    entries[2].buffer = results;
++    wgpu::BindGroupDescriptor bindGroupDescriptor;
++    bindGroupDescriptor.layout = pipeline.GetBindGroupLayout(0);
++    bindGroupDescriptor.entryCount = entries.size();
++    bindGroupDescriptor.entries = entries.data();
++    wgpu::BindGroup bindGroup = device.CreateBindGroup(&bindGroupDescriptor);
++
++    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++    wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++    pass.SetPipeline(pipeline);
++    pass.SetBindGroup(0, bindGroup);
++    pass.SetResourceTable(table);
++    pass.DispatchWorkgroups(3);
++    pass.End();
++    wgpu::CommandBuffer commands = encoder.Finish();
++    queue.Submit(1, &commands);
++
++    uint32_t expected[] = {111, 222, 0};
++    EXPECT_BUFFER_U32_RANGE_EQ(expected, results, 0, 3);
++}
++
++// On Metal, buffers and acceleration structures take buffer slots from 0 up and a resource table
++// takes slots 28 and 29: a layout that uses a resource table can have 28 of them, not 29 (refused
++// at creation). A pipeline without a table can use slot 28: the table must be bound again for the
++// next pipeline that uses it, in the same pass.
++TEST_P(RayQueryResourceTableTests, MetalBufferSlotsWithTable) {
++    DAWN_TEST_UNSUPPORTED_IF(!IsMetal());
++    DAWN_TEST_UNSUPPORTED_IF(HasToggleEnabled("metal_use_argument_buffers"));
++
++    // The resource table counts as one storage buffer in the frontend limits.
++    constexpr uint32_t kAccelerationStructures = 16;
++    constexpr uint32_t kStorageBuffers = 7;
++    constexpr uint32_t kUniformBuffers = 5;
++
++    // 16 acceleration structures (bindings 0-15), 7 storage buffers (16-22), uniform buffers (32-).
++    auto MakeBindGroupLayout = [&](uint32_t uniformBuffers) {
++        wgpu::AccelerationStructureBindingLayout asLayout;
++        std::vector<wgpu::BindGroupLayoutEntry> entries;
++        for (uint32_t i = 0; i < kAccelerationStructures; ++i) {
++            wgpu::BindGroupLayoutEntry& e = entries.emplace_back();
++            e.binding = i;
++            e.visibility = wgpu::ShaderStage::Compute;
++            e.nextInChain = &asLayout;
++        }
++        for (uint32_t i = 0; i < kStorageBuffers; ++i) {
++            wgpu::BindGroupLayoutEntry& e = entries.emplace_back();
++            e.binding = 16 + i;
++            e.visibility = wgpu::ShaderStage::Compute;
++            e.buffer.type = wgpu::BufferBindingType::Storage;
++        }
++        for (uint32_t i = 0; i < uniformBuffers; ++i) {
++            wgpu::BindGroupLayoutEntry& e = entries.emplace_back();
++            e.binding = 32 + i;
++            e.visibility = wgpu::ShaderStage::Compute;
++            e.buffer.type = wgpu::BufferBindingType::Uniform;
++        }
++        wgpu::BindGroupLayoutDescriptor desc;
++        desc.entryCount = entries.size();
++        desc.entries = entries.data();
++        return device.CreateBindGroupLayout(&desc);
++    };
++    auto MakeLayout = [&](const wgpu::BindGroupLayout& bgl, bool usesTable) {
++        wgpu::PipelineLayoutResourceTable plTable;
++        plTable.usesResourceTable = usesTable;
++        wgpu::PipelineLayoutDescriptor desc{
++            .nextInChain = &plTable, .bindGroupLayoutCount = 1, .bindGroupLayouts = &bgl};
++        return device.CreatePipelineLayout(&desc);
++    };
++
++    // 29 slots: refused with a clear message, and only with a table.
++    wgpu::BindGroupLayout bgl29 = MakeBindGroupLayout(kUniformBuffers + 1);
++    ASSERT_DEVICE_ERROR_MSG(MakeLayout(bgl29, true),
++                            testing::HasSubstr("only 29 are available on Metal"));
++    wgpu::PipelineLayout layout29 = MakeLayout(bgl29, false);
++
++    // s[i][0] = sum of the uniforms + i; with a table, s[i][1] = table[i % 2].
++    auto MakePipeline = [&](const wgpu::PipelineLayout& layout, uint32_t uniformBuffers,
++                            bool usesTable) {
++        std::string shader = "enable chromium_experimental_ray_query;\n";
++        if (usesTable) {
++            shader += "enable chromium_experimental_resource_table;\n";
++        }
++        for (uint32_t i = 0; i < kAccelerationStructures; ++i) {
++            shader +=
++                absl::StrFormat("@group(0) @binding(%u) var as%u : acceleration_structure;\n", i, i);
++        }
++        for (uint32_t i = 0; i < kStorageBuffers; ++i) {
++            shader += absl::StrFormat(
++                "@group(0) @binding(%u) var<storage, read_write> s%u : array<u32, 2>;\n", 16 + i,
++                i);
++        }
++        std::string sum = "0u";
++        for (uint32_t i = 0; i < uniformBuffers; ++i) {
++            shader +=
++                absl::StrFormat("@group(0) @binding(%u) var<uniform> u%u : vec4u;\n", 32 + i, i);
++            sum += absl::StrFormat(" + u%u.x", i);
++        }
++        shader += "@compute @workgroup_size(1) fn main() {\n";
++        for (uint32_t i = 0; i < kAccelerationStructures; ++i) {
++            shader += absl::StrFormat(
++                "  { var rq : ray_query; rayQueryInitialize(&rq, as%u, RayDesc(0u, 0xFFu, 0.0, "
++                "1.0, vec3f(5), vec3f(0, 0, 1))); _ = rayQueryProceed(&rq); }\n",
++                i);
++        }
++        for (uint32_t i = 0; i < kStorageBuffers; ++i) {
++            shader += absl::StrFormat("  s%u[0] = %s + %uu;\n", i, sum, i);
++            if (usesTable) {
++                shader += absl::StrFormat(
++                    "  s%u[1] = textureLoad(getResource<texture_2d<u32>>(%u), vec2u(0), 0).x;\n",
++                    i, i % 2);
++            }
++        }
++        shader += "}\n";
++
++        wgpu::ComputePipelineDescriptor descriptor;
++        descriptor.layout = layout;
++        descriptor.compute.module = utils::CreateShaderModule(device, shader);
++        return device.CreateComputePipeline(&descriptor);
++    };
++
++    wgpu::AccelerationStructure tlas = CreateBuiltTlas(CreateBuiltTriangleBlas());
++    std::vector<wgpu::Buffer> uniforms;
++    for (uint32_t i = 0; i < kUniformBuffers + 1; ++i) {
++        uint32_t value[4] = {10u << (4 * i), 0, 0, 0};
++        uniforms.push_back(
++            utils::CreateBufferFromData(device, value, sizeof(value), wgpu::BufferUsage::Uniform));
++    }
++    auto MakeBindGroup = [&](const wgpu::BindGroupLayout& bgl, uint32_t uniformBuffers,
++                             std::vector<wgpu::Buffer>* storage) {
++        std::vector<wgpu::AccelerationStructureBindingEntry> asEntries(kAccelerationStructures);
++        std::vector<wgpu::BindGroupEntry> entries;
++        for (uint32_t i = 0; i < kAccelerationStructures; ++i) {
++            asEntries[i].accelerationStructure = tlas;
++            wgpu::BindGroupEntry& e = entries.emplace_back();
++            e.binding = i;
++            e.nextInChain = &asEntries[i];
++        }
++        for (uint32_t i = 0; i < kStorageBuffers; ++i) {
++            storage->push_back(
++                CreateBuffer(8, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc));
++            wgpu::BindGroupEntry& e = entries.emplace_back();
++            e.binding = 16 + i;
++            e.buffer = storage->back();
++        }
++        for (uint32_t i = 0; i < uniformBuffers; ++i) {
++            wgpu::BindGroupEntry& e = entries.emplace_back();
++            e.binding = 32 + i;
++            e.buffer = uniforms[i];
++        }
++        wgpu::BindGroupDescriptor desc;
++        desc.layout = bgl;
++        desc.entryCount = entries.size();
++        desc.entries = entries.data();
++        return device.CreateBindGroup(&desc);
++    };
++
++    // 28 slots with a table, 29 without.
++    wgpu::BindGroupLayout bgl28 = MakeBindGroupLayout(kUniformBuffers);
++    wgpu::ComputePipeline withTable =
++        MakePipeline(MakeLayout(bgl28, true), kUniformBuffers, true);
++    wgpu::ComputePipeline withoutTable = MakePipeline(layout29, kUniformBuffers + 1, false);
++    std::vector<wgpu::Buffer> storage28;
++    std::vector<wgpu::Buffer> storage29;
++    std::vector<wgpu::Buffer> storageAfter;
++    wgpu::BindGroup bindGroup28 = MakeBindGroup(bgl28, kUniformBuffers, &storage28);
++    wgpu::BindGroup bindGroup29 = MakeBindGroup(bgl29, kUniformBuffers + 1, &storage29);
++    wgpu::BindGroup bindGroupAfter = MakeBindGroup(bgl28, kUniformBuffers, &storageAfter);
++
++    std::array<wgpu::Texture, 2> textures = {MakeU32Texture(1000), MakeU32Texture(2000)};
++    wgpu::ResourceTableDescriptor tableDesc{.size = 2};
++    wgpu::ResourceTable table = device.CreateResourceTable(&tableDesc);
++    for (uint32_t i = 0; i < 2; ++i) {
++        wgpu::BindingResource resource = {.textureView = textures[i].CreateView()};
++        EXPECT_EQ(wgpu::Status::Success, table.Update(i, &resource));
++    }
++
++    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++    wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++    pass.SetResourceTable(table);
++    pass.SetPipeline(withTable);
++    pass.SetBindGroup(0, bindGroup28);
++    pass.DispatchWorkgroups(1);
++    pass.SetPipeline(withoutTable);
++    pass.SetBindGroup(0, bindGroup29);
++    pass.DispatchWorkgroups(1);
++    pass.SetPipeline(withTable);
++    pass.SetBindGroup(0, bindGroupAfter);
++    pass.DispatchWorkgroups(1);
++    pass.End();
++    wgpu::CommandBuffer commands = encoder.Finish();
++    queue.Submit(1, &commands);
++
++    uint32_t sum28 = 10 + 160 + 2560 + 40960 + 655360;
++    uint32_t sum29 = sum28 + 10485760;
++    for (uint32_t i = 0; i < kStorageBuffers; ++i) {
++        uint32_t expected[] = {sum28 + i, i % 2 == 0 ? 1000u : 2000u};
++        EXPECT_BUFFER_U32_RANGE_EQ(expected, storage28[i], 0, 2) << "first dispatch " << i;
++        EXPECT_BUFFER_U32_EQ(sum29 + i, storage29[i], 0) << "dispatch without table " << i;
++        EXPECT_BUFFER_U32_RANGE_EQ(expected, storageAfter[i], 0, 2) << "last dispatch " << i;
++    }
++}
++
++DAWN_INSTANTIATE_TEST(RayQueryResourceTableTests, D3D12Backend(), MetalBackend(), VulkanBackend());
++
+ }  // anonymous namespace
+ }  // namespace dawn
+diff --git a/src/dawn/tests/end2end/ImmediateDataTests.cpp b/src/dawn/tests/end2end/ImmediateDataTests.cpp
+index df24ce0154bd5d006c589825868741e04ca9b593..f6a2eba1df864f40897b6c8329f472f6b016b716 100644
+--- a/src/dawn/tests/end2end/ImmediateDataTests.cpp
++++ b/src/dawn/tests/end2end/ImmediateDataTests.cpp
+@@ -1265,9 +1265,6 @@ class ImmediateDataWithResourceTableTests : public DawnTest {
+ // The VVL will complain if the resource table is not correctly rebound (with
+ // --enable-backend-validation).
+ TEST_P(ImmediateDataWithResourceTableTests, ResourceTableReboundOnDifferentImmediateSize) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::BindGroupLayout bgl = utils::MakeBindGroupLayout(
+         device, {{0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage}});
+ 
+diff --git a/src/dawn/tests/end2end/ResourceTableTests.cpp b/src/dawn/tests/end2end/ResourceTableTests.cpp
+index 5204582e197a8a282c5f9e52a81d86915b1ddaaa..3613ee861ac1375f57be164db6c9eae20ee64c4b 100644
+--- a/src/dawn/tests/end2end/ResourceTableTests.cpp
++++ b/src/dawn/tests/end2end/ResourceTableTests.cpp
+@@ -25,6 +25,8 @@
+ // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
++#include <algorithm>
++#include <array>
+ #include <string>
+ #include <unordered_set>
+ #include <utility>
+@@ -582,9 +584,6 @@ TEST_P(ResourceTableTests, RecyclingDoesntReuseTooSmallAllocation) {
+ 
+ // Test WGSL `hasResource` reflects the state of the resource table.
+ TEST_P(ResourceTableTests, HasResourceOneTexture) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::TextureDescriptor tDesc{
+         .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding,
+         .size = {1, 1},
+@@ -609,9 +608,6 @@ TEST_P(ResourceTableTests, HasResourceOneTexture) {
+ 
+ // Test WGSL `hasResource` reflects the state of the resource table.
+ TEST_P(ResourceTableTests, HasResourceFilterableToUnfilterable) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::TextureDescriptor tDesc{
+         .usage = wgpu::TextureUsage::TextureBinding,
+         .size = {1, 1},
+@@ -627,9 +623,6 @@ TEST_P(ResourceTableTests, HasResourceFilterableToUnfilterable) {
+ // Test that calling texture.Destroy() implicitly hides it.
+ // Note: Similar tests for EndAccess are implemented in SharedTextureMemoryResourceTableTests.
+ TEST_P(ResourceTableTests, HasResourceOneTextureDestroy) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::TextureDescriptor tDesc{
+         .usage = wgpu::TextureUsage::TextureBinding,
+         .size = {1, 1},
+@@ -649,9 +642,6 @@ TEST_P(ResourceTableTests, HasResourceOneTextureDestroy) {
+ 
+ // Test that a texture used multiple times in the same table has its availability correctly updated.
+ TEST_P(ResourceTableTests, HasResourceSameTextureMultipleTimes) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::TextureDescriptor tDesc{
+         .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding,
+         .size = {1, 1},
+@@ -682,9 +672,6 @@ TEST_P(ResourceTableTests, HasResourceSameTextureMultipleTimes) {
+ // as available.
+ // Note: Similar tests for EndAccess are implemented in SharedTextureMemoryResourceTableTests.
+ TEST_P(ResourceTableTests, HasResourceUpdateWithTextureAlreadyDestroyed) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::TextureDescriptor tDesc{
+         .usage = wgpu::TextureUsage::TextureBinding,
+         .size = {1, 1},
+@@ -701,9 +688,6 @@ TEST_P(ResourceTableTests, HasResourceUpdateWithTextureAlreadyDestroyed) {
+ // Test that a texture used in multiple resource tables has its availability correctly updated.
+ // Note: Similar tests for EndAccess are implemented in SharedTextureMemoryResourceTableTests.
+ TEST_P(ResourceTableTests, HasResourceSameTextureMultipleTables) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::TextureDescriptor tDesc{
+         .usage = wgpu::TextureUsage::TextureBinding,
+         .size = {1, 1},
+@@ -725,9 +709,6 @@ TEST_P(ResourceTableTests, HasResourceSameTextureMultipleTables) {
+ 
+ // Test that texture availabililty is controlled per-texture.
+ TEST_P(ResourceTableTests, HasResourceMultipleTexturesTable) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::TextureDescriptor tDesc{
+         .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding,
+         .size = {1, 1},
+@@ -867,9 +848,6 @@ TEST_P(ResourceTableTests, ImplicitHidingRender) {
+ // and dynamically unhide it for the next dispatch (by removing the storage write)
+ // all within a single compute pass.
+ TEST_P(ResourceTableTests, ImplicitHidingComputeMidPass) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::ShaderModule module = utils::CreateShaderModule(device, R"(
+         enable chromium_experimental_resource_table;
+ 
+@@ -1435,9 +1413,6 @@ std::vector<ResourceDescForTypeIDCase> MakeDescForTypeIDCases() {
+ 
+ // Test that hasResource() works as expected for all supported resources in WGSL.
+ TEST_P(ResourceTableTests, HasResourceCompatibilityAllTypes) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // We rely on RGBA32Float being unfilterable for this test so that we can test both filterable /
+     // unfilterable float without needing any additional extensions.
+     DAWN_ASSERT(!device.HasFeature(wgpu::FeatureName::Float32Filterable));
+@@ -1473,9 +1448,6 @@ TEST_P(ResourceTableTests, HasResourceCompatibilityAllTypes) {
+ 
+ // Test that calling hasResource() with values outside of the resource table size returns false.
+ TEST_P(ResourceTableTests, HasResourceOOBIsFalse) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // Create the test pipeline
+     wgpu::ShaderModule module = utils::CreateShaderModule(device, R"(
+         enable chromium_experimental_resource_table;
+@@ -1548,9 +1520,6 @@ TEST_P(ResourceTableTests, HasResourceOOBIsFalse) {
+ // test (that's for the CTS) but tries to check a few different interesting cases (MS, DS, Cube, 2D
+ // array).
+ TEST_P(ResourceTableTests, DefaultBindingsAreZeroAndSizeOne) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // Create the test pipeline
+     wgpu::ShaderModule module = utils::CreateShaderModule(device, R"(
+         enable chromium_experimental_resource_table;
+@@ -2129,9 +2098,6 @@ TEST_P(ResourceTableTests, RemoveThenAddSamplerMultipleInSameSlot) {
+ 
+ // Test what happens when we add more than kD3D12MaxUniqueSamplers unique samplers
+ TEST_P(ResourceTableTests, AddUniqueSamplersOverLimit) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // TODO(https://issues.chromium.org/issues/490066027): Fails on Mali G78
+     DAWN_SUPPRESS_TEST_IF(IsAndroid() && IsARM());
+ 
+@@ -2184,8 +2150,6 @@ TEST_P(ResourceTableTests, AddUniqueSamplersOverLimit) {
+ // Test what happens when we bind the maximum number of BindGroup samplers across all shader stages
+ // alongside a ResourceTable with kD3D12MaxUniqueSamplers unique samplers, and when we add one more.
+ TEST_P(ResourceTableTests, AddUniqueSamplersOverLimitWithBindGroups) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+     // TODO(https://issues.chromium.org/issues/490066027): Fails on Mali G78
+     DAWN_SUPPRESS_TEST_IF(IsAndroid() && IsARM());
+ 
+@@ -2283,9 +2247,6 @@ TEST_P(ResourceTableTests, AddUniqueSamplersOverLimitWithBindGroups) {
+ // duplicate sampler is added back. On D3D12, internally this may result in a new sampler index,
+ // which should be fine.
+ TEST_P(ResourceTableTests, RemoveAddDuplicateSampler) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // TODO(https://issues.chromium.org/issues/490066027): Fails on Mali G78
+     DAWN_SUPPRESS_TEST_IF(IsAndroid() && IsARM());
+ 
+@@ -2346,9 +2307,6 @@ TEST_P(ResourceTableTests, RemoveAddDuplicateSampler) {
+ // are duplicates. We test this by creating a table of size 2*2048, add 2048 unique samplers in the
+ // first half of the table, then add the same set of sampers in the second half of the table.
+ TEST_P(ResourceTableTests, AddDuplicateSamplersTwice) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // TODO(https://issues.chromium.org/issues/490066027): Fails on Mali G78
+     DAWN_SUPPRESS_TEST_IF(IsAndroid() && IsARM());
+ 
+@@ -2401,9 +2359,6 @@ TEST_P(ResourceTableTests, AddDuplicateSamplersTwice) {
+ // and draws again, making sure this is supported. Effectively, this tests that the resource table
+ // correctly handles removal of samplers.
+ TEST_P(ResourceTableTests, AddAndRemoveMaxSamplersTwice) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // TODO(https://issues.chromium.org/issues/490066027): Fails on Mali G78
+     DAWN_SUPPRESS_TEST_IF(IsAndroid() && IsARM());
+     // TODO(https://issues.chromium.org/issues/512829734): Fails on Vulkan if
+@@ -2627,9 +2582,6 @@ TEST_P(ResourceTableTests, RemoveThenAddTextureMultipleInSameSlot) {
+ 
+ // Check that zero-initialization of the resources happens implicitly
+ TEST_P(ResourceTableTests, ImplicitZeroInit) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // Create the pipeline reading back from the texture.
+     wgpu::ShaderModule module = utils::CreateShaderModule(device, R"(
+         enable chromium_experimental_resource_table;
+@@ -2828,9 +2780,6 @@ TEST_P(ResourceTableTests, UpdateAfterRemoveRequiresGPUIsFinished_ErrorBindGroup
+ 
+ // Check that Update and Insert make the new binding visible in the resource table.
+ TEST_P(ResourceTableTests, UpdateAndInsertMakeBindingVisible) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     wgpu::ResourceTable table = MakeResourceTable(2);
+ 
+     // Before we do anything, the table has no valid entries.
+@@ -2850,9 +2799,6 @@ TEST_P(ResourceTableTests, UpdateAndInsertMakeBindingVisible) {
+ // Check that Remove instantly makes the binding not visible, both for entries added with
+ // Update and Insert.
+ TEST_P(ResourceTableTests, RemoveMakeBindingInvalid) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // Fill a resource table with both Update and Insert.
+     wgpu::ResourceTable table = MakeResourceTable(2);
+ 
+@@ -2874,9 +2820,6 @@ TEST_P(ResourceTableTests, RemoveMakeBindingInvalid) {
+ 
+ // Check that removing a binding and adding a different one works.
+ TEST_P(ResourceTableTests, ReplaceBinding) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // Create the test resource table.
+     wgpu::ResourceTable table = MakeResourceTable(1);
+     wgpu::BindingResource resource = {.textureView = MakeU8View(19)};
+@@ -2897,9 +2840,6 @@ TEST_P(ResourceTableTests, ReplaceBinding) {
+ 
+ // Check that removing a binding and adding it back works.
+ TEST_P(ResourceTableTests, ReplaceWithSameBinding) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     // Create the test resource table.
+     wgpu::ResourceTable table = MakeResourceTable(1);
+     wgpu::BindingResource resource = {.textureView = MakeU8View(19)};
+@@ -2919,9 +2859,6 @@ TEST_P(ResourceTableTests, ReplaceWithSameBinding) {
+ 
+ // Check that setting multiple resource table, on per dispatch, on a single pass works.
+ TEST_P(ResourceTableTests, SingleComputePassMultipleResourceTables) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+-
+     std::vector<wgpu::BindingResource> resources;
+ 
+     wgpu::ResourceTable table0 = MakeResourceTable(2);
+@@ -3069,8 +3006,6 @@ TEST_P(ResourceTableTests, DestroyDeviceThenResourceTable) {
+ // Test dynamic filterability validation when sampling an unfilterable f32 texture (both bindless
+ // and bindful) with bindless filtering vs. non-filtering samplers.
+ TEST_P(ResourceTableTests, UnfilterableTextureWithBindlessSampler) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF(IsMetal());
+     // TODO(https://issues.chromium.org/issues/490066027): Fails on Mali G78
+     DAWN_SUPPRESS_TEST_IF(IsAndroid() && IsARM());
+     DAWN_ASSERT(!device.HasFeature(wgpu::FeatureName::Float32Filterable));
+@@ -3156,6 +3091,682 @@ TEST_P(ResourceTableTests, UnfilterableTextureWithBindlessSampler) {
+ 
+ DAWN_INSTANTIATE_TEST(ResourceTableTests, D3D12Backend(), MetalBackend(), VulkanBackend());
+ 
++// Tests of resource tables in compute passes: what a path tracer needs, textures picked by an index
++// computed in the shader. They run on all backends so that results can be compared with D3D12.
++class ResourceTableComputeTests : public ResourceTableTests {
++  protected:
++    // A 1x1 R32Uint texture that holds `value`.
++    wgpu::Texture MakeU32Texture(uint32_t value,
++                                 wgpu::TextureUsage extraUsage = wgpu::TextureUsage::None) {
++        wgpu::TextureDescriptor desc{
++            .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst | extraUsage,
++            .size = {1, 1},
++            .format = wgpu::TextureFormat::R32Uint,
++        };
++        wgpu::Texture texture = device.CreateTexture(&desc);
++        wgpu::TexelCopyTextureInfo dst = utils::CreateTexelCopyTextureInfo(texture);
++        wgpu::TexelCopyBufferLayout layout = {};
++        wgpu::Extent3D size = {1, 1, 1};
++        queue.WriteTexture(&dst, &value, sizeof(value), &layout, &size);
++        return texture;
++    }
++
++    void SetSlot(const wgpu::ResourceTable& table, uint32_t slot, const wgpu::Texture& texture) {
++        wgpu::BindingResource resource = {.textureView = CreateViewForTable(texture)};
++        EXPECT_EQ(wgpu::Status::Success, table.Update(slot, &resource));
++    }
++
++    wgpu::Buffer MakeResultBuffer(uint32_t count) {
++        wgpu::BufferDescriptor desc = {
++            .usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc,
++            .size = sizeof(uint32_t) * count,
++        };
++        return device.CreateBuffer(&desc);
++    }
++
++    wgpu::Buffer MakeU32Buffer(const std::vector<uint32_t>& data, wgpu::BufferUsage usage) {
++        return utils::CreateBufferFromData(device, data.data(), data.size() * sizeof(uint32_t),
++                                           usage);
++    }
++
++    // results[i] = table[slots[i]].x for every i.
++    wgpu::ComputePipeline MakeReadSlotsPipeline() {
++        wgpu::BindGroupLayout bgl = utils::MakeBindGroupLayout(
++            device, {{0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage},
++                     {1, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::ReadOnlyStorage}});
++        wgpu::ComputePipelineDescriptor desc;
++        desc.layout = MakePipelineLayoutWithTable({bgl});
++        desc.compute.module = utils::CreateShaderModule(device, R"(
++            enable chromium_experimental_resource_table;
++            @group(0) @binding(0) var<storage, read_write> results : array<u32>;
++            @group(0) @binding(1) var<storage, read> slots : array<u32>;
++            @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id : vec3u) {
++                if (id.x >= arrayLength(&slots)) {
++                    return;
++                }
++                let t = getResource<texture_2d<u32>>(slots[id.x]);
++                results[id.x] = textureLoad(t, vec2u(0), 0).x;
++            }
++        )");
++        return device.CreateComputePipeline(&desc);
++    }
++
++    // Reads table[slots[i]] for every i in one dispatch and checks the results.
++    void ExpectSlots(const wgpu::ResourceTable& table,
++                     const std::vector<uint32_t>& slots,
++                     const std::vector<uint32_t>& expected) {
++        DAWN_ASSERT(slots.size() == expected.size());
++        if (!mReadSlots) {
++            mReadSlots = MakeReadSlotsPipeline();
++        }
++        uint32_t count = uint32_t(slots.size());
++        wgpu::Buffer results = MakeResultBuffer(count);
++        wgpu::Buffer slotBuffer = MakeU32Buffer(slots, wgpu::BufferUsage::Storage);
++        wgpu::BindGroup bg = utils::MakeBindGroup(device, mReadSlots.GetBindGroupLayout(0),
++                                                  {{0, results}, {1, slotBuffer}});
++
++        wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++        wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++        pass.SetResourceTable(table);
++        pass.SetPipeline(mReadSlots);
++        pass.SetBindGroup(0, bg);
++        pass.DispatchWorkgroups((count + 63) / 64);
++        pass.End();
++        wgpu::CommandBuffer commands = encoder.Finish();
++        queue.Submit(1, &commands);
++
++        EXPECT_BUFFER_U32_RANGE_EQ(expected.data(), results, 0, count);
++    }
++
++    wgpu::ComputePipeline mReadSlots;
++};
++
++// Two textures read by index in one dispatch.
++TEST_P(ResourceTableComputeTests, ProbeTwoTexturesByIndex) {
++    wgpu::BindGroupLayout bgl = utils::MakeBindGroupLayout(
++        device, {{0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage}});
++    wgpu::ComputePipelineDescriptor desc;
++    desc.layout = MakePipelineLayoutWithTable({bgl});
++    desc.compute.module = utils::CreateShaderModule(device, R"(
++        enable chromium_experimental_resource_table;
++        @group(0) @binding(0) var<storage, read_write> o: array<vec4f>;
++        @compute @workgroup_size(2) fn main(@builtin(global_invocation_id) g: vec3u) {
++            o[g.x] = textureLoad(getResource<texture_2d<f32>>(g.x), vec2u(0), 0);
++        }
++    )");
++    wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&desc);
++
++    wgpu::ResourceTable table = MakeResourceTable(2);
++    std::array<utils::RGBA8, 2> colors = {utils::RGBA8::kRed, utils::RGBA8::kBlue};
++    for (uint32_t i = 0; i < 2; ++i) {
++        wgpu::TextureDescriptor tDesc{
++            .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst,
++            .size = {1, 1},
++            .format = wgpu::TextureFormat::RGBA8Unorm,
++        };
++        wgpu::Texture texture = device.CreateTexture(&tDesc);
++        wgpu::TexelCopyTextureInfo dst = utils::CreateTexelCopyTextureInfo(texture);
++        wgpu::TexelCopyBufferLayout layout = {};
++        wgpu::Extent3D size = {1, 1, 1};
++        queue.WriteTexture(&dst, &colors[i], sizeof(utils::RGBA8), &layout, &size);
++        wgpu::BindingResource resource = {.textureView = texture.CreateView()};
++        EXPECT_EQ(wgpu::Status::Success, table.Update(i, &resource));
++    }
++
++    wgpu::BufferDescriptor bDesc = {
++        .usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc,
++        .size = 32,
++    };
++    wgpu::Buffer out = device.CreateBuffer(&bDesc);
++    wgpu::BindGroup bg = utils::MakeBindGroup(device, bgl, {{0, out}});
++
++    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++    wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++    pass.SetPipeline(pipeline);
++    pass.SetBindGroup(0, bg);
++    pass.SetResourceTable(table);
++    pass.DispatchWorkgroups(1);
++    pass.End();
++    wgpu::CommandBuffer commands = encoder.Finish();
++    queue.Submit(1, &commands);
++
++    float expected[] = {1, 0, 0, 1, 0, 0, 1, 1};
++    EXPECT_BUFFER_FLOAT_RANGE_EQ(expected, out, 0, 8);
++}
++
++// An index outside the table, an empty slot, a removed slot and a slot of another type all read
++// the default resource, which is zero.
++TEST_P(ResourceTableComputeTests, OutOfRangeAndEmptySlotsReadZero) {
++    wgpu::ResourceTable table = MakeResourceTable(4);
++    wgpu::Texture value = MakeU32Texture(42);
++    SetSlot(table, 0, value);
++
++    wgpu::TextureDescriptor floatDesc{
++        .usage = wgpu::TextureUsage::TextureBinding,
++        .size = {1, 1},
++        .format = wgpu::TextureFormat::RGBA8Unorm,
++    };
++    SetSlot(table, 2, device.CreateTexture(&floatDesc));
++    SetSlot(table, 3, MakeU32Texture(7));
++    EXPECT_EQ(wgpu::Status::Success, table.Remove(3));
++
++    ExpectSlots(table, {0, 1, 2, 3, 4, 100, 0x8000'0000u, 0xFFFF'FFFFu},
++                {42, 0, 0, 0, 0, 0, 0, 0});
++}
++
++// Indirect dispatches read the table.
++TEST_P(ResourceTableComputeTests, IndirectDispatch) {
++    wgpu::ResourceTable table = MakeResourceTable(4);
++    std::vector<wgpu::Texture> textures;
++    for (uint32_t i = 0; i < 4; ++i) {
++        textures.push_back(MakeU32Texture(10 + i));
++        SetSlot(table, i, textures.back());
++    }
++
++    wgpu::ComputePipeline pipeline = MakeReadSlotsPipeline();
++    std::vector<uint32_t> slots = {3, 2, 1, 0, 9};
++    wgpu::Buffer results = MakeResultBuffer(5);
++    wgpu::Buffer slotBuffer = MakeU32Buffer(slots, wgpu::BufferUsage::Storage);
++    wgpu::Buffer indirect = MakeU32Buffer({1, 1, 1}, wgpu::BufferUsage::Indirect);
++    wgpu::BindGroup bg = utils::MakeBindGroup(device, pipeline.GetBindGroupLayout(0),
++                                              {{0, results}, {1, slotBuffer}});
++
++    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++    wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++    pass.SetResourceTable(table);
++    pass.SetPipeline(pipeline);
++    pass.SetBindGroup(0, bg);
++    pass.DispatchWorkgroupsIndirect(indirect, 0);
++    pass.End();
++    wgpu::CommandBuffer commands = encoder.Finish();
++    queue.Submit(1, &commands);
++
++    uint32_t expected[] = {13, 12, 11, 10, 0};
++    EXPECT_BUFFER_U32_RANGE_EQ(expected, results, 0, 5);
++}
++
++// Several pipelines, a pipeline without a table, table changes and immediates in one pass.
++TEST_P(ResourceTableComputeTests, SeveralPipelinesAndTablesInOnePass) {
++    wgpu::BindGroupLayout bgl = utils::MakeBindGroupLayout(
++        device, {{0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage}});
++
++    // results[p.k] = table[p.slot] + p.add, and the same times 2.
++    auto MakeTablePipeline = [&](const char* expression) {
++        wgpu::ComputePipelineDescriptor desc;
++        desc.layout = MakePipelineLayoutWithTable({bgl}, 12);
++        desc.compute.module = utils::CreateShaderModule(device, absl::StrFormat(R"(
++            enable chromium_experimental_resource_table;
++            struct P { k : u32, slot : u32, add : u32 }
++            var<immediate> p : P;
++            @group(0) @binding(0) var<storage, read_write> results : array<u32>;
++            @compute @workgroup_size(1) fn main() {
++                let v = textureLoad(getResource<texture_2d<u32>>(p.slot), vec2u(0), 0).x;
++                results[p.k] = %s;
++            }
++        )",
++                                                                                expression));
++        return device.CreateComputePipeline(&desc);
++    };
++    wgpu::ComputePipeline plus = MakeTablePipeline("v + p.add");
++    wgpu::ComputePipeline twice = MakeTablePipeline("2u * v + p.add");
++
++    // A pipeline without a resource table, with another layout.
++    wgpu::ComputePipeline noTable;
++    {
++        wgpu::PipelineLayoutDescriptor layoutDesc{
++            .bindGroupLayoutCount = 1, .bindGroupLayouts = &bgl, .immediateSize = 4};
++        wgpu::ComputePipelineDescriptor desc;
++        desc.layout = device.CreatePipelineLayout(&layoutDesc);
++        desc.compute.module = utils::CreateShaderModule(device, R"(
++            var<immediate> k : u32;
++            @group(0) @binding(0) var<storage, read_write> results : array<u32>;
++            @compute @workgroup_size(1) fn main() {
++                results[k] = 7u;
++            }
++        )");
++        noTable = device.CreateComputePipeline(&desc);
++    }
++
++    wgpu::ResourceTable tableA = MakeResourceTable(2);
++    wgpu::ResourceTable tableB = MakeResourceTable(2);
++    std::vector<wgpu::Texture> textures = {MakeU32Texture(1), MakeU32Texture(2),
++                                           MakeU32Texture(100), MakeU32Texture(200)};
++    SetSlot(tableA, 0, textures[0]);
++    SetSlot(tableA, 1, textures[1]);
++    SetSlot(tableB, 0, textures[2]);
++    SetSlot(tableB, 1, textures[3]);
++
++    constexpr uint32_t kCount = 8;
++    wgpu::Buffer results = MakeResultBuffer(kCount);
++    wgpu::BindGroup bg = utils::MakeBindGroup(device, bgl, {{0, results}});
++
++    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++    wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++    auto Run = [&](const wgpu::ComputePipeline& pipeline, std::array<uint32_t, 3> p) {
++        pass.SetPipeline(pipeline);
++        pass.SetImmediates(0, p.data(), pipeline.Get() == noTable.Get() ? 4 : 12);
++        pass.DispatchWorkgroups(1);
++    };
++    pass.SetBindGroup(0, bg);
++    pass.SetResourceTable(tableA);
++    Run(plus, {0, 0, 0});       // 1
++    Run(noTable, {1, 0, 0});    // 7
++    Run(plus, {2, 1, 1000});    // 1002
++    pass.SetResourceTable(tableB);
++    Run(plus, {3, 0, 0});       // 100
++    Run(twice, {4, 1, 5});      // 405
++    Run(noTable, {5, 0, 0});    // 7
++    Run(twice, {6, 0, 0});      // 200
++    pass.SetResourceTable(tableA);
++    Run(plus, {7, 1, 0});       // 2
++    pass.End();
++    wgpu::CommandBuffer commands = encoder.Finish();
++    queue.Submit(1, &commands);
++
++    uint32_t expected[kCount] = {1, 7, 1002, 100, 405, 7, 200, 2};
++    EXPECT_BUFFER_U32_RANGE_EQ(expected, results, 0, kCount);
++}
++
++// Empty dispatches still have an entry in the resource usages of the pass: the dispatches after
++// them must use their own entry (and make their own table resident).
++TEST_P(ResourceTableComputeTests, EmptyDispatchesBeforeTableDispatches) {
++    wgpu::BindGroupLayout bgl = utils::MakeBindGroupLayout(
++        device, {{0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage}});
++    wgpu::ComputePipeline noTable;
++    {
++        wgpu::PipelineLayoutDescriptor layoutDesc{.bindGroupLayoutCount = 1,
++                                                  .bindGroupLayouts = &bgl};
++        wgpu::ComputePipelineDescriptor desc;
++        desc.layout = device.CreatePipelineLayout(&layoutDesc);
++        desc.compute.module = utils::CreateShaderModule(device, R"(
++            @group(0) @binding(0) var<storage, read_write> results : array<u32>;
++            @compute @workgroup_size(1) fn main() {
++                results[3] = 7u;
++            }
++        )");
++        noTable = device.CreateComputePipeline(&desc);
++    }
++    wgpu::ComputePipeline read;
++    {
++        wgpu::ComputePipelineDescriptor desc;
++        desc.layout = MakePipelineLayoutWithTable({bgl}, 4);
++        desc.compute.module = utils::CreateShaderModule(device, R"(
++            enable chromium_experimental_resource_table;
++            var<immediate> k : u32;
++            @group(0) @binding(0) var<storage, read_write> results : array<u32>;
++            @compute @workgroup_size(1) fn main() {
++                results[k] = textureLoad(getResource<texture_2d<u32>>(0), vec2u(0), 0).x;
++            }
++        )");
++        read = device.CreateComputePipeline(&desc);
++    }
++
++    wgpu::Texture a = MakeU32Texture(11);
++    wgpu::Texture b = MakeU32Texture(22);
++    wgpu::ResourceTable tableA = MakeResourceTable(1);
++    wgpu::ResourceTable tableB = MakeResourceTable(1);
++    SetSlot(tableA, 0, a);
++    SetSlot(tableB, 0, b);
++
++    wgpu::Buffer results = MakeResultBuffer(4);
++    wgpu::BindGroup bg = utils::MakeBindGroup(device, bgl, {{0, results}});
++    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++    wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++    pass.SetBindGroup(0, bg);
++    pass.SetPipeline(noTable);
++    pass.DispatchWorkgroups(0);
++    pass.DispatchWorkgroups(1, 0, 1);
++    pass.SetPipeline(read);
++    pass.SetResourceTable(tableA);
++    uint32_t k = 0;
++    pass.SetImmediates(0, &k, 4);
++    pass.DispatchWorkgroups(1);
++    pass.SetResourceTable(tableB);
++    pass.DispatchWorkgroups(0, 1, 1);
++    k = 1;
++    pass.SetImmediates(0, &k, 4);
++    pass.DispatchWorkgroups(1);
++    pass.SetPipeline(noTable);
++    pass.DispatchWorkgroups(1);
++    pass.End();
++    wgpu::CommandBuffer commands = encoder.Finish();
++    queue.Submit(1, &commands);
++
++    uint32_t expected[] = {11, 22, 0, 7};
++    EXPECT_BUFFER_U32_RANGE_EQ(expected, results, 0, 4);
++}
++
++// Every kind of texture view that can be in a table is read in a compute shader: dimensions,
++// levels, layers or samples, and the texel (zero, from lazy initialization).
++TEST_P(ResourceTableComputeTests, EveryTextureTypeReadInCompute) {
++    DAWN_ASSERT(!device.HasFeature(wgpu::FeatureName::Float32Filterable));
++
++    for (auto& c : MakeDescForTypeIDCases()) {
++        if (!std::holds_alternative<ResourceDescForTypeIDCase::TextureDesc>(c.desc)) {
++            continue;
++        }
++        std::vector<std::string_view> types(c.wgslTypes.begin(), c.wgslTypes.end());
++        std::ranges::sort(types);
++        const std::string type(types.front());
++        const auto& d = std::get<ResourceDescForTypeIDCase::TextureDesc>(c.desc);
++
++        // r = (width, height, levels / layers / samples / depth, texel)
++        std::string body;
++        uint32_t third = 1;
++        if (type.starts_with("texture_1d")) {
++            body = "r = vec4u(textureDimensions(t), 1, textureNumLevels(t), "
++                   "u32(textureLoad(t, 0, 0).x));";
++        } else if (type.starts_with("texture_2d_array") || type == "texture_depth_2d_array") {
++            body = "r = vec4u(textureDimensions(t), textureNumLayers(t), "
++                   "u32(textureLoad(t, vec2u(0), 0u, 0)" +
++                   std::string(type.starts_with("texture_depth") ? "" : ".x") + "));";
++        } else if (type.starts_with("texture_cube_array") || type == "texture_depth_cube_array") {
++            body = "r = vec4u(textureDimensions(t), textureNumLayers(t), 0);";
++        } else if (type.starts_with("texture_cube") || type == "texture_depth_cube") {
++            body = "r = vec4u(textureDimensions(t), textureNumLevels(t), 0);";
++        } else if (type.starts_with("texture_3d")) {
++            body = "r = vec4u(textureDimensions(t), u32(textureLoad(t, vec3u(0), 0).x));";
++        } else if (type.starts_with("texture_multisampled") ||
++                   type == "texture_depth_multisampled_2d") {
++            third = d.sampleCount;
++            body = "r = vec4u(textureDimensions(t), textureNumSamples(t), "
++                   "u32(textureLoad(t, vec2u(0), 0)" +
++                   std::string(type.starts_with("texture_depth") ? "" : ".x") + "));";
++        } else if (type == "texture_depth_2d") {
++            body = "r = vec4u(textureDimensions(t), textureNumLevels(t), "
++                   "u32(textureLoad(t, vec2u(0), 0)));";
++        } else {
++            body = "r = vec4u(textureDimensions(t), textureNumLevels(t), "
++                   "u32(textureLoad(t, vec2u(0), 0).x));";
++        }
++
++        wgpu::ComputePipelineDescriptor desc;
++        desc.compute.module = utils::CreateShaderModule(device, absl::StrFormat(R"(
++            enable chromium_experimental_resource_table;
++            @group(0) @binding(0) var<storage, read_write> results : array<u32>;
++            @compute @workgroup_size(1) fn main() {
++                let t = getResource<%s>(1);
++                var r : vec4u;
++                %s
++                results[0] = r.x;
++                results[1] = r.y;
++                results[2] = r.z;
++                results[3] = r.w;
++                results[4] = u32(hasResource<%s>(1));
++            }
++        )",
++                                                                                type, body, type));
++        wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&desc);
++
++        wgpu::ResourceTable table = MakeResourceTable(2);
++        wgpu::BindingResource resource = {.textureView = c.CreateTestView(device)};
++        EXPECT_EQ(wgpu::Status::Success, table.Update(1, &resource));
++
++        wgpu::Buffer results = MakeResultBuffer(5);
++        wgpu::BindGroup bg =
++            utils::MakeBindGroup(device, pipeline.GetBindGroupLayout(0), {{0, results}});
++        wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++        wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++        pass.SetResourceTable(table);
++        pass.SetPipeline(pipeline);
++        pass.SetBindGroup(0, bg);
++        pass.DispatchWorkgroups(1);
++        pass.End();
++        wgpu::CommandBuffer commands = encoder.Finish();
++        queue.Submit(1, &commands);
++
++        uint32_t expected[] = {1, 1, third, 0, 1};
++        EXPECT_BUFFER_U32_RANGE_EQ(expected, results, 0, 5)
++            << " for " << type << " (format " << uint32_t(d.format) << ", aspect "
++            << uint32_t(d.viewAspect) << ")";
++    }
++}
++
++// A table with 10,000 textures, then slots removed, replaced and textures destroyed between
++// submits. Textures that are only in the table must be resident.
++TEST_P(ResourceTableComputeTests, TenThousandTextures) {
++    constexpr uint32_t kCount = 10000;
++    wgpu::ResourceTable table = MakeResourceTable(kCount);
++    std::vector<wgpu::Texture> textures;
++    std::vector<uint32_t> slots;
++    std::vector<uint32_t> expected;
++    for (uint32_t i = 0; i < kCount; ++i) {
++        textures.push_back(MakeU32Texture(3 * i + 1));
++        SetSlot(table, i, textures.back());
++        slots.push_back(kCount - 1 - i);
++        expected.push_back(3 * (kCount - 1 - i) + 1);
++    }
++    ExpectSlots(table, slots, expected);
++
++    // Remove every 100th slot and destroy every 100th texture (offset by 50).
++    for (uint32_t i = 0; i < kCount; i += 100) {
++        EXPECT_EQ(wgpu::Status::Success, table.Remove(i));
++        textures[i + 50].Destroy();
++    }
++    for (uint32_t s = 0; s < kCount; ++s) {
++        expected[kCount - 1 - s] = (s % 100 == 0 || s % 100 == 50) ? 0 : 3 * s + 1;
++    }
++    ExpectSlots(table, slots, expected);
++
++    // Once the GPU is done with them, put new textures in the removed slots.
++    WaitForAllOperations();
++    std::vector<wgpu::Texture> replacements;
++    for (uint32_t i = 0; i < kCount; i += 100) {
++        replacements.push_back(MakeU32Texture(1'000'000 + i));
++        SetSlot(table, i, replacements.back());
++        expected[kCount - 1 - i] = 1'000'000 + i;
++    }
++    ExpectSlots(table, slots, expected);
++}
++
++// The largest table, with its last slot used.
++TEST_P(ResourceTableComputeTests, LargestTable) {
++    constexpr uint32_t kSize = 64 * 1024;
++    wgpu::ResourceTable table = MakeResourceTable(kSize);
++    wgpu::Texture first = MakeU32Texture(5);
++    wgpu::Texture last = MakeU32Texture(9);
++    SetSlot(table, 0, first);
++    SetSlot(table, kSize - 1, last);
++    ExpectSlots(table, {kSize - 1, 0, kSize / 2, kSize}, {9, 5, 0, 0});
++}
++
++// Destroying a texture or emptying its slot while submitted work still reads it: that work reads
++// the old texture, later work reads zero, and the device is not lost.
++TEST_P(ResourceTableComputeTests, DestroyAndRemoveWhileGPUReads) {
++    wgpu::BindGroupLayout bgl = utils::MakeBindGroupLayout(
++        device, {{0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage}});
++    wgpu::ComputePipelineDescriptor desc;
++    desc.layout = MakePipelineLayoutWithTable({bgl}, 8);
++    desc.compute.module = utils::CreateShaderModule(device, R"(
++        enable chromium_experimental_resource_table;
++        struct P { slot : u32, iterations : u32 }
++        var<immediate> p : P;
++        @group(0) @binding(0) var<storage, read_write> results : array<u32>;
++        @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id : vec3u) {
++            var sum = 0u;
++            for (var i = 0u; i < p.iterations; i++) {
++                sum += textureLoad(getResource<texture_2d<u32>>(p.slot + (i & 0x80000000u)),
++                                   vec2u(0), 0).x;
++            }
++            results[id.x] = sum;
++        }
++    )");
++    wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&desc);
++
++    constexpr uint32_t kThreads = 64 * 1024;
++    constexpr uint32_t kIterations = 20000;
++    for (bool destroy : {true, false}) {
++        wgpu::ResourceTable table = MakeResourceTable(2);
++        wgpu::Texture texture = MakeU32Texture(3);
++        wgpu::Texture other = MakeU32Texture(4);
++        SetSlot(table, 0, texture);
++        SetSlot(table, 1, other);
++
++        wgpu::Buffer longResults = MakeResultBuffer(kThreads);
++        wgpu::Buffer laterResults = MakeResultBuffer(2);
++        auto Submit = [&](const wgpu::Buffer& results, uint32_t slot, uint32_t iterations,
++                          uint32_t threads) {
++            wgpu::BindGroup bg = utils::MakeBindGroup(device, bgl, {{0, results}});
++            wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++            wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++            pass.SetResourceTable(table);
++            pass.SetPipeline(pipeline);
++            pass.SetBindGroup(0, bg);
++            uint32_t p[] = {slot, iterations};
++            pass.SetImmediates(0, p, sizeof(p));
++            pass.DispatchWorkgroups(threads / 64);
++            pass.End();
++            wgpu::CommandBuffer commands = encoder.Finish();
++            queue.Submit(1, &commands);
++        };
++
++        // Long work reading slot 0, then slot 0 is emptied while it runs, and later work reads it.
++        Submit(longResults, 0, kIterations, kThreads);
++        if (destroy) {
++            texture.Destroy();
++        } else {
++            EXPECT_EQ(wgpu::Status::Success, table.Remove(0));
++        }
++        Submit(laterResults, 0, 1, 64);
++
++        std::vector<uint32_t> expectedLong(kThreads, 3 * kIterations);
++        EXPECT_BUFFER_U32_RANGE_EQ(expectedLong.data(), longResults, 0, kThreads)
++            << (destroy ? "destroy" : "remove");
++        uint32_t expectedLater[] = {0, 0};
++        EXPECT_BUFFER_U32_RANGE_EQ(expectedLater, laterResults, 0, 2)
++            << (destroy ? "destroy" : "remove");
++    }
++}
++
++DAWN_INSTANTIATE_TEST(ResourceTableComputeTests, D3D12Backend(), MetalBackend(), VulkanBackend());
++
++// Timestamps of compute passes that use resource tables, including passes where textures of the
++// table are written by some dispatches (they are hidden from those dispatches only).
++class ResourceTableComputeTimestampTests : public ResourceTableComputeTests {
++  protected:
++    void SetUp() override {
++        ResourceTableComputeTests::SetUp();
++        DAWN_TEST_UNSUPPORTED_IF(!device.HasFeature(wgpu::FeatureName::TimestampQuery));
++    }
++
++    std::vector<wgpu::FeatureName> GetRequiredFeatures() override {
++        std::vector<wgpu::FeatureName> features = ResourceTableComputeTests::GetRequiredFeatures();
++        if (SupportsFeatures({wgpu::FeatureName::TimestampQuery})) {
++            features.push_back(wgpu::FeatureName::TimestampQuery);
++        }
++        return features;
++    }
++};
++
++TEST_P(ResourceTableComputeTimestampTests, HiddenTexturesBetweenTimestamps) {
++    wgpu::BindGroupLayout readBgl = utils::MakeBindGroupLayout(
++        device, {{0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage}});
++    wgpu::BindGroupLayout writeBgl = utils::MakeBindGroupLayout(
++        device, {{0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage},
++                 {1, wgpu::ShaderStage::Compute, wgpu::StorageTextureAccess::WriteOnly,
++                  wgpu::TextureFormat::R32Uint}});
++
++    // Reads slot 0 into results[k].
++    wgpu::ComputePipeline read;
++    {
++        wgpu::ComputePipelineDescriptor desc;
++        desc.layout = MakePipelineLayoutWithTable({readBgl}, 4);
++        desc.compute.module = utils::CreateShaderModule(device, R"(
++            enable chromium_experimental_resource_table;
++            var<immediate> k : u32;
++            @group(0) @binding(0) var<storage, read_write> results : array<u32>;
++            @compute @workgroup_size(1) fn main() {
++                results[k] = textureLoad(getResource<texture_2d<u32>>(0), vec2u(0), 0).x;
++            }
++        )");
++        read = device.CreateComputePipeline(&desc);
++    }
++    // Reads slot 0 into results[k] and writes k + 100 to the texture of slot 0.
++    wgpu::ComputePipeline readWrite;
++    {
++        wgpu::ComputePipelineDescriptor desc;
++        desc.layout = MakePipelineLayoutWithTable({writeBgl}, 4);
++        desc.compute.module = utils::CreateShaderModule(device, R"(
++            enable chromium_experimental_resource_table;
++            var<immediate> k : u32;
++            @group(0) @binding(0) var<storage, read_write> results : array<u32>;
++            @group(0) @binding(1) var dst : texture_storage_2d<r32uint, write>;
++            @compute @workgroup_size(1) fn main() {
++                results[k] = textureLoad(getResource<texture_2d<u32>>(0), vec2u(0), 0).x;
++                textureStore(dst, vec2u(0), vec4u(k + 100u));
++            }
++        )");
++        readWrite = device.CreateComputePipeline(&desc);
++    }
++
++    struct Case {
++        bool beginning;
++        bool end;
++    };
++    for (Case c : {Case{true, true}, Case{true, false}, Case{false, true}}) {
++        wgpu::Texture texture = MakeU32Texture(5, wgpu::TextureUsage::StorageBinding);
++        wgpu::ResourceTable table = MakeResourceTable(1);
++        SetSlot(table, 0, texture);
++
++        constexpr uint32_t kCount = 6;
++        wgpu::Buffer results = MakeResultBuffer(kCount);
++        wgpu::BindGroup readBg = utils::MakeBindGroup(device, readBgl, {{0, results}});
++        wgpu::BindGroup writeBg =
++            utils::MakeBindGroup(device, writeBgl, {{0, results}, {1, texture.CreateView()}});
++
++        wgpu::QuerySetDescriptor qsDesc{.type = wgpu::QueryType::Timestamp, .count = 2};
++        wgpu::QuerySet querySet = device.CreateQuerySet(&qsDesc);
++        wgpu::BufferDescriptor resolvedDesc{
++            .usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc, .size = 16};
++        wgpu::Buffer resolved = device.CreateBuffer(&resolvedDesc);
++        wgpu::BufferDescriptor readbackDesc{
++            .usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, .size = 16};
++        wgpu::Buffer readback = device.CreateBuffer(&readbackDesc);
++
++        wgpu::PassTimestampWrites timestamps{
++            .querySet = querySet,
++            .beginningOfPassWriteIndex = c.beginning ? 0 : wgpu::kQuerySetIndexUndefined,
++            .endOfPassWriteIndex = c.end ? 1 : wgpu::kQuerySetIndexUndefined,
++        };
++        wgpu::ComputePassDescriptor passDesc{.timestampWrites = &timestamps};
++
++        wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++        wgpu::ComputePassEncoder pass = encoder.BeginComputePass(&passDesc);
++        pass.PushDebugGroup("outer");
++        pass.SetResourceTable(table);
++        for (uint32_t k = 0; k < kCount; ++k) {
++            bool write = k % 2 == 1;
++            pass.SetPipeline(write ? readWrite : read);
++            pass.SetBindGroup(0, write ? writeBg : readBg);
++            pass.SetImmediates(0, &k, 4);
++            pass.DispatchWorkgroups(1);
++        }
++        pass.PopDebugGroup();
++        pass.End();
++        encoder.ResolveQuerySet(querySet, 0, 2, resolved, 0);
++        encoder.CopyBufferToBuffer(resolved, 0, readback, 0, 16);
++        wgpu::CommandBuffer commands = encoder.Finish();
++        queue.Submit(1, &commands);
++
++        // The texture is hidden (zero) from the dispatches that write it.
++        uint32_t expected[kCount] = {5, 0, 101, 0, 103, 0};
++        EXPECT_BUFFER_U32_RANGE_EQ(expected, results, 0, kCount);
++
++        MapAsyncAndWait(readback, wgpu::MapMode::Read, 0, 16);
++        const uint64_t* t = static_cast<const uint64_t*>(readback.GetConstMappedRange(0, 16));
++        if (c.beginning && c.end) {
++            EXPECT_LE(t[0], t[1]);
++            EXPECT_NE(t[0], 0u);
++        }
++        readback.Unmap();
++    }
++}
++
++DAWN_INSTANTIATE_TEST(ResourceTableComputeTimestampTests,
++                      D3D12Backend(),
++                      MetalBackend(),
++                      VulkanBackend());
++
+ // Test that a resource used in a bindful way outside of a usage scope will get correctly barriered
+ // the next time it is used in a resource table.
+ enum class BindlessReadKind {
+@@ -3495,9 +4106,6 @@ class ResourceTableBindfulInteractionTests : public DawnTestWithParams<BindfulIn
+ };
+ 
+ TEST_P(ResourceTableBindfulInteractionTests, Test) {
+-    // TODO(473444514): Re-enable when compute shaders support ResourceTable on metal
+-    DAWN_SUPPRESS_TEST_IF((GetParam().mBindlessReadKind == BindlessReadKind::Compute) && IsMetal());
+-
+     DoTest(GetParam().mBindlessReadKind, GetParam().mBindfulWriteKind);
+ }
+ 
+diff --git a/src/tint/lang/core/core.def b/src/tint/lang/core/core.def
+index 90fbc6146cefd7e3724eeab402c28cb9b728f494..a699e3f60c3912760f9dc5f59dc275ede7f8918f 100644
+--- a/src/tint/lang/core/core.def
++++ b/src/tint/lang/core/core.def
+@@ -2329,7 +2329,7 @@ ctor mat4x4<T: f32_f16>(T, T, T, T,
+   fn getResource<T: texture_cube<K> >(index: I) -> T
+ @must_use implicit(K: fiu32, I: iu32)
+   fn getResource<T: texture_cube_array<K> >(index: I) -> T
+-@must_use implicit(K: iu32, I: iu32)
++@must_use implicit(K: fiu32, I: iu32)
+   fn getResource<T: texture_multisampled_2d<K> >(index: I) -> T
+ @must_use implicit(I: iu32)
+   fn getResource<T: texture_depth_2d>(index: I) -> T
+diff --git a/src/tint/lang/core/intrinsic/data.cc b/src/tint/lang/core/intrinsic/data.cc
+index 4e6e234599cfeb9d9e7a1327044f04d3a05e79d5..b56abf4141fe1ed7a507c3c4f9ca2a52c23a703f 100644
+--- a/src/tint/lang/core/intrinsic/data.cc
++++ b/src/tint/lang/core/intrinsic/data.cc
+@@ -6930,485 +6930,467 @@ constexpr TemplateInfo kTemplates[] = {
+   {
+     /* [237] */
+     /* name */ "T",
+-    /* matcher_indices */ MatcherIndicesIndex(336),
+-    /* kind */ TemplateInfo::Kind::kType,
+-  },
+-  {
+-    /* [238] */
+-    /* name */ "K",
+-    /* matcher_indices */ MatcherIndicesIndex(396),
+-    /* kind */ TemplateInfo::Kind::kType,
+-  },
+-  {
+-    /* [239] */
+-    /* name */ "I",
+-    /* matcher_indices */ MatcherIndicesIndex(396),
+-    /* kind */ TemplateInfo::Kind::kType,
+-  },
+-  {
+-    /* [240] */
+-    /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(395),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [241] */
++    /* [238] */
+     /* name */ "C",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [242] */
++    /* [239] */
+     /* name */ "R",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [243] */
++    /* [240] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(407),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [244] */
++    /* [241] */
+     /* name */ "K",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [245] */
++    /* [242] */
+     /* name */ "R",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [246] */
++    /* [243] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(407),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [247] */
++    /* [244] */
+     /* name */ "C",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [248] */
++    /* [245] */
+     /* name */ "K",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [249] */
++    /* [246] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(407),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [250] */
++    /* [247] */
+     /* name */ "C",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [251] */
++    /* [248] */
+     /* name */ "R",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [252] */
++    /* [249] */
+     /* name */ "N",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [253] */
++    /* [250] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(394),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [254] */
++    /* [251] */
+     /* name */ "N",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [255] */
++    /* [252] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [256] */
++    /* [253] */
+     /* name */ "S",
+     /* matcher_indices */ MatcherIndicesIndex(346),
+     /* kind */ TemplateInfo::Kind::kaddress_space,
+   },
+   {
+-    /* [257] */
++    /* [254] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(30),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [258] */
++    /* [255] */
+     /* name */ "U",
+     /* matcher_indices */ MatcherIndicesIndex(30),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [259] */
++    /* [256] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(196),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [260] */
++    /* [257] */
+     /* name */ "N",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [261] */
++    /* [258] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(397),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [262] */
++    /* [259] */
+     /* name */ "N",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [263] */
++    /* [260] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(398),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [264] */
++    /* [261] */
+     /* name */ "N",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [265] */
++    /* [262] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(23),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [266] */
++    /* [263] */
+     /* name */ "S",
+     /* matcher_indices */ MatcherIndicesIndex(30),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [267] */
++    /* [264] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(256),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [268] */
++    /* [265] */
+     /* name */ "S",
+     /* matcher_indices */ MatcherIndicesIndex(30),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [269] */
++    /* [266] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(199),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [270] */
++    /* [267] */
+     /* name */ "N",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [271] */
++    /* [268] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(258),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [272] */
++    /* [269] */
+     /* name */ "S",
+     /* matcher_indices */ MatcherIndicesIndex(30),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [273] */
++    /* [270] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(260),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [274] */
++    /* [271] */
+     /* name */ "S",
+     /* matcher_indices */ MatcherIndicesIndex(30),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [275] */
++    /* [272] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(30),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [276] */
++    /* [273] */
+     /* name */ "L",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [277] */
++    /* [274] */
+     /* name */ "F",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::ktexel_format,
+   },
+   {
+-    /* [278] */
++    /* [275] */
+     /* name */ "R",
+     /* matcher_indices */ MatcherIndicesIndex(204),
+     /* kind */ TemplateInfo::Kind::kaccess,
+   },
+   {
+-    /* [279] */
++    /* [276] */
+     /* name */ "F",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::ktexel_format,
+   },
+   {
+-    /* [280] */
++    /* [277] */
+     /* name */ "W",
+     /* matcher_indices */ MatcherIndicesIndex(256),
+     /* kind */ TemplateInfo::Kind::kaccess,
+   },
+   {
+-    /* [281] */
++    /* [278] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(399),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [282] */
++    /* [279] */
+     /* name */ "I",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [283] */
++    /* [280] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(400),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [284] */
++    /* [281] */
+     /* name */ "I",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [285] */
++    /* [282] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(401),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [286] */
++    /* [283] */
+     /* name */ "I",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [287] */
++    /* [284] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(402),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [288] */
++    /* [285] */
+     /* name */ "I",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [289] */
++    /* [286] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(403),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [290] */
++    /* [287] */
+     /* name */ "I",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [291] */
++    /* [288] */
+     /* name */ "S",
+     /* matcher_indices */ MatcherIndicesIndex(405),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [292] */
++    /* [289] */
+     /* name */ "I",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [293] */
++    /* [290] */
+     /* name */ "S",
+     /* matcher_indices */ MatcherIndicesIndex(406),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [294] */
++    /* [291] */
+     /* name */ "I",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [295] */
++    /* [292] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(396),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [296] */
++    /* [293] */
+     /* name */ "N",
+     /* matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* kind */ TemplateInfo::Kind::kNumber,
+   },
+   {
+-    /* [297] */
++    /* [294] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(204),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [298] */
++    /* [295] */
+     /* name */ "U",
+     /* matcher_indices */ MatcherIndicesIndex(419),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [299] */
++    /* [296] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(24),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [300] */
++    /* [297] */
+     /* name */ "U",
+     /* matcher_indices */ MatcherIndicesIndex(420),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [301] */
++    /* [298] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(201),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [302] */
++    /* [299] */
+     /* name */ "U",
+     /* matcher_indices */ MatcherIndicesIndex(422),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [303] */
++    /* [300] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(275),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [304] */
++    /* [301] */
+     /* name */ "U",
+     /* matcher_indices */ MatcherIndicesIndex(417),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [305] */
++    /* [302] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(216),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [306] */
++    /* [303] */
+     /* name */ "U",
+     /* matcher_indices */ MatcherIndicesIndex(418),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [307] */
++    /* [304] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(67),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [308] */
++    /* [305] */
+     /* name */ "U",
+     /* matcher_indices */ MatcherIndicesIndex(421),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [309] */
++    /* [306] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(29),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [310] */
++    /* [307] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(28),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [311] */
++    /* [308] */
+     /* name */ "AS",
+     /* matcher_indices */ MatcherIndicesIndex(376),
+     /* kind */ TemplateInfo::Kind::kaddress_space,
+   },
+   {
+-    /* [312] */
++    /* [309] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(417),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [313] */
++    /* [310] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(418),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [314] */
++    /* [311] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(419),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [315] */
++    /* [312] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(420),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [316] */
++    /* [313] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(421),
+     /* kind */ TemplateInfo::Kind::kType,
+   },
+   {
+-    /* [317] */
++    /* [314] */
+     /* name */ "T",
+     /* matcher_indices */ MatcherIndicesIndex(422),
+     /* kind */ TemplateInfo::Kind::kType,
+@@ -7998,7 +7980,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(275),
++    /* templates */ TemplateIndex(272),
+     /* parameters */ ParameterIndex(348),
+     /* return_matcher_indices */ MatcherIndicesIndex(216),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8020,7 +8002,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(275),
++    /* templates */ TemplateIndex(272),
+     /* parameters */ ParameterIndex(350),
+     /* return_matcher_indices */ MatcherIndicesIndex(262),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8042,7 +8024,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(275),
++    /* templates */ TemplateIndex(272),
+     /* parameters */ ParameterIndex(352),
+     /* return_matcher_indices */ MatcherIndicesIndex(262),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8064,7 +8046,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(275),
++    /* templates */ TemplateIndex(272),
+     /* parameters */ ParameterIndex(354),
+     /* return_matcher_indices */ MatcherIndicesIndex(284),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8086,7 +8068,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(275),
++    /* templates */ TemplateIndex(272),
+     /* parameters */ ParameterIndex(356),
+     /* return_matcher_indices */ MatcherIndicesIndex(262),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8108,7 +8090,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(275),
++    /* templates */ TemplateIndex(272),
+     /* parameters */ ParameterIndex(358),
+     /* return_matcher_indices */ MatcherIndicesIndex(262),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8240,7 +8222,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(277),
++    /* templates */ TemplateIndex(274),
+     /* parameters */ ParameterIndex(446),
+     /* return_matcher_indices */ MatcherIndicesIndex(216),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8251,7 +8233,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(277),
++    /* templates */ TemplateIndex(274),
+     /* parameters */ ParameterIndex(447),
+     /* return_matcher_indices */ MatcherIndicesIndex(262),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8262,7 +8244,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(277),
++    /* templates */ TemplateIndex(274),
+     /* parameters */ ParameterIndex(448),
+     /* return_matcher_indices */ MatcherIndicesIndex(262),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8273,7 +8255,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(277),
++    /* templates */ TemplateIndex(274),
+     /* parameters */ ParameterIndex(449),
+     /* return_matcher_indices */ MatcherIndicesIndex(284),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8284,7 +8266,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(279),
++    /* templates */ TemplateIndex(276),
+     /* parameters */ ParameterIndex(446),
+     /* return_matcher_indices */ MatcherIndicesIndex(216),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8295,7 +8277,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(279),
++    /* templates */ TemplateIndex(276),
+     /* parameters */ ParameterIndex(447),
+     /* return_matcher_indices */ MatcherIndicesIndex(262),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8306,7 +8288,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(279),
++    /* templates */ TemplateIndex(276),
+     /* parameters */ ParameterIndex(448),
+     /* return_matcher_indices */ MatcherIndicesIndex(262),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8317,7 +8299,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(279),
++    /* templates */ TemplateIndex(276),
+     /* parameters */ ParameterIndex(449),
+     /* return_matcher_indices */ MatcherIndicesIndex(284),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8328,7 +8310,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(277),
++    /* templates */ TemplateIndex(274),
+     /* parameters */ ParameterIndex(450),
+     /* return_matcher_indices */ MatcherIndicesIndex(216),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8339,7 +8321,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(279),
++    /* templates */ TemplateIndex(276),
+     /* parameters */ ParameterIndex(450),
+     /* return_matcher_indices */ MatcherIndicesIndex(216),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -8383,7 +8365,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(309),
++    /* templates */ TemplateIndex(306),
+     /* parameters */ ParameterIndex(429),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8394,7 +8376,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(257),
++    /* templates */ TemplateIndex(254),
+     /* parameters */ ParameterIndex(253),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8416,7 +8398,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(259),
++    /* templates */ TemplateIndex(256),
+     /* parameters */ ParameterIndex(431),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8427,7 +8409,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(265),
++    /* templates */ TemplateIndex(262),
+     /* parameters */ ParameterIndex(253),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8438,7 +8420,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(267),
++    /* templates */ TemplateIndex(264),
+     /* parameters */ ParameterIndex(432),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8449,7 +8431,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(301),
++    /* templates */ TemplateIndex(298),
+     /* parameters */ ParameterIndex(427),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8471,7 +8453,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(269),
++    /* templates */ TemplateIndex(266),
+     /* parameters */ ParameterIndex(431),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8482,7 +8464,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(259),
++    /* templates */ TemplateIndex(256),
+     /* parameters */ ParameterIndex(434),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8493,7 +8475,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(269),
++    /* templates */ TemplateIndex(266),
+     /* parameters */ ParameterIndex(434),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8504,7 +8486,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(271),
++    /* templates */ TemplateIndex(268),
+     /* parameters */ ParameterIndex(253),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8526,7 +8508,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(309),
++    /* templates */ TemplateIndex(306),
+     /* parameters */ ParameterIndex(436),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8537,7 +8519,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(273),
++    /* templates */ TemplateIndex(270),
+     /* parameters */ ParameterIndex(432),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8548,7 +8530,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(310),
++    /* templates */ TemplateIndex(307),
+     /* parameters */ ParameterIndex(437),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(10),
+@@ -8559,7 +8541,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 0,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(/* invalid */),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(108),
+@@ -8570,7 +8552,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(241),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(109),
+@@ -8581,7 +8563,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(111),
+@@ -8592,7 +8574,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 4,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(229),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(112),
+@@ -8603,7 +8585,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(333),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(113),
+@@ -8614,7 +8596,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(336),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(113),
+@@ -8625,7 +8607,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(339),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(113),
+@@ -8636,7 +8618,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(420),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(113),
+@@ -8647,7 +8629,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(422),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(113),
+@@ -8658,7 +8640,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(424),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(113),
+@@ -8669,7 +8651,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(297),
++    /* templates */ TemplateIndex(294),
+     /* parameters */ ParameterIndex(457),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -8680,7 +8662,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(299),
++    /* templates */ TemplateIndex(296),
+     /* parameters */ ParameterIndex(457),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -8691,7 +8673,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(301),
++    /* templates */ TemplateIndex(298),
+     /* parameters */ ParameterIndex(457),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -8702,7 +8684,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(303),
++    /* templates */ TemplateIndex(300),
+     /* parameters */ ParameterIndex(457),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -8713,7 +8695,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(305),
++    /* templates */ TemplateIndex(302),
+     /* parameters */ ParameterIndex(457),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -8724,7 +8706,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(307),
++    /* templates */ TemplateIndex(304),
+     /* parameters */ ParameterIndex(457),
+     /* return_matcher_indices */ MatcherIndicesIndex(296),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9307,7 +9289,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(281),
++    /* templates */ TemplateIndex(278),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9318,7 +9300,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(283),
++    /* templates */ TemplateIndex(280),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9329,7 +9311,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(285),
++    /* templates */ TemplateIndex(282),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9340,7 +9322,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(287),
++    /* templates */ TemplateIndex(284),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9351,7 +9333,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(289),
++    /* templates */ TemplateIndex(286),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9362,7 +9344,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(291),
++    /* templates */ TemplateIndex(288),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9373,7 +9355,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(293),
++    /* templates */ TemplateIndex(290),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9450,7 +9432,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 3,
+-    /* templates */ TemplateIndex(237),
++    /* templates */ TemplateIndex(234),
+     /* parameters */ ParameterIndex(453),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9461,7 +9443,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(281),
++    /* templates */ TemplateIndex(278),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9472,7 +9454,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(283),
++    /* templates */ TemplateIndex(280),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9483,7 +9465,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(285),
++    /* templates */ TemplateIndex(282),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9494,7 +9476,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(287),
++    /* templates */ TemplateIndex(284),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9505,7 +9487,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(289),
++    /* templates */ TemplateIndex(286),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9516,7 +9498,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(291),
++    /* templates */ TemplateIndex(288),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9527,7 +9509,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(293),
++    /* templates */ TemplateIndex(290),
+     /* parameters */ ParameterIndex(454),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -9670,7 +9652,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 0,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(/* invalid */),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(108),
+@@ -9681,7 +9663,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(237),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(109),
+@@ -9692,7 +9674,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(111),
+@@ -9703,7 +9685,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(229),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(112),
+@@ -9714,7 +9696,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(333),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(113),
+@@ -9725,7 +9707,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(336),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(113),
+@@ -9736,7 +9718,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(297),
++    /* templates */ TemplateIndex(294),
+     /* parameters */ ParameterIndex(456),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9747,7 +9729,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(299),
++    /* templates */ TemplateIndex(296),
+     /* parameters */ ParameterIndex(456),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9758,7 +9740,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(301),
++    /* templates */ TemplateIndex(298),
+     /* parameters */ ParameterIndex(456),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9769,7 +9751,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(303),
++    /* templates */ TemplateIndex(300),
+     /* parameters */ ParameterIndex(456),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9780,7 +9762,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(305),
++    /* templates */ TemplateIndex(302),
+     /* parameters */ ParameterIndex(456),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9791,7 +9773,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(307),
++    /* templates */ TemplateIndex(304),
+     /* parameters */ ParameterIndex(456),
+     /* return_matcher_indices */ MatcherIndicesIndex(264),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9912,7 +9894,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 0,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(/* invalid */),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(108),
+@@ -9923,7 +9905,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(233),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(109),
+@@ -9934,7 +9916,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(111),
+@@ -9945,7 +9927,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(229),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(112),
+@@ -9956,7 +9938,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(297),
++    /* templates */ TemplateIndex(294),
+     /* parameters */ ParameterIndex(432),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9967,7 +9949,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(299),
++    /* templates */ TemplateIndex(296),
+     /* parameters */ ParameterIndex(432),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9978,7 +9960,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(301),
++    /* templates */ TemplateIndex(298),
+     /* parameters */ ParameterIndex(432),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -9989,7 +9971,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(303),
++    /* templates */ TemplateIndex(300),
+     /* parameters */ ParameterIndex(432),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -10000,7 +9982,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(305),
++    /* templates */ TemplateIndex(302),
+     /* parameters */ ParameterIndex(432),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -10011,7 +9993,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 1,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(307),
++    /* templates */ TemplateIndex(304),
+     /* parameters */ ParameterIndex(432),
+     /* return_matcher_indices */ MatcherIndicesIndex(316),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -10033,7 +10015,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(89),
+@@ -10044,7 +10026,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(407),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(89),
+@@ -10055,7 +10037,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(408),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(89),
+@@ -10088,7 +10070,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 3,
+-    /* templates */ TemplateIndex(240),
++    /* templates */ TemplateIndex(237),
+     /* parameters */ ParameterIndex(414),
+     /* return_matcher_indices */ MatcherIndicesIndex(247),
+     /* const_eval_fn */ ConstEvalFunctionIndex(90),
+@@ -10099,7 +10081,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 3,
+-    /* templates */ TemplateIndex(240),
++    /* templates */ TemplateIndex(237),
+     /* parameters */ ParameterIndex(416),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(91),
+@@ -10616,7 +10598,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(277),
++    /* templates */ TemplateIndex(274),
+     /* parameters */ ParameterIndex(448),
+     /* return_matcher_indices */ MatcherIndicesIndex(216),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -10627,7 +10609,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(279),
++    /* templates */ TemplateIndex(276),
+     /* parameters */ ParameterIndex(448),
+     /* return_matcher_indices */ MatcherIndicesIndex(216),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -11441,7 +11423,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(87),
+@@ -11452,7 +11434,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(407),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(87),
+@@ -11463,7 +11445,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(408),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(87),
+@@ -11496,7 +11478,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(88),
+@@ -11507,7 +11489,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(407),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(88),
+@@ -11518,7 +11500,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(408),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(88),
+@@ -11573,7 +11555,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(295),
++    /* templates */ TemplateIndex(292),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(97),
+@@ -11694,7 +11676,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(93),
+@@ -11705,7 +11687,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(407),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(93),
+@@ -11716,7 +11698,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(408),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(93),
+@@ -11738,7 +11720,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(94),
+@@ -11749,7 +11731,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(407),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(94),
+@@ -11760,7 +11742,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(408),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(94),
+@@ -11804,7 +11786,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(295),
++    /* templates */ TemplateIndex(292),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(96),
+@@ -11848,7 +11830,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(254),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(63),
+@@ -11859,7 +11841,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(246),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(63),
+@@ -11870,7 +11852,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(260),
++    /* templates */ TemplateIndex(257),
+     /* parameters */ ParameterIndex(257),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(64),
+@@ -11958,7 +11940,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -11969,7 +11951,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(260),
++    /* templates */ TemplateIndex(257),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -11991,7 +11973,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(295),
++    /* templates */ TemplateIndex(292),
+     /* parameters */ ParameterIndex(409),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(106),
+@@ -12035,7 +12017,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(312),
++    /* templates */ TemplateIndex(309),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(275),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -12068,7 +12050,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(313),
++    /* templates */ TemplateIndex(310),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(216),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -12101,7 +12083,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(314),
++    /* templates */ TemplateIndex(311),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(204),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -12134,7 +12116,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(315),
++    /* templates */ TemplateIndex(312),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(24),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -12167,7 +12149,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(316),
++    /* templates */ TemplateIndex(313),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -12189,7 +12171,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(0),
+@@ -12431,7 +12413,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(12),
+@@ -12497,7 +12479,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(254),
++    /* templates */ TemplateIndex(251),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(15),
+@@ -12519,7 +12501,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(254),
++    /* templates */ TemplateIndex(251),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(16),
+@@ -12541,7 +12523,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(254),
++    /* templates */ TemplateIndex(251),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(17),
+@@ -12673,7 +12655,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(254),
++    /* templates */ TemplateIndex(251),
+     /* parameters */ ParameterIndex(150),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(27),
+@@ -12695,7 +12677,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(254),
++    /* templates */ TemplateIndex(251),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(29),
+@@ -12717,7 +12699,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(254),
++    /* templates */ TemplateIndex(251),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(30),
+@@ -12827,7 +12809,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 4,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(254),
++    /* templates */ TemplateIndex(251),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(35),
+@@ -12959,7 +12941,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(41),
+@@ -12981,7 +12963,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(42),
+@@ -13091,7 +13073,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(254),
++    /* templates */ TemplateIndex(251),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(60),
+@@ -13146,7 +13128,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(263),
++    /* templates */ TemplateIndex(260),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(65),
+@@ -13157,7 +13139,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(262),
++    /* templates */ TemplateIndex(259),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(65),
+@@ -13421,7 +13403,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(375),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -13443,7 +13425,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(375),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -13465,7 +13447,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(379),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -13487,7 +13469,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(383),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -13509,7 +13491,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(387),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -13531,7 +13513,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(254),
++    /* templates */ TemplateIndex(251),
+     /* parameters */ ParameterIndex(375),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -13553,7 +13535,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(391),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -13575,7 +13557,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(391),
+     /* return_matcher_indices */ MatcherIndicesIndex(181),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -13663,7 +13645,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(295),
++    /* templates */ TemplateIndex(292),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(85),
+@@ -13674,7 +13656,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(263),
++    /* templates */ TemplateIndex(260),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(86),
+@@ -13685,7 +13667,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(263),
++    /* templates */ TemplateIndex(260),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(86),
+@@ -13707,7 +13689,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(295),
++    /* templates */ TemplateIndex(292),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(95),
+@@ -13718,7 +13700,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(100),
+@@ -13729,7 +13711,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(250),
+     /* const_eval_fn */ ConstEvalFunctionIndex(100),
+@@ -13740,7 +13722,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(101),
+@@ -13751,7 +13733,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(261),
++    /* templates */ TemplateIndex(258),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(250),
+     /* const_eval_fn */ ConstEvalFunctionIndex(101),
+@@ -13773,7 +13755,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(250),
+     /* const_eval_fn */ ConstEvalFunctionIndex(102),
+@@ -13795,7 +13777,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(250),
+     /* const_eval_fn */ ConstEvalFunctionIndex(103),
+@@ -13817,7 +13799,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(250),
+     /* const_eval_fn */ ConstEvalFunctionIndex(104),
+@@ -13839,7 +13821,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(253),
++    /* templates */ TemplateIndex(250),
+     /* parameters */ ParameterIndex(245),
+     /* return_matcher_indices */ MatcherIndicesIndex(250),
+     /* const_eval_fn */ ConstEvalFunctionIndex(105),
+@@ -13861,7 +13843,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(295),
++    /* templates */ TemplateIndex(292),
+     /* parameters */ ParameterIndex(409),
+     /* return_matcher_indices */ MatcherIndicesIndex(187),
+     /* const_eval_fn */ ConstEvalFunctionIndex(107),
+@@ -13905,7 +13887,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(252),
++    /* templates */ TemplateIndex(249),
+     /* parameters */ ParameterIndex(149),
+     /* return_matcher_indices */ MatcherIndicesIndex(15),
+     /* const_eval_fn */ ConstEvalFunctionIndex(22),
+@@ -14191,7 +14173,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(255),
++    /* templates */ TemplateIndex(252),
+     /* parameters */ ParameterIndex(0),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14202,7 +14184,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(255),
++    /* templates */ TemplateIndex(252),
+     /* parameters */ ParameterIndex(0),
+     /* return_matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14213,7 +14195,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(255),
++    /* templates */ TemplateIndex(252),
+     /* parameters */ ParameterIndex(0),
+     /* return_matcher_indices */ MatcherIndicesIndex(17),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14224,7 +14206,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 2,
+-    /* templates */ TemplateIndex(255),
++    /* templates */ TemplateIndex(252),
+     /* parameters */ ParameterIndex(0),
+     /* return_matcher_indices */ MatcherIndicesIndex(322),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14279,7 +14261,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 3,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(311),
++    /* templates */ TemplateIndex(308),
+     /* parameters */ ParameterIndex(330),
+     /* return_matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14290,7 +14272,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(311),
++    /* templates */ TemplateIndex(308),
+     /* parameters */ ParameterIndex(330),
+     /* return_matcher_indices */ MatcherIndicesIndex(67),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14301,7 +14283,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 2,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(311),
++    /* templates */ TemplateIndex(308),
+     /* parameters */ ParameterIndex(405),
+     /* return_matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14312,7 +14294,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(311),
++    /* templates */ TemplateIndex(308),
+     /* parameters */ ParameterIndex(330),
+     /* return_matcher_indices */ MatcherIndicesIndex(/* invalid */),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14323,7 +14305,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(311),
++    /* templates */ TemplateIndex(308),
+     /* parameters */ ParameterIndex(330),
+     /* return_matcher_indices */ MatcherIndicesIndex(416),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14356,7 +14338,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 0,
+     /* num_explicit_templates */ 3,
+     /* num_templates   */ 3,
+-    /* templates */ TemplateIndex(243),
++    /* templates */ TemplateIndex(240),
+     /* parameters */ ParameterIndex(/* invalid */),
+     /* return_matcher_indices */ MatcherIndicesIndex(121),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14367,7 +14349,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 0,
+     /* num_explicit_templates */ 3,
+     /* num_templates   */ 3,
+-    /* templates */ TemplateIndex(246),
++    /* templates */ TemplateIndex(243),
+     /* parameters */ ParameterIndex(/* invalid */),
+     /* return_matcher_indices */ MatcherIndicesIndex(126),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14378,7 +14360,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 0,
+     /* num_explicit_templates */ 3,
+     /* num_templates   */ 3,
+-    /* templates */ TemplateIndex(249),
++    /* templates */ TemplateIndex(246),
+     /* parameters */ ParameterIndex(/* invalid */),
+     /* return_matcher_indices */ MatcherIndicesIndex(131),
+     /* const_eval_fn */ ConstEvalFunctionIndex(/* invalid */),
+@@ -14389,7 +14371,7 @@ constexpr OverloadInfo kOverloads[] = {
+     /* num_parameters */ 1,
+     /* num_explicit_templates */ 0,
+     /* num_templates   */ 1,
+-    /* templates */ TemplateIndex(317),
++    /* templates */ TemplateIndex(314),
+     /* parameters */ ParameterIndex(1),
+     /* return_matcher_indices */ MatcherIndicesIndex(275),
+     /* const_eval_fn */ ConstEvalFunctionIndex(110),
+@@ -15760,7 +15742,7 @@ constexpr IntrinsicInfo kBuiltins[] = {
+     /* fn getResource<T : texture_3d<K>>[K : fiu32, I : iu32](index: I) -> T */
+     /* fn getResource<T : texture_cube<K>>[K : fiu32, I : iu32](index: I) -> T */
+     /* fn getResource<T : texture_cube_array<K>>[K : fiu32, I : iu32](index: I) -> T */
+-    /* fn getResource<T : texture_multisampled_2d<K>>[K : iu32, I : iu32](index: I) -> T */
++    /* fn getResource<T : texture_multisampled_2d<K>>[K : fiu32, I : iu32](index: I) -> T */
+     /* fn getResource<T : texture_depth_2d>[I : iu32](index: I) -> T */
+     /* fn getResource<T : texture_depth_2d_array>[I : iu32](index: I) -> T */
+     /* fn getResource<T : texture_depth_cube>[I : iu32](index: I) -> T */
+diff --git a/src/tint/lang/core/ir/transform/resource_table_test.cc b/src/tint/lang/core/ir/transform/resource_table_test.cc
+index a8522016b5de2ca62221ed7c647ed695e2e4f849..2c954c78d3376829f211b7d0d1ea4dd8969756ec 100644
+--- a/src/tint/lang/core/ir/transform/resource_table_test.cc
++++ b/src/tint/lang/core/ir/transform/resource_table_test.cc
+@@ -459,6 +459,91 @@ $B1: {  # root
+     EXPECT_EQ(expect, str());
+ }
+ 
++// getResource of a multisampled texture of f32, like the WGSL builtin allows.
++TEST_F(IR_ResourceTableTest, GetResource_MultisampledF32) {
++    auto* texture_ty = ty.multisampled_texture(core::type::TextureDimension::k2d, ty.f32());
++
++    auto* func = b.Function("foo", ty.void_());
++    b.Append(func->Block(), [&] {
++        auto* tex = b.CallExplicit(texture_ty, core::BuiltinFn::kGetResource,
++                                   Vector<TemplateParameter, 1>{texture_ty}, 1_u);
++        b.Call(ty.u32(), core::BuiltinFn::kTextureNumSamples, tex);
++        b.Return(func);
++    });
++
++    auto* src = R"(
++%foo = func():void {
++  $B1: {
++    %2:texture_multisampled_2d<f32> = getResource<texture_multisampled_2d<f32>> 1u
++    %3:u32 = textureNumSamples %2
++    ret
++  }
++}
++)";
++
++    auto* expect = R"(
++tint_resource_table_metadata_struct = struct @align(4) {
++  array_length:u32 @offset(0)
++  bindings:array<u32> @offset(4)
++}
++
++$B1: {  # root
++  %1:ptr<handle, resource_table<texture_multisampled_2d<f32>>, read> = var @binding_point(0, 1)
++  %tint_resource_table_metadata:ptr<storage, tint_resource_table_metadata_struct, read> = var @binding_point(1, 2)
++}
++
++%foo = func():void {
++  $B2: {
++    %tint_storage_metadata_length:ptr<storage, u32, read> = access %tint_resource_table_metadata, 0u
++    %5:u32 = load %tint_storage_metadata_length
++    %6:bool = lt 1u, %5
++    %7:bool = if %6 [t: $B3, f: $B4] {  # if_1
++      $B3: {  # true
++        %8:ptr<storage, u32, read> = access %tint_resource_table_metadata, 1u, 1u
++        %9:u32 = load %8
++        %10:bool = eq %9, 31u
++        exit_if %10  # if_1
++      }
++      $B4: {  # false
++        exit_if false  # if_1
++      }
++    }
++    %item_idx:u32 = if %7 [t: $B5, f: $B6] {  # if_2
++      $B5: {  # true
++        exit_if 1u  # if_2
++      }
++      $B6: {  # false
++        %12:ptr<storage, u32, read> = access %tint_resource_table_metadata, 0u
++        %13:u32 = load %12
++        %14:u32 = add 0u, %13
++        exit_if %14  # if_2
++      }
++    }
++    %15:ptr<handle, texture_multisampled_2d<f32>, read> = access %1, %item_idx
++    %16:texture_multisampled_2d<f32> = load %15
++    %17:u32 = textureNumSamples %16
++    ret
++  }
++}
++)";
++
++    EXPECT_EQ(src, str());
++
++    Helper helper;
++    Run(ResourceTable,
++        ResourceTableConfig{
++            .resource_table_binding = {0, 1},
++            .storage_buffer_binding = {1, 2},
++            .default_binding_type_order =
++                {
++                    ResourceType::kTextureMultisampled2d_f32,
++                },
++            .binding_to_resource_type = {},
++        },
++        &helper);
++    EXPECT_EQ(expect, str());
++}
++
+ TEST_F(IR_ResourceTableTest, GetResource_ResourceTexture_ResourceSampler) {
+     auto* texture_ty = ty.sampled_texture(core::type::TextureDimension::k2d, ty.f32());
+     auto* sampler_ty = ty.sampler();

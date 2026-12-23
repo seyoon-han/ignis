@@ -1,0 +1,32 @@
+Ray query document: two checks exist, the text said they did not
+
+Indices are cleaned before every bottom-level build on every backend, and a top level older than one
+of its bottom levels is refused at submit. Text only.
+
+diff --git a/docs/dawn/features/chromium_experimental_ray_query.md b/docs/dawn/features/chromium_experimental_ray_query.md
+index 4a800b2..b51997b 100644
+--- a/docs/dawn/features/chromium_experimental_ray_query.md
++++ b/docs/dawn/features/chromium_experimental_ray_query.md
+@@ -319,7 +319,7 @@ example with transforms that a compute shader writes every frame.
+   - After a BLAS is built or updated again, every TLAS referencing it must be built or updated
+     again before rays traverse it. This is a D3D12 rule ("must be rebuilt or updated before use
+     whenever bottom-level acceleration structures it references are rebuilt or updated"), which
+-    Vulkan leaves implicit. Dawn doesn't validate it (see [Limitations](#limitations)).
++    Vulkan leaves implicit. Dawn validates it at submit, also for builds in the same submit.
+ - **Instance writes** with `WriteAccelerationStructureInstances` are queue operations, ordered
+   with submits like `Queue::WriteBuffer`. They change the instance table, not the built
+   structure: a build or update is needed for rays to see them.
+@@ -526,10 +526,9 @@ limits of the validation above.
+   (`CopyBufferToAccelerationStructureTransforms`), but the rest of the instance records only the
+   CPU can write, with `WriteAccelerationStructureInstances`. Shaders can't write the instance table
+   itself. On Vulkan it contains raw GPU addresses.
+-- **No index-value sanitization on Vulkan.** Index values are not validated or clamped against
+-  `vertexCount`: every index must be less than `vertexCount`
+-  (VUID-VkAccelerationStructureBuildRangeInfoKHR-maxVertex-10774), otherwise behavior is
+-  undefined. Validating this would need a GPU pass over the index data.
++- **Index values are cleaned, not reported.** Before every BLAS build that isn't an update, a
++  compute pass copies the indices and replaces the triangles that have an index out of bounds with
++  degenerate ones, on every backend. The page gets no error for them.
+ - **Vulkan BLAS updates are partly unvalidated.** Updates that change index values or primitive activity
+   are not validated (VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03768, -03663 and -03664).
+   Counts and TLAS instance activity are validated.

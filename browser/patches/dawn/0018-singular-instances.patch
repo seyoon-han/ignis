@@ -1,0 +1,899 @@
+Instances whose matrix has no inverse.
+
+Drivers need an invertible 3x3 part in the transform of each instance (for Vulkan it is
+VUID-VkTransformMatrixKHR-matrix-03799), and applications hide things with a scale of 0. Now such a
+matrix becomes a uniform scale of 2^-40, which nobody can see, and keeps its translation. No error
+and no warning. All other matrices stay as they are.
+
+The rule is in docs/dawn/features/chromium_experimental_ray_query.md, "Transforms". The instance
+writes of the CPU (all backends; Metal had its own copy of the clean-up) and the GPU copy of
+transforms use the same integer arithmetic, so that they decide the same for each matrix. The CPU
+first looks for clear cases with doubles, which is several times faster.
+
+Tests: AccelerationStructureTransformTests (both ways, 8,000 matrices, the numbers that the driver
+gets) and RayQueryTests.SingularTransforms (rays).
+
+diff --git a/docs/dawn/features/chromium_experimental_ray_query.md b/docs/dawn/features/chromium_experimental_ray_query.md
+index b51997bfa418cc3557d336b803bd649a5d7bab7f..f1f1af44c39892e921fd5d13d445bf70ba2d77c0 100644
+--- a/docs/dawn/features/chromium_experimental_ray_query.md
++++ b/docs/dawn/features/chromium_experimental_ray_query.md
+@@ -252,7 +252,7 @@ struct InstanceRecord {         // 64 bytes
+ ```
+ 
+ - `transform` uses the `VkTransformMatrixKHR` layout: rows of `(m[0..3])`, with the translation
+-  in `m[3]`, `m[7]` and `m[11]`.
++  in `m[3]`, `m[7]` and `m[11]`. It can be any matrix: see [Transforms](#transforms).
+ - `blasIndex` indexes the `blases` array passed with the same call. The API never exposes GPU
+   addresses. Dawn resolves the reference when preparing the native instance data. `0xFFFFFFFF` writes an inactive
+   instance, which rays never hit.
+@@ -267,6 +267,31 @@ struct InstanceRecord {         // 64 bytes
+   - `0x8`: force non-opaque.
+ - The record's `instance_index` in WGSL is the index of its slot in the TLAS.
+ 
++## Transforms
++
++Drivers need finite bounds and a 3x3 part (the matrix without its translation) that has an inverse.
++Applications hide instances with a scale of 0. So these steps are applied to each transform before a
++driver sees it, without an error or a warning, and with the same result in
++`Queue::WriteAccelerationStructureInstances` and in
++`CommandEncoder::CopyBufferToAccelerationStructureTransforms`:
++
++1. Infinities and NaNs become 0, and magnitudes are clamped to 2^50.
++2. If the 3x3 part has no usable inverse, it becomes a uniform scale of 2^-40. The translation stays.
++   The instance still is in the acceleration structure, but it is too small to be seen.
++
++The 3x3 part has no usable inverse if one of these is true. Denormals count as 0, and the numbers
++are computed with a range that can't overflow or underflow.
++
++- Its determinant is 0.
++- Its determinant is at most 2^-21 times what it would be if all of its six products had the same
++  sign. Then the rounding of 32-bit floats alone can make it 0. A scale of the axes doesn't change
++  this ratio, so it doesn't matter how small or thin the instance is: it matters when the axes of the
++  instance are nearly in one plane.
++- A number of the inverse is 2^127 or more, so that it isn't finite in 32-bit floats.
++
++All other matrices stay exactly as they are, for example a scale of (1, 1, 0.0001) or of 1e-5, also
++between two rotations.
++
+ ## Transforms from the GPU
+ 
+ `CommandEncoder::CopyBufferToAccelerationStructureTransforms` moves instances without the CPU, for
+@@ -279,7 +304,7 @@ example with transforms that a compute shader writes every frame.
+ - It changes nothing else of the slots. Their BLAS, activity, custom index, mask, SBT offset and
+   flags stay as the last `WriteAccelerationStructureInstances` left them, so the GPU never writes
+   (or sees) GPU addresses, and TLAS updates after it stay valid.
+-- Infinities and NaNs become 0, and magnitudes are clamped to 2^50.
++- It changes the numbers like the instance writes do: see [Transforms](#transforms).
+ - Like the instance writes, it changes the instance table, not the built structure: a build or an
+   update is needed for rays to see the new transforms. Unlike them, it is a command, ordered with
+   the other commands of its command buffer.
+@@ -475,8 +500,8 @@ geometries per BLAS and 2^24 instances per TLAS. Device buffer limits still appl
+ - Each TLAS uses one Metal buffer slot per visible stage. The argument buffer contains
+   the TLAS and a pointer to the SBT offsets captured by the last build. Dawn declares
+   both resources and the referenced BLASes resident on each encoder that uses them.
+-- CPU writes and GPU transform copies target the same 64-byte records. Non-finite transform
+-  components become zero and magnitudes are clamped to 2^50. A compute pass transposes
++- CPU writes and GPU transform copies target the same 64-byte records. The transforms are
++  repaired as described in [Transforms](#transforms). A compute pass transposes
+   the matrices and packs indexed Metal user-ID records. Inactive slots have a zero mask.
+ - Metal reads tightly packed float3 positions and AABBs directly at offset zero. A compute
+   pass repacks other layouts. Each indexed build checks the indices in command order.
+diff --git a/src/dawn/native/AccelerationStructure.cpp b/src/dawn/native/AccelerationStructure.cpp
+index b23e0c3ebad8c1b8dbdbad42871866216da93c4d..66b47f4053d186730d688e128d670dcbcbb8ca01 100644
+--- a/src/dawn/native/AccelerationStructure.cpp
++++ b/src/dawn/native/AccelerationStructure.cpp
+@@ -28,6 +28,8 @@
+ #include "src/dawn/native/AccelerationStructure.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <bit>
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
+@@ -679,11 +681,154 @@ MaybeValError ValidateCopyBufferToAccelerationStructureTransforms(
+     return {};
+ }
+ 
++namespace {
++
++// A number that can be neither too large nor too small, for IsTransformSingular: 0, or
++// mantissa * 2^exponent with the top bit of the mantissa set. sCopyAccelerationStructureTransforms
++// has the same arithmetic in WGSL. Both only use integers, because the precision of floats, and what
++// happens to denormals, depends on the GPU, and both must decide the same for each matrix.
++struct Wide {
++    uint32_t mantissa = 0;
++    int32_t exponent = kZeroExponent;
++    bool negative = false;
++
++    static constexpr int32_t kZeroExponent = -100000;
++};
++
++Wide ToWide(float v) {
++    const uint32_t bits = std::bit_cast<uint32_t>(v);
++    const uint32_t exponent = (bits >> 23) & 0xFF;
++    // Denormals are 0 for many GPUs.
++    if (exponent == 0) {
++        return {};
++    }
++    return {((bits & 0x7F'FFFF) | 0x80'0000) << 8, static_cast<int32_t>(exponent) - 158,
++            (bits >> 31) != 0};
++}
++
++Wide Multiply(const Wide& a, const Wide& b) {
++    if (a.mantissa == 0 || b.mantissa == 0) {
++        return {};
++    }
++    const uint64_t product = uint64_t(a.mantissa) * b.mantissa;
++    const uint32_t shift = (product >> 63) != 0 ? 0 : 1;
++    return {static_cast<uint32_t>((product << shift) >> 32),
++            a.exponent + b.exponent + 32 - static_cast<int32_t>(shift), a.negative != b.negative};
++}
++
++// Whether |a| * 2^exponent < |b|.
++bool IsLess(const Wide& a, int32_t exponent, const Wide& b) {
++    return a.exponent + exponent < b.exponent ||
++           (a.exponent + exponent == b.exponent && a.mantissa < b.mantissa);
++}
++
++Wide Add(const Wide& a, const Wide& b) {
++    const bool swap = IsLess(a, 0, b);
++    const Wide& large = swap ? b : a;
++    const Wide& small = swap ? a : b;
++    const int32_t shift = large.exponent - small.exponent;
++    const uint32_t addend = shift < 32 ? small.mantissa >> shift : 0;
++    if (large.negative == small.negative) {
++        const uint32_t sum = large.mantissa + addend;
++        if (sum < addend) {
++            return {(sum >> 1) | 0x8000'0000, large.exponent + 1, large.negative};
++        }
++        return {sum, large.exponent, large.negative};
++    }
++    const uint32_t difference = large.mantissa - addend;
++    if (difference == 0) {
++        return {};
++    }
++    const int32_t zeros = std::countl_zero(difference);
++    return {difference << zeros, large.exponent - zeros, large.negative};
++}
++
++Wide Negate(Wide a) {
++    a.negative = !a.negative;
++    return a;
++}
++
++Wide Abs(Wide a) {
++    a.negative = false;
++    return a;
++}
++
++// Whether IsTransformSingular certainly is false: true for most matrices, and several times faster.
++// Doubles can hold each product of three floats, and their rounding is far smaller than the factor of
++// 2 between the limits here and there. So this never contradicts it, or the GPU.
++bool IsTransformClearlyInvertible(const std::array<float, 12>& t) {
++    auto number = [](float v) -> double {
++        return std::abs(v) < std::numeric_limits<float>::min() ? 0.0f : v;
++    };
++    const double a0 = number(t[0]), a1 = number(t[1]), a2 = number(t[2]);
++    const double b0 = number(t[4]), b1 = number(t[5]), b2 = number(t[6]);
++    const double c0 = number(t[8]), c1 = number(t[9]), c2 = number(t[10]);
++    const double p0 = a0 * b1 * c2, p1 = a1 * b2 * c0, p2 = a2 * b0 * c1;
++    const double q0 = a0 * b2 * c1, q1 = a1 * b0 * c2, q2 = a2 * b1 * c0;
++
++    const double determinant = std::abs((p0 - q0) + (p1 - q1) + (p2 - q2));
++    const double magnitude = std::abs(p0) + std::abs(p1) + std::abs(p2) + std::abs(q0) +
++                             std::abs(q1) + std::abs(q2);
++    // No cofactor is larger than this.
++    const double cofactors = 2 * (a0 * a0 + a1 * a1 + a2 * a2 + b0 * b0 + b1 * b1 + b2 * b2 +
++                                  c0 * c0 + c1 * c1 + c2 * c2);
++    return determinant > magnitude * 0x1p-20 && determinant * 0x1p126 > cofactors;
++}
++
++// Whether the 3x3 part of a row-major 3x4 matrix has no inverse that a driver can use. The numbers of
++// the matrix must be finite.
++bool IsTransformSingular(const std::array<float, 12>& transform) {
++    std::array<std::array<Wide, 3>, 3> m;
++    for (size_t row = 0; row < 3; ++row) {
++        for (size_t column = 0; column < 3; ++column) {
++            m[row][column] = ToWide(transform[row * 4 + column]);
++        }
++    }
++
++    // The determinant, and what it would be if all of its terms had the same sign.
++    Wide determinant;
++    Wide magnitude;
++    Wide maxCofactor;
++    for (size_t row = 0; row < 3; ++row) {
++        for (size_t column = 0; column < 3; ++column) {
++            const auto& r1 = m[(row + 1) % 3];
++            const auto& r2 = m[(row + 2) % 3];
++            const Wide p = Multiply(r1[(column + 1) % 3], r2[(column + 2) % 3]);
++            const Wide q = Multiply(r1[(column + 2) % 3], r2[(column + 1) % 3]);
++            const Wide cofactor = Add(p, Negate(q));
++            if (IsLess(maxCofactor, 0, cofactor)) {
++                maxCofactor = cofactor;
++            }
++            if (row == 0) {
++                determinant = Add(determinant, Multiply(m[0][column], cofactor));
++                magnitude = Add(magnitude, Multiply(Abs(m[0][column]), Add(Abs(p), Abs(q))));
++            }
++        }
++    }
++
++    // Without this distance to 0 the rounding of floats alone can make the determinant 0. It doesn't
++    // depend on the scale of the axes, so a thin instance is as good as any other.
++    // The numbers of the inverse are cofactor / determinant, and must be less than 2^127.
++    return determinant.mantissa == 0 || !IsLess(magnitude, -21, determinant) ||
++           !IsLess(maxCofactor, -127, determinant);
++}
++
++}  // namespace
++
+ void SanitizeAccelerationStructureTransform(float (&transform)[12]) {
+     constexpr float kMax = 1125899906842624.0f;  // 2^50
+     for (float& v : transform) {
+         v = std::isfinite(v) ? std::clamp(v, -kMax, kMax) : 0.0f;
+     }
++    const std::array<float, 12> matrix = std::to_array(transform);
++    if (!IsTransformClearlyInvertible(matrix) && IsTransformSingular(matrix)) {
++        // The determinant of this still is a normal float, however a driver computes it.
++        constexpr float kHiddenScale = 1.0f / 1099511627776.0f;  // 2^-40
++        transform[0] = transform[5] = transform[10] = kHiddenScale;
++        transform[1] = transform[2] = 0.0f;
++        transform[4] = transform[6] = 0.0f;
++        transform[8] = transform[9] = 0.0f;
++    }
+ }
+ 
+ ResultOrUnknownError<Ref<BufferBase>> SanitizeAccelerationStructureIndices(
+diff --git a/src/dawn/native/AccelerationStructure.h b/src/dawn/native/AccelerationStructure.h
+index 6e53967812500f208c7af837f723cfad3a843cd1..060b88a6edd414d95802a9308db471e9f4c8bebc 100644
+--- a/src/dawn/native/AccelerationStructure.h
++++ b/src/dawn/native/AccelerationStructure.h
+@@ -129,8 +129,11 @@ MaybeValError ValidateCopyBufferToAccelerationStructureTransforms(
+     uint32_t instanceCount);
+ 
+ // Replaces the infinities and NaNs of a row-major 3x4 matrix with 0 and clamps its magnitudes to
+-// 2^50, so that the bounds of the instance stay finite. The backends must use it on the transforms of
+-// the instance records. (CopyBufferToAccelerationStructureTransforms does the same on the GPU.)
++// 2^50, so that the bounds of the instance stay finite. If the 3x3 part then has no inverse that a
++// driver can use, it becomes a uniform scale of 2^-40, which nobody can see: drivers need an
++// invertible matrix, and applications hide instances with a scale of 0. The backends must use it on
++// the transforms of the instance records. (CopyBufferToAccelerationStructureTransforms does exactly
++// the same on the GPU.)
+ void SanitizeAccelerationStructureTransform(float (&transform)[12]);
+ 
+ // The indices of the triangles come from buffers that the GPU can write, and the hardware doesn't
+diff --git a/src/dawn/native/CommandEncoder.cpp b/src/dawn/native/CommandEncoder.cpp
+index 5c95e5a1befc7f2b114fc7eb09b819eb8306a8b2..c8a0c5ecf352e950a5fc852de985bfbf4ad55a99 100644
+--- a/src/dawn/native/CommandEncoder.cpp
++++ b/src/dawn/native/CommandEncoder.cpp
+@@ -1160,8 +1160,10 @@ MaybeError EncodeTimestampsToNanosecondsConversion(CommandEncoder* encoder,
+ 
+ // Copies the transforms of `count` instances (tightly packed row-major 3x4 matrices of floats) to
+ // the transforms at the start of the backend's 64-byte instance records, and nothing else of the
+-// records. Infinities and NaNs become 0 and magnitudes are clamped to 2^50, so that the bounds of
+-// the instances stay finite. The offsets are in vec4s from the starts of the bound ranges.
++// records. The offsets are in vec4s from the starts of the bound ranges.
++// It changes the matrices exactly like SanitizeAccelerationStructureTransform, which explains it:
++// infinities and NaNs become 0, magnitudes are clamped to 2^50, and a matrix without a usable inverse
++// becomes a tiny scale. Wide3 is three of the numbers that are called Wide there.
+ static const char sCopyAccelerationStructureTransforms[] = DAWN_MULTILINE(
+     struct Params {
+         count : u32,
+@@ -1182,6 +1184,109 @@ static const char sCopyAccelerationStructureTransforms[] = DAWN_MULTILINE(
+         return select(clamped, vec4u(0u), exponent == vec4u(0xFFu));
+     }
+ 
++    struct Wide3 {
++        mantissa : vec3u,
++        exponent : vec3i,
++        negative : vec3<bool>,
++    }
++
++    fn makeWide(mantissa : vec3u, exponent : vec3i, negative : vec3<bool>) -> Wide3 {
++        let isZero = mantissa == vec3u(0u);
++        return Wide3(mantissa, select(exponent, vec3i(-100000), isZero), negative & !isZero);
++    }
++
++    fn toWide(v : vec3u) -> Wide3 {
++        let exponent = (v >> vec3u(23u)) & vec3u(0xFFu);
++        let mantissa = ((v & vec3u(0x7FFFFFu)) | vec3u(0x800000u)) << vec3u(8u);
++        return makeWide(select(mantissa, vec3u(0u), exponent == vec3u(0u)),
++                        vec3i(exponent) - vec3i(158), (v >> vec3u(31u)) != vec3u(0u));
++    }
++
++    fn multiply(a : Wide3, b : Wide3) -> Wide3 {
++        let low = vec3u(0xFFFFu);
++        let half = vec3u(16u);
++        let aLow = a.mantissa & low;
++        let aHigh = a.mantissa >> half;
++        let bLow = b.mantissa & low;
++        let bHigh = b.mantissa >> half;
++        let middle = aHigh * bLow + ((aLow * bLow) >> half);
++        let middle2 = aLow * bHigh + (middle & low);
++        let productHigh = aHigh * bHigh + (middle >> half) + (middle2 >> half);
++        let productLow = a.mantissa * b.mantissa;
++        let isNormal = productHigh >= vec3u(0x80000000u);
++        return makeWide(select((productHigh << vec3u(1u)) | (productLow >> vec3u(31u)), productHigh,
++                               isNormal),
++                        a.exponent + b.exponent + select(vec3i(31), vec3i(32), isNormal),
++                        a.negative != b.negative);
++    }
++
++    fn isLess(a : Wide3, exponent : i32, b : Wide3) -> vec3<bool> {
++        let e = a.exponent + vec3i(exponent);
++        return (e < b.exponent) | ((e == b.exponent) & (a.mantissa < b.mantissa));
++    }
++
++    fn choose(a : Wide3, b : Wide3, useB : vec3<bool>) -> Wide3 {
++        return Wide3(select(a.mantissa, b.mantissa, useB), select(a.exponent, b.exponent, useB),
++                     select(a.negative, b.negative, useB));
++    }
++
++    fn add(a : Wide3, b : Wide3) -> Wide3 {
++        let swap = isLess(a, 0i, b);
++        let large = choose(a, b, swap);
++        let small = choose(b, a, swap);
++        let shift = vec3u(large.exponent - small.exponent);
++        let addend = select(vec3u(0u), small.mantissa >> min(shift, vec3u(31u)), shift < vec3u(32u));
++
++        let sum = large.mantissa + addend;
++        let carry = sum < addend;
++        let difference = large.mantissa - addend;
++        let zeros = min(countLeadingZeros(difference), vec3u(31u));
++
++        let same = large.negative == small.negative;
++        return makeWide(
++            select(difference << zeros, select(sum, (sum >> vec3u(1u)) | vec3u(0x80000000u), carry),
++                   same),
++            large.exponent + select(-vec3i(zeros), select(vec3i(0), vec3i(1), carry), same),
++            large.negative);
++    }
++
++    fn negate(a : Wide3) -> Wide3 {
++        return Wide3(a.mantissa, a.exponent, !a.negative);
++    }
++
++    fn absolute(a : Wide3) -> Wide3 {
++        return Wide3(a.mantissa, a.exponent, vec3<bool>(false));
++    }
++
++    fn yzx(a : Wide3) -> Wide3 {
++        return Wide3(a.mantissa.yzx, a.exponent.yzx, a.negative.yzx);
++    }
++
++    fn zxy(a : Wide3) -> Wide3 {
++        return Wide3(a.mantissa.zxy, a.exponent.zxy, a.negative.zxy);
++    }
++
++    fn total(a : Wide3) -> Wide3 {
++        return add(add(a, yzx(a)), zxy(a));
++    }
++
++    fn isSingular(row0 : vec3u, row1 : vec3u, row2 : vec3u) -> bool {
++        let a = toWide(row0);
++        let b = toWide(row1);
++        let c = toWide(row2);
++        let p = multiply(yzx(b), zxy(c));
++        let q = multiply(zxy(b), yzx(c));
++        let cofactors0 = add(p, negate(q));
++        let cofactors1 = add(multiply(yzx(c), zxy(a)), negate(multiply(zxy(c), yzx(a))));
++        let cofactors2 = add(multiply(yzx(a), zxy(b)), negate(multiply(zxy(a), yzx(b))));
++        let determinant = total(multiply(a, cofactors0));
++        let magnitude = total(multiply(absolute(a), add(absolute(p), absolute(q))));
++        let d = Wide3(determinant.mantissa.xxx, determinant.exponent.xxx, vec3<bool>(false));
++        return d.mantissa.x == 0u || !isLess(magnitude, -21i, d).x ||
++               !all(isLess(cofactors0, -127i, d) & isLess(cofactors1, -127i, d) &
++                    isLess(cofactors2, -127i, d));
++    }
++
+     @compute @workgroup_size(64, 1, 1)
+     fn main(@builtin(global_invocation_id) id : vec3u) {
+         if (id.x >= params.count) {
+@@ -1189,9 +1294,18 @@ static const char sCopyAccelerationStructureTransforms[] = DAWN_MULTILINE(
+         }
+         let s = params.source + 3u * id.x;
+         let d = params.destination + 4u * id.x;
+-        destination[d] = sanitize(source[s]);
+-        destination[d + 1u] = sanitize(source[s + 1u]);
+-        destination[d + 2u] = sanitize(source[s + 2u]);
++        var row0 = sanitize(source[s]);
++        var row1 = sanitize(source[s + 1u]);
++        var row2 = sanitize(source[s + 2u]);
++        if (isSingular(row0.xyz, row1.xyz, row2.xyz)) {
++            // 0x2B800000 is 2^-40.
++            row0 = vec4u(0x2B800000u, 0u, 0u, row0.w);
++            row1 = vec4u(0u, 0x2B800000u, 0u, row1.w);
++            row2 = vec4u(0u, 0u, 0x2B800000u, row2.w);
++        }
++        destination[d] = row0;
++        destination[d + 1u] = row1;
++        destination[d + 2u] = row2;
+     }
+ );
+ 
+diff --git a/src/dawn/native/metal/AccelerationStructureMTL.mm b/src/dawn/native/metal/AccelerationStructureMTL.mm
+index 14c74f373dd99951bbadcec64f778c22cff09360..8858e3a2699f15e8b9200824fc37fba4da3e8456 100644
+--- a/src/dawn/native/metal/AccelerationStructureMTL.mm
++++ b/src/dawn/native/metal/AccelerationStructureMTL.mm
+@@ -28,7 +28,6 @@
+ #include "src/dawn/native/metal/AccelerationStructureMTL.h"
+ 
+ #include <algorithm>
+-#include <cmath>
+ #include <cstring>
+ 
+ #include "absl/container/flat_hash_set.h"
+@@ -306,9 +305,7 @@ MaybeError AccelerationStructure::WriteInstancesImpl(uint32_t firstInstance,
+         // The CPU-side reference list supplies the BLAS table in build order.
+         // Zero-filled slots and explicitly inactive instances both have activity 0.
+         record.blasIndex = record.blasIndex != kInactiveAccelerationStructureInstance;
+-        for (float& f : record.transform) {
+-            f = std::isfinite(f) ? std::clamp(f, -0x1p50f, 0x1p50f) : 0;
+-        }
++        SanitizeAccelerationStructureTransform(record.transform);
+     }
+     return mInstances->UploadData(
+         uint64_t(firstInstance) * kAccelerationStructureInstanceRecordSize,
+diff --git a/src/dawn/tests/BUILD.gn b/src/dawn/tests/BUILD.gn
+index 3f6e01317c733fecc5bd0d32be22c5b2fea6e145..c7919431cf2cb9e4bd9bc092bcf28d56f65b8fba 100644
+--- a/src/dawn/tests/BUILD.gn
++++ b/src/dawn/tests/BUILD.gn
+@@ -901,6 +901,7 @@ source_set("white_box_tests_sources") {
+   }
+ 
+   sources += [
++    "white_box/AccelerationStructureTransformTests.cpp",
+     "white_box/BufferAllocatedSizeTests.cpp",
+     "white_box/InternalResolveAttachmentSampleTypeTests.cpp",
+     "white_box/InternalResourceUsageTests.cpp",
+diff --git a/src/dawn/tests/CMakeLists.txt b/src/dawn/tests/CMakeLists.txt
+index 3d5105ca2f4164387947f1dd64310eec3b8e006f..1c5c5d477b579c44ed6cee95d457e9808f50a625 100644
+--- a/src/dawn/tests/CMakeLists.txt
++++ b/src/dawn/tests/CMakeLists.txt
+@@ -355,6 +355,7 @@ target_link_libraries(dawn_end2end_test_objects PRIVATE
+ 
+ set(whitebox_conditional_private_platform_depends)
+ set(whitebox_sources
++    "white_box/AccelerationStructureTransformTests.cpp"
+     "white_box/ImmediateOffsetTests.cpp"
+     "white_box/ShaderModuleTests.cpp"
+     "white_box/SharedBufferMemoryTests.cpp"
+diff --git a/src/dawn/tests/end2end/AccelerationStructureTests.cpp b/src/dawn/tests/end2end/AccelerationStructureTests.cpp
+index 14f893e3aa2997c29970b84ac07bf957e4977b3e..cb5518620a89f7e15bdfa01d41d9a1fd84204c5e 100644
+--- a/src/dawn/tests/end2end/AccelerationStructureTests.cpp
++++ b/src/dawn/tests/end2end/AccelerationStructureTests.cpp
+@@ -2139,6 +2139,50 @@ TEST_P(RayQueryTests, CopyTransforms) {
+     ExpectTriangleHit(hits[1], 4.0, 1, 2, 0, 0, {0.25, 0.25});
+ }
+ 
++// Instances without a usable inverse can't be seen, and don't disturb the others. Thin ones can.
++// AccelerationStructureTransformTests checks the numbers.
++TEST_P(RayQueryTests, SingularTransforms) {
++    wgpu::AccelerationStructure blas = CreateBuiltTriangleBlas();
++    std::vector<InstanceRecord> instances = {
++        MakeInstance(0, 1), MakeInstance(0, 2, {10, 0, 0}), MakeInstance(0, 3, {20, 0, 0}),
++        MakeInstance(0, 4, {30, 0, 0})};
++    // A scale of 0, a flat one, a thin one, and the last one doesn't change.
++    instances[0].transform[0] = instances[0].transform[5] = instances[0].transform[10] = 0;
++    instances[1].transform[10] = 0;
++    instances[2].transform[10] = 0.0001f;
++    const std::vector<Ray> rays = {
++        {{0.25, 0.25, -1}}, {{10.25, 0.25, -1}}, {{20.25, 0.25, -1}}, {{30.25, 0.25, -1}}};
++
++    for (bool fromGpu : {false, true}) {
++        wgpu::AccelerationStructure tlas = CreateTlas(4);
++        wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++        if (fromGpu) {
++            WriteInstances(tlas, 0, {blas},
++                           {MakeInstance(0, 1), MakeInstance(0, 2), MakeInstance(0, 3),
++                            MakeInstance(0, 4)});
++            std::vector<std::array<float, 12>> transforms;
++            for (const InstanceRecord& instance : instances) {
++                transforms.push_back(instance.transform);
++            }
++            wgpu::Buffer source = utils::CreateBufferFromData(
++                device, transforms.data(), transforms.size() * sizeof(transforms[0]),
++                wgpu::BufferUsage::Storage);
++            encoder.CopyBufferToAccelerationStructureTransforms(source, 0, tlas, 0, 4);
++        } else {
++            WriteInstances(tlas, 0, {blas}, instances);
++        }
++        EncodeBuild(encoder, tlas, {}, 4);
++        wgpu::CommandBuffer commands = encoder.Finish();
++        queue.Submit(1, &commands);
++
++        std::vector<Hit> hits = Trace(tlas, rays);
++        EXPECT_EQ(hits[0].kind, kKindNone);
++        EXPECT_EQ(hits[1].kind, kKindNone);
++        ExpectTriangleHit(hits[2], 1.0001, 2, 3, 0, 0, {0.25, 0.25});
++        ExpectTriangleHit(hits[3], 2.0, 3, 4, 0, 0, {0.25, 0.25});
++    }
++}
++
+ // Exercise both render stages with actual traversal, including a private query
+ // that crosses a function boundary and a nonzero SBT offset.
+ TEST_P(RayQueryTests, VertexAndFragment) {
+diff --git a/src/dawn/tests/white_box/AccelerationStructureTransformTests.cpp b/src/dawn/tests/white_box/AccelerationStructureTransformTests.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..651c7506506d98e101c4734fab192b9ada7ca567
+--- /dev/null
++++ b/src/dawn/tests/white_box/AccelerationStructureTransformTests.cpp
+@@ -0,0 +1,376 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <random>
++#include <string>
++#include <vector>
++
++#include "src/dawn/native/AccelerationStructure.h"
++#include "src/dawn/native/Buffer.h"
++#include "src/dawn/native/dawn_platform.h"
++#include "src/dawn/tests/DawnTest.h"
++#include "src/dawn/utils/WGPUHelpers.h"
++#include "src/utils/compiler.h"
++
++namespace dawn {
++namespace {
++
++using Transform = std::array<float, 12>;
++
++// The 64-byte instance records written with Queue::WriteAccelerationStructureInstances.
++struct InstanceRecord {
++    Transform transform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
++    uint32_t blasIndex = 0;
++    uint32_t customIndexMask = 0xFF00'0000u;
++    uint32_t sbtOffsetFlags = 0;
++    uint32_t reserved = 0;
++};
++static_assert(sizeof(InstanceRecord) == 64);
++
++enum class Expected { Same, Hidden, Either };
++
++struct Case {
++    std::string name;
++    Transform transform;
++    Expected expected;
++};
++
++constexpr float kInf = std::numeric_limits<float>::infinity();
++constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
++constexpr float kMax = 0x1p50f;
++constexpr float kDenormal = 0x1p-130f;
++
++Transform Scale(float x, float y, float z) {
++    return {x, 0, 0, 5, 0, y, 0, -6, 0, 0, z, 7};
++}
++
++// a * b, without the translation of b.
++Transform Multiply(const Transform& a, const Transform& b) {
++    Transform result = a;
++    for (size_t row = 0; row < 3; ++row) {
++        for (size_t column = 0; column < 3; ++column) {
++            double sum = 0;
++            for (size_t i = 0; i < 3; ++i) {
++                sum += double{a[row * 4 + i]} * b[i * 4 + column];
++            }
++            result[row * 4 + column] = static_cast<float>(sum);
++        }
++    }
++    return result;
++}
++
++// A rotation from any four numbers.
++Transform Rotation(float x, float y, float z, float w) {
++    const float n = std::sqrt(x * x + y * y + z * z + w * w);
++    x /= n, y /= n, z /= n, w /= n;
++    return {1 - 2 * (y * y + z * z), 2 * (x * y - z * w),     2 * (x * z + y * w),     5,
++            2 * (x * y + z * w),     1 - 2 * (x * x + z * z), 2 * (y * z - x * w),     -6,
++            2 * (x * z - y * w),     2 * (y * z + x * w),     1 - 2 * (x * x + y * y), 7};
++}
++
++// What becomes of infinities, NaNs and huge numbers.
++Transform Clamp(Transform t) {
++    for (float& v : t) {
++        v = std::isfinite(v) ? std::clamp(v, -kMax, kMax) : 0.0f;
++    }
++    return t;
++}
++
++Transform Hide(const Transform& t) {
++    return {0x1p-40f, 0, 0, t[3], 0, 0x1p-40f, 0, t[7], 0, 0, 0x1p-40f, t[11]};
++}
++
++// The rule in floating-point numbers of the CPU, which are large and exact enough for it. The numbers
++// must have been clamped. Close to the limits it doesn't say anything.
++Expected GetExpected(const Transform& t) {
++    std::array<std::array<double, 3>, 3> m;
++    for (size_t row = 0; row < 3; ++row) {
++        for (size_t column = 0; column < 3; ++column) {
++            const float v = t[row * 4 + column];
++            m[row][column] = std::fpclassify(v) == FP_SUBNORMAL ? 0.0 : double{v};
++        }
++    }
++    double determinant = 0;
++    double magnitude = 0;
++    double maxCofactor = 0;
++    for (size_t row = 0; row < 3; ++row) {
++        for (size_t column = 0; column < 3; ++column) {
++            const auto& r1 = m[(row + 1) % 3];
++            const auto& r2 = m[(row + 2) % 3];
++            const double p = r1[(column + 1) % 3] * r2[(column + 2) % 3];
++            const double q = r1[(column + 2) % 3] * r2[(column + 1) % 3];
++            maxCofactor = std::max(maxCofactor, std::abs(p - q));
++            if (row == 0) {
++                determinant += m[0][column] * (p - q);
++                magnitude += std::abs(m[0][column]) * (std::abs(p) + std::abs(q));
++            }
++        }
++    }
++    determinant = std::abs(determinant);
++    if (determinant <= magnitude * 0x1p-21 * 0.999 || determinant * 0x1p127 <= maxCofactor * 0.999) {
++        return Expected::Hidden;
++    }
++    if (determinant > magnitude * 0x1p-21 * 1.001 && determinant * 0x1p127 > maxCofactor * 1.001) {
++        return Expected::Same;
++    }
++    return Expected::Either;
++}
++
++std::vector<Case> GetCases() {
++    const Transform rotation = Rotation(0.3f, -0.5f, 0.7f, 0.2f);
++    const Transform rotation2 = Rotation(-0.1f, 0.6f, 0.4f, 0.9f);
++    std::vector<Case> cases = {
++        // Usual ones, and thin or small ones that must not change.
++        {"identity", Scale(1, 1, 1), Expected::Same},
++        {"mirrored", Scale(-1, 1, 1), Expected::Same},
++        {"rotation", rotation, Expected::Same},
++        {"thin", Scale(1, 1, 0.0001f), Expected::Same},
++        {"thin, rotated", Multiply(rotation, Scale(1, 1, 0.0001f)), Expected::Same},
++        {"thin, between rotations", Multiply(Multiply(rotation, Scale(1, 1, 0.0001f)), rotation2),
++         Expected::Same},
++        {"thinner, between rotations", Multiply(Multiply(rotation, Scale(1, 1, 2e-6f)), rotation2),
++         Expected::Same},
++        {"needle", Scale(1e-6f, 1000, 1e-6f), Expected::Same},
++        {"small", Scale(1e-5f, 1e-5f, 1e-5f), Expected::Same},
++        {"small, rotated", Multiply(rotation, Scale(1e-5f, 1e-5f, 1e-5f)), Expected::Same},
++        {"determinant below the denormals", Scale(1e-20f, 1e-20f, 1e-20f), Expected::Same},
++        {"determinant above the floats", Scale(kMax, kMax, kMax), Expected::Same},
++        {"largest, clamped", Scale(3e38f, -3e38f, 3e38f), Expected::Same},
++        {"largest and smallest", Scale(kMax, 1, 1e-37f), Expected::Same},
++        {"smallest", Scale(0x1p-126f, 0x1p-126f, 0x1p-126f), Expected::Same},
++        {"sheared", {1, 100, 0, 5, 0, 1, 100, -6, 0, 0, 1, 7}, Expected::Same},
++        {"axes swapped", {0, 2, 0, 5, 0, 0, -3, -6, 1e-9f, 0, 0, 7}, Expected::Same},
++        {"only small terms", {1, 1, 1, 5, 1, 0x1p-60f, 0x1p-60f, -6, 1, 0x1p-60f, -0x1p-60f, 7},
++         Expected::Same},
++        {"a denormal next to usual numbers", {1, kDenormal, 0, 5, 0, 1, 0, -6, 0, 0, 1, 7},
++         Expected::Same},
++        {"an infinity next to usual numbers", {1, kInf, kNaN, 5, 0, 1, 0, -kInf, 0, 0, 1, kNaN},
++         Expected::Same},
++
++        // Hidden ones.
++        {"zero", Scale(0, 0, 0), Expected::Hidden},
++        {"all zero", {}, Expected::Hidden},
++        {"negative zero", Scale(-0.0f, -0.0f, -0.0f), Expected::Hidden},
++        {"flat", Scale(1, 1, 0), Expected::Hidden},
++        {"flat, rotated", Multiply(rotation, Scale(1, 0, 1)), Expected::Hidden},
++        {"flat, between rotations", Multiply(Multiply(rotation, Scale(1, 1, 0)), rotation2),
++         Expected::Hidden},
++        {"flat and large", Scale(kMax, kMax, 0), Expected::Hidden},
++        {"line", Scale(0, 1, 0), Expected::Hidden},
++        {"equal rows", {0.1f, 0.7f, 0.3f, 5, 0.1f, 0.7f, 0.3f, -6, 0.9f, 0.2f, 0.6f, 7},
++         Expected::Hidden},
++        {"a row is the sum of others", {1, 2, 3, 5, 4, 5, 6, -6, 5, 7, 9, 7}, Expected::Hidden},
++        {"1 to 9", {1, 2, 3, 5, 4, 5, 6, -6, 7, 8, 9, 7}, Expected::Hidden},
++        {"all equal", {3, 3, 3, 5, 3, 3, 3, -6, 3, 3, 3, 7}, Expected::Hidden},
++        {"all largest", {3e38f, 3e38f, 3e38f, 5, 3e38f, 3e38f, 3e38f, -6, 3e38f, 3e38f, 3e38f, 7},
++         Expected::Hidden},
++        {"denormals", Scale(kDenormal, kDenormal, kDenormal), Expected::Hidden},
++        {"a denormal axis", Scale(1, kDenormal, 1), Expected::Hidden},
++        {"infinite", Scale(kInf, kInf, kInf), Expected::Hidden},
++        {"an infinite axis", Scale(1, 1, -kInf), Expected::Hidden},
++        {"not a number", Scale(kNaN, 1, 1), Expected::Hidden},
++        {"an infinite inverse from small terms",
++         {1, 1, 1, 5, 1, 0x1p-126f, 0x1p-126f, -6, 1, 0x1p-126f, 0x1.4p-126f, 7},
++         Expected::Hidden},
++    };
++    // The translation of a hidden instance is repaired too.
++    cases.push_back({"zero with an infinite translation", Scale(0, 0, 0), Expected::Hidden});
++    cases.back().transform[3] = kInf;
++    cases.back().transform[7] = 3e38f;
++
++    // Random ones of all sizes, half of them close to flat.
++    std::mt19937 random(5080);
++    auto Mantissa = [&] { return static_cast<float>(random() % 0x100'0000) * 0x1p-23f - 1.0f; };
++    auto Exponent = [&](int low, int high) {
++        return std::ldexp(1.0f, low + static_cast<int>(random() % uint32_t(high - low + 1)));
++    };
++    for (size_t i = 0; i < 8000; ++i) {
++        Transform t = Rotation(Mantissa(), Mantissa(), Mantissa(), 0.1f);
++        switch (i % 4) {
++            case 0:
++                for (float& v : t) {
++                    v = Mantissa() * Exponent(-126, 50);
++                }
++                break;
++            case 1:
++                for (float& v : t) {
++                    v = std::bit_cast<float>(uint32_t(random()));
++                }
++                break;
++            case 2:
++                t = Multiply(Multiply(t, Scale(1, 1, Exponent(-24, -16))),
++                             Rotation(Mantissa(), Mantissa(), Mantissa(), 0.1f));
++                break;
++            case 3:
++                // The last row is a sum of the others, but for its last bits.
++                for (size_t column = 0; column < 3; ++column) {
++                    t[8 + column] = t[column] * 0.7f + t[4 + column] * 1.9f + Exponent(-25, -18);
++                }
++                break;
++        }
++        cases.push_back({"random " + std::to_string(i), t, Expected::Either});
++    }
++    return cases;
++}
++
++class AccelerationStructureTransformTests : public DawnTest {
++  protected:
++    std::vector<wgpu::FeatureName> GetRequiredFeatures() override {
++        if (SupportsFeatures({wgpu::FeatureName::ChromiumExperimentalRayQuery})) {
++            return {wgpu::FeatureName::ChromiumExperimentalRayQuery};
++        }
++        return {};
++    }
++
++    void SetUp() override {
++        DawnTest::SetUp();
++        DAWN_TEST_UNSUPPORTED_IF(UsesWire());
++        DAWN_TEST_UNSUPPORTED_IF(
++            !device.HasFeature(wgpu::FeatureName::ChromiumExperimentalRayQuery));
++    }
++
++    wgpu::AccelerationStructure CreateTlas(uint32_t maxInstanceCount) {
++        wgpu::AccelerationStructureDescriptor descriptor;
++        descriptor.type = wgpu::AccelerationStructureType::TopLevel;
++        descriptor.maxInstanceCount = maxInstanceCount;
++        return device.CreateAccelerationStructure(&descriptor);
++    }
++
++    // The transforms that the driver gets.
++    std::vector<Transform> Read(const wgpu::AccelerationStructure& tlas, size_t count) {
++        wgpu::Buffer instances(native::ToAPI(native::FromAPI(tlas.Get())->GetInstanceBuffer()));
++        wgpu::ComputePipelineDescriptor descriptor;
++        descriptor.compute.module = utils::CreateShaderModule(device, R"(
++            @group(0) @binding(0) var<storage, read> records : array<array<vec4u, 4>>;
++            @group(0) @binding(1) var<storage, read_write> transforms : array<array<vec4u, 3>>;
++            @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id : vec3u) {
++                if (id.x < arrayLength(&transforms)) {
++                    for (var i = 0; i < 3; i++) {
++                        transforms[id.x][i] = records[id.x][i];
++                    }
++                }
++            }
++        )");
++        wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&descriptor);
++
++        const uint64_t size = count * sizeof(Transform);
++        wgpu::BufferDescriptor bufferDescriptor;
++        bufferDescriptor.size = size;
++        bufferDescriptor.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
++        wgpu::Buffer result = device.CreateBuffer(&bufferDescriptor);
++        bufferDescriptor.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
++        wgpu::Buffer readback = device.CreateBuffer(&bufferDescriptor);
++
++        wgpu::BindGroup bindGroup = utils::MakeBindGroup(device, pipeline.GetBindGroupLayout(0),
++                                                         {{0, instances}, {1, result}});
++        wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++        wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
++        pass.SetPipeline(pipeline);
++        pass.SetBindGroup(0, bindGroup);
++        pass.DispatchWorkgroups(static_cast<uint32_t>((count + 63) / 64));
++        pass.End();
++        encoder.CopyBufferToBuffer(result, 0, readback, 0, size);
++        wgpu::CommandBuffer commands = encoder.Finish();
++        queue.Submit(1, &commands);
++
++        MapAsyncAndWait(readback, wgpu::MapMode::Read, 0, size);
++        std::vector<Transform> transforms(count);
++        DAWN_UNSAFE_TODO(memcpy(transforms.data(), readback.GetConstMappedRange(0, size), size));
++        return transforms;
++    }
++};
++
++// The same transforms from the CPU and from a buffer: drivers get the same matrices, which have an
++// inverse, and nothing changes that had one.
++TEST_P(AccelerationStructureTransformTests, CpuAndGpuRepairTheSame) {
++    const std::vector<Case> cases = GetCases();
++    const uint32_t count = static_cast<uint32_t>(cases.size());
++    std::vector<InstanceRecord> records(count);
++    std::vector<Transform> transforms(count);
++
++    wgpu::AccelerationStructure fromGpu = CreateTlas(count);
++    for (InstanceRecord& record : records) {
++        record.blasIndex = 0xFFFF'FFFFu;  // Inactive.
++    }
++    queue.WriteAccelerationStructureInstances(fromGpu, 0, 0, nullptr, records.data(),
++                                              count * sizeof(InstanceRecord));
++    wgpu::AccelerationStructure fromCpu = CreateTlas(count);
++    for (size_t i = 0; i < count; ++i) {
++        records[i].transform = transforms[i] = cases[i].transform;
++    }
++    queue.WriteAccelerationStructureInstances(fromCpu, 0, 0, nullptr, records.data(),
++                                              count * sizeof(InstanceRecord));
++
++    wgpu::Buffer source = utils::CreateBufferFromData(
++        device, transforms.data(), count * sizeof(Transform), wgpu::BufferUsage::Storage);
++    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
++    encoder.CopyBufferToAccelerationStructureTransforms(source, 0, fromGpu, 0, count);
++    wgpu::CommandBuffer commands = encoder.Finish();
++    queue.Submit(1, &commands);
++
++    const std::vector<Transform> cpu = Read(fromCpu, count);
++    const std::vector<Transform> gpu = Read(fromGpu, count);
++    using Bits = std::array<uint32_t, 12>;
++    size_t hidden = 0;
++    for (size_t i = 0; i < count; ++i) {
++        SCOPED_TRACE(cases[i].name);
++        const Transform clamped = Clamp(cases[i].transform);
++        Expected expected = GetExpected(clamped);
++        if (cases[i].expected != Expected::Either) {
++            EXPECT_EQ(expected, cases[i].expected);
++        }
++        const Bits bits = std::bit_cast<Bits>(cpu[i]);
++        EXPECT_EQ(bits, std::bit_cast<Bits>(gpu[i]));
++        if (expected == Expected::Either) {
++            expected = bits == std::bit_cast<Bits>(clamped) ? Expected::Same : Expected::Hidden;
++        }
++        hidden += expected == Expected::Hidden;
++        EXPECT_EQ(bits,
++                  std::bit_cast<Bits>(expected == Expected::Hidden ? Hide(clamped) : clamped));
++        // It has an inverse now.
++        EXPECT_NE(GetExpected(cpu[i]), Expected::Hidden);
++    }
++    // The random ones are on both sides.
++    EXPECT_GT(hidden, count / 8);
++    EXPECT_LT(hidden, count - count / 8);
++}
++
++DAWN_INSTANTIATE_TEST(AccelerationStructureTransformTests,
++                      D3D12Backend(),
++                      MetalBackend(),
++                      VulkanBackend());
++
++}  // anonymous namespace
++}  // namespace dawn

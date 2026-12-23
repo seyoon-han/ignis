@@ -1,0 +1,335 @@
+diff --git a/components/viz/service/display/display_scheduler.cc b/components/viz/service/display/display_scheduler.cc
+index 9c0c574c910df46f4d3b0f7d9a5d17cab58ebd26..bf7c4474ccdcce0297c508862a3c7c69228a7b63 100644
+--- a/components/viz/service/display/display_scheduler.cc
++++ b/components/viz/service/display/display_scheduler.cc
+@@ -350,6 +350,12 @@ bool DisplayScheduler::KeepsLatencyLow() const {
+ #endif
+ 
+ bool DisplayScheduler::DrawAndSwap(const BeginFrameArgs& begin_frame_args) {
++#if BUILDFLAG(IS_WIN)
++  // Before the draw, because its Present must know.
++  if (page_covers_window_ && gpu::IsIgnisGameDrawing(NowTicks())) {
++    gpu::NoteIgnisGameCoversWindow(NowTicks());
++  }
++#endif
+   TRACE_EVENT0("viz", "DisplayScheduler::DrawAndSwap");
+   DCHECK_LT(pending_swaps_,
+             std::max(pending_swap_params_.max_pending_swaps,
+diff --git a/components/viz/service/display/display_scheduler_unittest.cc b/components/viz/service/display/display_scheduler_unittest.cc
+index 3eb5f8725f60afb62fe36a12de6d26e5afcb622a..cedd1102142d76056631fae18fbacd0c7ca86c21 100644
+--- a/components/viz/service/display/display_scheduler_unittest.cc
++++ b/components/viz/service/display/display_scheduler_unittest.cc
+@@ -2100,6 +2100,21 @@ TEST_F(DisplaySchedulerIgnisLatencyTest, OnlyAGameThatCoversItsWindow) {
+   EXPECT_EQ(-1, RefreshesUntilInTime(50));
+ }
+ 
++TEST_F(DisplaySchedulerIgnisLatencyTest, SaysWhenAGameCoversItsWindow) {
++  gpu::NoteIgnisGameCoversWindow(base::TimeTicks());
++  scheduler_->SetIgnisPageCoversWindow(false);
++  EXPECT_TRUE(Refresh());
++  EXPECT_FALSE(gpu::DoesIgnisGameCoverWindow(now_src().NowTicks()));
++  scheduler_->SetIgnisPageCoversWindow(true);
++  EXPECT_TRUE(Refresh());
++  EXPECT_TRUE(gpu::DoesIgnisGameCoverWindow(now_src().NowTicks()));
++  // Also behind a stall, but not for long.
++  now_src().Advance(base::Seconds(1));
++  EXPECT_TRUE(gpu::DoesIgnisGameCoverWindow(now_src().NowTicks()));
++  now_src().Advance(base::Seconds(1));
++  EXPECT_FALSE(gpu::DoesIgnisGameCoverWindow(now_src().NowTicks()));
++}
++
+ TEST_F(DisplaySchedulerIgnisLatencyTest, SwitchedOff) {
+   base::test::ScopedFeatureList scoped_features;
+   scoped_features.InitAndDisableFeature(features::kIgnisLatencyKeeperWin);
+diff --git a/components/viz/service/display/ignis/latency_keeper.h b/components/viz/service/display/ignis/latency_keeper.h
+index ab130fc40bdd5b9d28942ea1e83a204c513b22b3..f4cdb3b72fd45cb62a8796950d20a9b47581c909 100644
+--- a/components/viz/service/display/ignis/latency_keeper.h
++++ b/components/viz/service/display/ignis/latency_keeper.h
+@@ -24,7 +24,9 @@ class VIZ_SERVICE_EXPORT LatencyKeeper {
+  public:
+   static constexpr int kSteady = 8;
+   static constexpr base::TimeDelta kFirstPause = base::Milliseconds(250);
+-  static constexpr base::TimeDelta kLongestPause = base::Seconds(64);
++  // Also the longest that a picture stays in line after a scene that was too
++  // much for the GPU.
++  static constexpr base::TimeDelta kLongestPause = base::Seconds(8);
+   // Without the wait for this long, the pauses begin at the first again.
+   static constexpr base::TimeDelta kHeld = base::Seconds(1);
+ 
+diff --git a/components/viz/service/display/ignis/latency_keeper_unittest.cc b/components/viz/service/display/ignis/latency_keeper_unittest.cc
+index 185f8419be8800b9e32c58cba32e5cd795ba8f78..dc48420b2ba649b1326d57da6ba4b9ee5e945d51 100644
+--- a/components/viz/service/display/ignis/latency_keeper_unittest.cc
++++ b/components/viz/service/display/ignis/latency_keeper_unittest.cc
+@@ -51,10 +51,12 @@ TEST_F(IgnisLatencyKeeperTest, OnlyAWaitThatStays) {
+ }
+ 
+ TEST_F(IgnisLatencyKeeperTest, SeldomWhenItDoesNotHelp) {
+-  // 0.13, 0.4, 0.9, 1.9, 3.9, 7.9, 15.9, 31.9, 63.9 s, then every 64 s.
++  // 0.13, 0.4, 0.9, 1.9, 3.9, 7.9 s, then every 8 s.
+   EXPECT_EQ(3, Skipped(1, base::Seconds(1)));
+-  EXPECT_LE(Skipped(1, base::Seconds(59)), 5);
+-  EXPECT_LE(Skipped(1, base::Minutes(10)), 11);
++  EXPECT_LE(Skipped(1, base::Seconds(59)), 10);
++  EXPECT_LE(Skipped(1, base::Minutes(10)), 76);
++  // Never longer than that, for the time when it would help again.
++  EXPECT_GE(Skipped(1, LatencyKeeper::kLongestPause + base::Seconds(1)), 1);
+   // It held for a while: quick again.
+   EXPECT_EQ(0, Skipped(0, LatencyKeeper::kHeld));
+   EXPECT_EQ(3, Skipped(1, base::Seconds(1)));
+@@ -116,5 +118,38 @@ TEST(IgnisLatencyTest, WhatTheGpuThreadSays) {
+   EXPECT_EQ(-1, gpu::TakeIgnisPicturesInLine());
+ }
+ 
++TEST(IgnisLatencyTest, ShortLineOnlyWhileTheGpuIsBehind) {
++  gpu::IgnisShortLine line;
++  auto update = [&line](int times, int in_line) {
++    bool is_short = false;
++    for (int i = 0; i < times; ++i) {
++      is_short = line.Update(true, in_line);
++    }
++    return is_short;
++  };
++  constexpr int kPictures = gpu::IgnisShortLine::kPictures;
++  // A stall, and one picture that always waits.
++  EXPECT_FALSE(update(kPictures - 1, 3));
++  EXPECT_FALSE(update(10 * kPictures, 1));
++  // A count that runs away is not known most of the time.
++  for (int i = 0; i < kPictures; ++i) {
++    EXPECT_FALSE(update(3, 3));
++    EXPECT_FALSE(update(10, -1));
++  }
++  // Behind for good. No news and a short line do not end it.
++  EXPECT_FALSE(update(kPictures - 1, 2));
++  EXPECT_TRUE(update(1, 2));
++  EXPECT_TRUE(update(10 * kPictures, -1));
++  EXPECT_TRUE(update(10 * kPictures, 1));
++  EXPECT_TRUE(update(kPictures - 1, 0));
++  EXPECT_TRUE(update(1, 1));
++  // The GPU keeps up again.
++  EXPECT_FALSE(update(kPictures, 0));
++  // Only a game that covers its window, and from the start each time.
++  EXPECT_TRUE(update(kPictures, 3));
++  EXPECT_FALSE(line.Update(false, 3));
++  EXPECT_FALSE(update(kPictures - 1, 3));
++}
++
+ }  // namespace
+ }  // namespace viz::ignis
+diff --git a/gpu/command_buffer/service/shared_image/dxgi_swap_chain_image_backing.cc b/gpu/command_buffer/service/shared_image/dxgi_swap_chain_image_backing.cc
+index 9c837ad629dc7a5958e002e973ba3129e4f181dd..e155d881027427e39a9824a5791621dc6d8fd08d 100644
+--- a/gpu/command_buffer/service/shared_image/dxgi_swap_chain_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/dxgi_swap_chain_image_backing.cc
+@@ -47,7 +47,8 @@ const char* kDXGISwapChainImageBackingLabel = "DXGISwapChainImageBacking";
+ // Ignis: tells viz how many pictures wait in this swap chain. The mode is not
+ // to be trusted: on an RTX 5090 it changed to COMPOSED in full screen while the
+ // pictures still went straight to the screen and the count stayed right.
+-void ReportPicturesInLine(IDXGISwapChain3* swap_chain) {
++// Returns the number, -1 when it is not known.
++int ReportPicturesInLine(IDXGISwapChain3* swap_chain) {
+   Microsoft::WRL::ComPtr<IDXGISwapChainMedia> media;
+   DXGI_FRAME_STATISTICS_MEDIA shown = {};
+   UINT added = 0;
+@@ -64,8 +65,41 @@ void ReportPicturesInLine(IDXGISwapChain3* swap_chain) {
+   if (SUCCEEDED(hr) &&
+       (shown.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_OVERLAY ||
+        shown.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_COMPOSED)) {
+-    SetIgnisPicturesInLine(static_cast<int>(added - shown.PresentCount));
++    // Windows lets three wait. In a window the count can run away (61 and more
++    // on an RTX 5090), then it says nothing.
++    const int in_line = static_cast<int>(added - shown.PresentCount);
++    if (in_line <= 4) {
++      SetIgnisPicturesInLine(in_line);
++      return in_line;
++    }
++  }
++  return -1;
++}
++
++// Ignis: when the GPU cannot keep up with a game that covers its window, Present
++// waits for it as soon as one picture is not done, instead of three. The game
++// then draws its next picture later and from newer input. `in_line`: what
++// ReportPicturesInLine() said.
++void LimitPicturesInLine(ID3D11Device* device, int in_line) {
++  // One device, used on the main thread.
++  static bool limited = false;
++  static IgnisShortLine line;
++  const bool limit =
++      line.Update(DoesIgnisGameCoverWindow(base::TimeTicks::Now()), in_line);
++  if (limit == limited ||
++      !base::FeatureList::IsEnabled(features::kIgnisShortLineWin)) {
++    return;
++  }
++  limited = limit;
++  // 0 is Windows' own number.
++  const int most = limited ? features::kIgnisShortLinePictures.Get() : 0;
++  Microsoft::WRL::ComPtr<IDXGIDevice1> dxgi_device;
++  HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&dxgi_device));
++  if (SUCCEEDED(hr)) {
++    hr = dxgi_device->SetMaximumFrameLatency(most);
+   }
++  TRACE_EVENT_INSTANT("gpu", "IgnisLatency::MostPicturesInLine", "most", most,
++                      "hr", static_cast<int>(hr));
+ }
+ }  // anonymous namespace
+ 
+@@ -281,9 +315,11 @@ bool DXGISwapChainImageBacking::Present() {
+                pending_swap_rect_->ToString());
+   DXGI_PRESENT_PARAMETERS params = {};
+   RECT dirty_rect = pending_swap_rect_.value().ToRECT();
++  int in_line = -1;
+   if (IsIgnisGameDrawing(base::TimeTicks::Now())) {
+-    ReportPicturesInLine(dxgi_swap_chain_.Get());
++    in_line = ReportPicturesInLine(dxgi_swap_chain_.Get());
+   }
++  LimitPicturesInLine(d3d11_device_.Get(), in_line);
+   params.DirtyRectsCount = 1;
+   params.pDirtyRects = &dirty_rect;
+   hr = dxgi_swap_chain_->Present1(interval, flags, &params);
+diff --git a/gpu/config/ignis_latency.cc b/gpu/config/ignis_latency.cc
+index f023df3507f7e8138d87d769168912249e6dae6d..d86d976c94f529fab438ddcf831b1e7d968c87be 100644
+--- a/gpu/config/ignis_latency.cc
++++ b/gpu/config/ignis_latency.cc
+@@ -8,6 +8,9 @@
+ namespace features {
+ 
+ BASE_FEATURE(kIgnisLatencyKeeperWin, base::FEATURE_ENABLED_BY_DEFAULT);
++BASE_FEATURE(kIgnisShortLineWin, base::FEATURE_ENABLED_BY_DEFAULT);
++const base::FeatureParam<int> kIgnisShortLinePictures{&kIgnisShortLineWin,
++                                                      "pictures", 1};
+ 
+ }  // namespace features
+ 
+@@ -16,21 +19,41 @@ namespace gpu {
+ namespace {
+ 
+ constexpr base::TimeDelta kStillDrawing = base::Milliseconds(250);
++// Longer: the Present that viz ordered can wait behind a page's stall.
++constexpr base::TimeDelta kStillCovering = base::Seconds(2);
+ 
+ constinit std::atomic<int64_t> g_last_game_picture_us{0};
++constinit std::atomic<int64_t> g_last_covering_picture_us{0};
+ constinit std::atomic<int> g_pictures_in_line{-1};
+ 
++void Note(std::atomic<int64_t>& last_us, base::TimeTicks now) {
++  last_us.store(now.since_origin().InMicroseconds(), std::memory_order_relaxed);
++}
++
++bool IsRecent(const std::atomic<int64_t>& last_us,
++              base::TimeDelta how_recent,
++              base::TimeTicks now) {
++  const int64_t last = last_us.load(std::memory_order_relaxed);
++  return last != 0 &&
++         now.since_origin() - base::Microseconds(last) < how_recent;
++}
++
+ }  // namespace
+ 
+ void NoteIgnisGamePicture(base::TimeTicks now) {
+-  g_last_game_picture_us.store(now.since_origin().InMicroseconds(),
+-                               std::memory_order_relaxed);
++  Note(g_last_game_picture_us, now);
+ }
+ 
+ bool IsIgnisGameDrawing(base::TimeTicks now) {
+-  const int64_t last = g_last_game_picture_us.load(std::memory_order_relaxed);
+-  return last != 0 &&
+-         now.since_origin() - base::Microseconds(last) < kStillDrawing;
++  return IsRecent(g_last_game_picture_us, kStillDrawing, now);
++}
++
++void NoteIgnisGameCoversWindow(base::TimeTicks now) {
++  Note(g_last_covering_picture_us, now);
++}
++
++bool DoesIgnisGameCoverWindow(base::TimeTicks now) {
++  return IsRecent(g_last_covering_picture_us, kStillCovering, now);
+ }
+ 
+ void SetIgnisPicturesInLine(int count) {
+@@ -44,4 +67,18 @@ int TakeIgnisPicturesInLine() {
+   return g_pictures_in_line.exchange(-1, std::memory_order_relaxed);
+ }
+ 
++bool IgnisShortLine::Update(bool game_covers_window, int in_line) {
++  if (!game_covers_window) {
++    short_ = false;
++    in_a_row_ = 0;
++  } else if (in_line >= 0 || !short_) {
++    in_a_row_ = (short_ ? in_line == 0 : in_line >= 2) ? in_a_row_ + 1 : 0;
++    if (in_a_row_ >= kPictures) {
++      short_ = !short_;
++      in_a_row_ = 0;
++    }
++  }
++  return short_;
++}
++
+ }  // namespace gpu
+diff --git a/gpu/config/ignis_latency.h b/gpu/config/ignis_latency.h
+index 4fb921625a231e79fb5594d86ff91638e7418c3d..d3815751cd7f9ab3ac47e216146f2e0054fc8238 100644
+--- a/gpu/config/ignis_latency.h
++++ b/gpu/config/ignis_latency.h
+@@ -4,6 +4,7 @@
+ #define GPU_CONFIG_IGNIS_LATENCY_H_
+ 
+ #include "base/feature_list.h"
++#include "base/metrics/field_trial_params.h"
+ #include "base/time/time.h"
+ #include "gpu/config/gpu_config_export.h"
+ 
+@@ -13,25 +14,53 @@ namespace features {
+ // line for the screen (components/viz/service/display/ignis/latency_keeper.h).
+ // Off with --disable-features=IgnisLatencyKeeperWin; no effect elsewhere.
+ GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kIgnisLatencyKeeperWin);
++// When the GPU cannot keep up with such a game: only this many pictures ahead of
++// the screen instead of Windows' three, so that it draws from newer input
++// (IgnisShortLine). Off with --disable-features=IgnisShortLineWin.
++GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kIgnisShortLineWin);
++GPU_CONFIG_EXPORT extern const base::FeatureParam<int> kIgnisShortLinePictures;
+ 
+ }  // namespace features
+ 
+ namespace gpu {
+ 
+-// What the main thread of the GPU process tells viz' thread in the same
+-// process. Any thread.
++// What the main thread of the GPU process and viz' thread in the same process
++// tell each other. Any thread.
+ 
+ // A page of the game tier handed over a picture of a WebGPU canvas.
+ GPU_CONFIG_EXPORT void NoteIgnisGamePicture(base::TimeTicks now);
+ // Whether one did so in the last quarter of a second.
+ GPU_CONFIG_EXPORT bool IsIgnisGameDrawing(base::TimeTicks now);
+ 
++// viz drew such a page over a whole window.
++GPU_CONFIG_EXPORT void NoteIgnisGameCoversWindow(base::TimeTicks now);
++// Whether it did so in the last two seconds.
++GPU_CONFIG_EXPORT bool DoesIgnisGameCoverWindow(base::TimeTicks now);
++
+ // How many pictures waited in a swap chain just before the next one was added.
+ // With several swap chains the shortest line counts.
+ GPU_CONFIG_EXPORT void SetIgnisPicturesInLine(int count);
+ // The last such count, once: -1 when there is none since the last call.
+ GPU_CONFIG_EXPORT int TakeIgnisPicturesInLine();
+ 
++// Whether the GPU is behind with a game, from the pictures in line at each
++// Present. A game that is behind for good keeps the line full. One that keeps
++// up fills it only after a stall, and the latency keeper empties it again in
++// less than a second.
++class GPU_CONFIG_EXPORT IgnisShortLine {
++ public:
++  static constexpr int kPictures = 60;
++
++  // `in_line`: -1 when that is not known. Returns whether the line is to be
++  // short: after kPictures in a row with two or more in line, all of them
++  // known, until kPictures in a row without.
++  bool Update(bool game_covers_window, int in_line);
++
++ private:
++  bool short_ = false;
++  int in_a_row_ = 0;
++};
++
+ }  // namespace gpu
+ 
+ #endif  // GPU_CONFIG_IGNIS_LATENCY_H_

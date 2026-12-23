@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ignis examples</title>
+<style>
+  body { margin: 0 auto; max-width: 40rem; padding: 3rem 1.25rem; font: 1rem/1.6 system-ui, sans-serif; color-scheme: light dark; background: Canvas; color: CanvasText }
+  li { margin: 1rem 0 }
+  #no { border-left: 3px solid #c60; padding-left: 1rem }
+</style>
+<h1>Examples</h1>
+<p><a href="https://rallybenchbymatthewabides.xyz">Trollvei 84 (RallyBench)</a> by Matthew Abides is a whole game made for the browser. The link goes to the author's own page.</p>
+<p>The three below are small samples of ours, each a folder of ordinary web files, the same as in the repository. They need a computer with a graphics card or chip and a browser with WebGPU. We test in Chrome 159.</p>
+<p id="no" hidden>This browser offers no WebGPU, so the examples cannot start here.</p>
+<ul>
+  <li><a href="lamplighter/">Lamplighter</a>: the evening comes and five lanterns are dark. Walk with WASD, look round with the mouse. About 26 MB.</li>
+  <li><a href="square/">Square</a>: the same town square by day and night. Press 1, 2 or 3 to choose how the light is made.</li>
+  <li><a href="lamps/">Lamps</a>: what <code>ignis new</code> writes. Everything in it is made in code.</li>
+</ul>
+<script>if (!navigator.gpu) document.getElementById('no').hidden = false;</script>
+</html>

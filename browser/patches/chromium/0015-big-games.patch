@@ -1,0 +1,2931 @@
+diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
+index ddde393bc7368ca3aed73cead8ecb70c49eb9244..ccd6ffaa49d9c72fea605e9f09303f307c169ce7 100644
+--- a/chrome/browser/ui/ignis/BUILD.gn
++++ b/chrome/browser/ui/ignis/BUILD.gn
+@@ -4,6 +4,10 @@
+ 
+ source_set("ignis") {
+   sources = [
++    "game_staging.cc",
++    "game_staging.h",
++    "install_progress.cc",
++    "install_progress.h",
+     "standalone_launch.cc",
+     "standalone_launch.h",
+   ]
+@@ -21,8 +25,12 @@ source_set("ignis") {
+     "//components/ignis/lockdown:browser_start",
+     "//components/keep_alive_registry",
+     "//components/web_package",
++    "//components/web_package/ignis:bundle_block_table",
+     "//components/webapps/isolated_web_apps",
++    "//content/public/browser",
+     "//ui/base",
++    "//ui/gfx",
++    "//ui/views",
+     "//url",
+   ]
+ }
+@@ -31,6 +39,7 @@ source_set("browser_tests") {
+   testonly = true
+   sources = [
+     "app_lockdown_browsertest.cc",
++    "big_games_browsertest.cc",
+     "test_message_reader.cc",
+     "test_message_reader.h",
+   ]
+@@ -55,6 +64,8 @@ source_set("browser_tests") {
+     "//components/ignis/lockdown:browser_start",
+     "//components/ignis/lockdown:start_filter",
+     "//components/printing/browser/print_to_pdf",
++    "//components/web_package/ignis:test_support",
++    "//components/web_package/test_support",
+     "//components/webapps/browser",
+     "//components/webapps/isolated_web_apps",
+     "//components/webapps/isolated_web_apps/test_support",
+diff --git a/chrome/browser/ui/ignis/big_games_browsertest.cc b/chrome/browser/ui/ignis/big_games_browsertest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..90c6f4133dc9a6301c20b9abcbff0ba88f980fa9
+--- /dev/null
++++ b/chrome/browser/ui/ignis/big_games_browsertest.cc
+@@ -0,0 +1,394 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Stand-alone games whose package carries a signed block table (patch 0015):
++// they start without a pass over the package, a changed byte is found when it
++// is read, and the next start repairs. A test whose name starts with PRE_ runs
++// in its own browser before the test of the same name, on the same profile:
++// that is a real new start.
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/test/metrics/histogram_tester.h"
++#include "base/test/run_until.h"
++#include "base/test/scoped_command_line.h"
++#include "base/threading/thread_restrictions.h"
++#include "build/build_config.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/ignis/standalone_launch.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/web_applications/app_browser_controller.h"
++#include "chrome/browser/ui/web_applications/test/isolated_web_app_test_utils.h"
++#include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
++#include "chrome/browser/web_applications/isolated_web_apps/test/isolated_web_app_builder.h"
++#include "components/ignis/lockdown/app_switches.h"
++#include "components/ignis/lockdown/browser_start.h"
++#include "components/web_package/ignis/signed_bundle_with_table.h"
++#include "components/web_package/test_support/signed_web_bundles/ed25519_key_pair.h"
++#include "components/webapps/isolated_web_apps/key_distribution/ignis/trust_list.h"
++#include "components/webapps/isolated_web_apps/test_support/signing_keys.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/base_window.h"
++#include "ui/views/test/widget_test.h"
++#include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_delegate.h"
++
++namespace ignis {
++
++namespace {
++
++using web_app::IsolatedWebAppUrlInfo;
++using web_app::ScopedBundledIsolatedWebApp;
++
++// Only a pass over a whole package records this.
++constexpr char kFullPass[] = "WebApp.Isolated.SignatureVerificationDuration";
++// Many groups: one in the middle holds nothing else, so the start does not
++// read it.
++constexpr size_t kFiller = 3'000'000;
++constexpr std::string_view kMiddle = "the middle of the filler";
++constexpr std::string_view kEnd = "the end of the filler";
++
++// Always the same key, so that every PRE_ step builds the same package. It is
++// not on the list of trusted test keys, which the lockdown leaves alone.
++web_package::test::Ed25519KeyPair Key() {
++  return web_app::test::GetDefaultEd25519KeyPair();
++}
++
++class IgnisBigGamesBrowserTest
++    : public web_app::IsolatedWebAppBrowserTestHarness {
++ public:
++  IgnisBigGamesBrowserTest() {
++    SetBrowserStartForTesting(&clean_);
++    SetTrustListReadyForTesting(true);
++  }
++
++  ~IgnisBigGamesBrowserTest() override {
++    SetTrustListReadyForTesting(std::nullopt);
++    SetBrowserStartForTesting(nullptr);
++  }
++
++ protected:
++  enum class Format { kWithTable, kWithoutTable };
++
++  // The game of these tests. The same arguments give the same bytes, also in
++  // the next PRE_ step.
++  std::unique_ptr<ScopedBundledIsolatedWebApp> BuildGame(
++      Format format,
++      std::string_view title = "Big Game",
++      test::TableSigning signing = {}) {
++    std::string filler(kFiller, 'x');
++    filler.replace(kFiller / 2, kMiddle.size(), kMiddle);
++    filler.replace(kFiller - kEnd.size(), kEnd.size(), kEnd);
++    auto game =
++        web_app::IsolatedWebAppBuilder(
++            web_app::ManifestBuilder().SetName(title).SetVersion("1.0.0"))
++            .AddJs("/filler.js", filler)
++            .BuildBundle(Key());
++    if (format == Format::kWithTable) {
++      base::ScopedAllowBlockingForTesting allow_blocking;
++      const auto file = base::ReadFileToBytes(game->path());
++      CHECK(file);
++      const auto content = test::UnsignedPart(*file);
++      if (!signing.table) {
++        signing.table = test::EncodeBlockTable(content);
++      }
++      CHECK(base::WriteFile(
++          game->path(), test::SignBundle(content, Key(), signing)));
++    }
++    return game;
++  }
++
++  IsolatedWebAppUrlInfo InfoOf(const ScopedBundledIsolatedWebApp& game) {
++    return IsolatedWebAppUrlInfo::CreateFromSignedWebBundleId(
++        game.web_bundle_id());
++  }
++
++  BrowserWindowInterface* FindGameWindow(const webapps::AppId& app_id) {
++    BrowserWindowInterface* found = nullptr;
++    GlobalBrowserCollection::GetInstance()->ForEach(
++        [&](BrowserWindowInterface* browser) {
++          const auto* controller = web_app::AppBrowserController::From(browser);
++          if (controller && controller->app_id() == app_id) {
++            found = browser;
++          }
++          return !found;
++        });
++    return found;
++  }
++
++  views::Widget* FindMessage() {
++    for (views::Widget* widget : views::test::WidgetTest::GetAllWidgets()) {
++      if (widget->IsVisible() && widget->widget_delegate() &&
++          widget->widget_delegate()->AsDialogDelegate()) {
++        return widget;
++      }
++    }
++    return nullptr;
++  }
++
++  // Starts the game the way its launcher does. Returns the page of its window,
++  // or null if the start ended with a message, which is then closed.
++  content::RenderFrameHost* Start(const ScopedBundledIsolatedWebApp& game) {
++    command_line_.emplace();
++    command_line_->GetProcessCommandLine()->AppendSwitchPath(kIgnisAppSwitch,
++                                                             game.path());
++    command_line_->GetProcessCommandLine()->AppendSwitchASCII(
++        kIgnisAppIdSwitch, game.web_bundle_id().id());
++    const webapps::AppId app_id = InfoOf(game).app_id();
++    EXPECT_TRUE(MaybeLaunchStandaloneApp(profile()));
++    EXPECT_TRUE(base::test::RunUntil(
++        [&] { return FindGameWindow(app_id) || FindMessage(); }));
++    if (BrowserWindowInterface* window = FindGameWindow(app_id)) {
++      content::WebContents* contents =
++          window->GetTabStripModel()->GetActiveWebContents();
++      EXPECT_TRUE(content::WaitForLoadStop(contents));
++      return contents->GetPrimaryMainFrame();
++    }
++    CloseMessage();
++    return nullptr;
++  }
++
++  void CloseMessage() {
++    views::Widget* message = FindMessage();
++    ASSERT_TRUE(message);
++    views::test::WidgetDestroyedWaiter read(message);
++    message->Close();
++    read.Wait();
++  }
++
++  void CloseGame(const ScopedBundledIsolatedWebApp& game) {
++    const webapps::AppId app_id = InfoOf(game).app_id();
++    FindGameWindow(app_id)->GetWindow()->Close();
++    ASSERT_TRUE(base::test::RunUntil([&] { return !FindGameWindow(app_id); }));
++  }
++
++  static std::string ReadEnd(content::RenderFrameHost* frame) {
++    return content::EvalJs(frame,
++                           "fetch('/filler.js').then(r => r.text()).then(t => "
++                           "t.slice(-21), () => 'no answer')")
++        .ExtractString();
++  }
++
++  std::vector<base::FilePath> InstalledCopies() {
++    base::ScopedAllowBlockingForTesting allow_blocking;
++    std::vector<base::FilePath> copies;
++    base::FileEnumerator files(profile()->GetPath().AppendASCII("iwa"),
++                               /*recursive=*/true, base::FileEnumerator::FILES,
++                               FILE_PATH_LITERAL("*.swbn"));
++    for (base::FilePath file = files.Next(); !file.empty(); file = files.Next()) {
++      copies.push_back(file);
++    }
++    return copies;
++  }
++
++  // Changes a byte in the middle of the filler in the installed copy. The copy
++  // is written anew, so that a hard link to the package breaks and the package
++  // stays whole.
++  void DamageInstalledCopy() {
++    base::ScopedAllowBlockingForTesting allow_blocking;
++    const std::vector<base::FilePath> copies = InstalledCopies();
++    ASSERT_EQ(copies.size(), 1u);
++    auto bytes = base::ReadFileToBytes(copies[0]);
++    ASSERT_TRUE(bytes);
++    const auto found = std::ranges::search(*bytes, base::as_byte_span(kMiddle));
++    ASSERT_FALSE(found.empty());
++    (*bytes)[found.begin() - bytes->begin()] ^= 1;
++    ASSERT_TRUE(base::DeleteFile(copies[0]));
++    ASSERT_TRUE(base::WriteFile(copies[0], *bytes));
++  }
++
++  bool HasDamagedMark() {
++    base::ScopedAllowBlockingForTesting allow_blocking;
++    return base::PathExists(
++        profile()->GetPath().Append(FILE_PATH_LITERAL("Ignis Damaged Copy")));
++  }
++
++  const BrowserStart clean_;
++  std::optional<base::test::ScopedCommandLine> command_line_;
++};
++
++// The first start installs the package and reads it once while it copies or
++// links it; neither that start nor the next one makes a pass over it.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, PRE_TableStartsWithoutAPass) {
++  const auto game = BuildGame(Format::kWithTable);
++  base::HistogramTester histograms;
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  EXPECT_EQ(ReadEnd(frame), kEnd);
++  histograms.ExpectTotalCount(kFullPass, 0);
++  // Nothing is left beside the one installed copy.
++  base::ScopedAllowBlockingForTesting allow_blocking;
++  EXPECT_TRUE(base::test::RunUntil([&] {
++    return !base::PathExists(
++        profile()->GetPath().Append(FILE_PATH_LITERAL("Ignis Staging")));
++  }));
++  EXPECT_EQ(InstalledCopies().size(), 1u);
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, TableStartsWithoutAPass) {
++  const auto game = BuildGame(Format::kWithTable);
++  base::HistogramTester histograms;
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  EXPECT_EQ(ReadEnd(frame), kEnd);
++  histograms.ExpectTotalCount(kFullPass, 0);
++}
++
++// A package of an older `ignis build` takes the stock way, but the check of the
++// installed copy and the window of the game share one pass.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
++                       PRE_WithoutTableOnePassPerStart) {
++  const auto game = BuildGame(Format::kWithoutTable);
++  ASSERT_TRUE(Start(*game));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
++                       WithoutTableOnePassPerStart) {
++  const auto game = BuildGame(Format::kWithoutTable);
++  base::HistogramTester histograms;
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  EXPECT_EQ(ReadEnd(frame), kEnd);
++  histograms.ExpectTotalCount(kFullPass, 1);
++}
++
++// A byte that changed between two starts is not seen at the start, which reads
++// no content, but by the first read of its group. The game ends with a
++// message, and the next start replaces the copy, reading all of it.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
++                       PRE_PRE_DamageFoundInPlayIsRepaired) {
++  const auto game = BuildGame(Format::kWithTable);
++  ASSERT_TRUE(Start(*game));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
++                       PRE_DamageFoundInPlayIsRepaired) {
++  const auto game = BuildGame(Format::kWithTable);
++  DamageInstalledCopy();
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  content::WebContentsDestroyedWatcher closed(
++      content::WebContents::FromRenderFrameHost(frame));
++  content::ExecuteScriptAsync(frame, "fetch('/filler.js')");
++  closed.Wait();
++  ASSERT_TRUE(base::test::RunUntil([&] { return !!FindMessage(); }));
++  CloseMessage();
++  EXPECT_TRUE(base::test::RunUntil([&] { return HasDamagedMark(); }));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, DamageFoundInPlayIsRepaired) {
++  const auto game = BuildGame(Format::kWithTable);
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  EXPECT_EQ(ReadEnd(frame), kEnd);
++  // The damaged copy is deleted, and so is the mark.
++  EXPECT_TRUE(base::test::RunUntil(
++      [&] { return InstalledCopies().size() == 1u && !HasDamagedMark(); }));
++}
++
++// Another validly signed package of the same game and version in place of the
++// installed copy: the start compares it with the signature that was installed
++// and takes the store's package again.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
++                       PRE_ReplacedBetweenTwoStarts) {
++  const auto game = BuildGame(Format::kWithTable);
++  ASSERT_TRUE(Start(*game));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, ReplacedBetweenTwoStarts) {
++  const auto game = BuildGame(Format::kWithTable);
++  const auto other = BuildGame(Format::kWithTable, "Other Game");
++  {
++    base::ScopedAllowBlockingForTesting allow_blocking;
++    const std::vector<base::FilePath> copies = InstalledCopies();
++    ASSERT_EQ(copies.size(), 1u);
++    ASSERT_TRUE(base::DeleteFile(copies[0]));
++    ASSERT_TRUE(base::CopyFile(other->path(), copies[0]));
++  }
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  EXPECT_EQ(content::EvalJs(frame,
++                            "fetch('/.well-known/manifest.webmanifest')"
++                            ".then(r => r.json()).then(m => m.name)"),
++            "Big Game");
++  EXPECT_TRUE(
++      base::test::RunUntil([&] { return InstalledCopies().size() == 1u; }));
++}
++
++// What the signature proves and what not.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, BrokenTablesAreRefused) {
++  // A table for one byte more than there is.
++  {
++    auto game = web_app::IsolatedWebAppBuilder(
++                    web_app::ManifestBuilder().SetName("Wrong Length"))
++                    .AddJs("/filler.js", std::string(kFiller, 'x'))
++                    .BuildBundle(Key());
++    base::ScopedAllowBlockingForTesting allow_blocking;
++    const auto file = base::ReadFileToBytes(game->path());
++    ASSERT_TRUE(file);
++    const auto content = test::UnsignedPart(*file);
++    std::vector<uint8_t> longer(content.begin(), content.end());
++    longer.push_back(0);
++    ASSERT_TRUE(base::WriteFile(
++        game->path(),
++        test::SignBundle(
++            content, Key(),
++            {.table = test::EncodeBlockTable(longer)})));
++    EXPECT_FALSE(Start(*game));
++  }
++  // Signed with the table, which was then dropped: a downgrade to the stock
++  // way, by somebody without the key.
++  {
++    const auto game = BuildGame(Format::kWithTable, "Dropped",
++                                {.drop_table_after_signing = true});
++    EXPECT_FALSE(Start(*game));
++  }
++}
++
++// The limit of the proof: the key holder can sign a table with a SHA-512 that
++// is not the one of the content. Ignis serves what the table describes; a
++// stock browser refuses the package.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, TheTableCountsNotTheHash) {
++  const auto game =
++      BuildGame(Format::kWithTable, "Big Game",
++                {.signed_sha512 = std::array<uint8_t, 64>{}});
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  EXPECT_EQ(ReadEnd(frame), kEnd);
++}
++
++// A save that the game made just before a normal close is there at the next
++// start.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, PRE_SavesSurviveANormalClose) {
++  const auto game = BuildGame(Format::kWithTable);
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  ASSERT_TRUE(content::ExecJs(frame, "localStorage.level = 'seven'"));
++  CloseGame(*game);
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, SavesSurviveANormalClose) {
++  const auto game = BuildGame(Format::kWithTable);
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  EXPECT_EQ(content::EvalJs(frame, "localStorage.level"), "seven");
++}
++
++}  // namespace
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/game_staging.cc b/chrome/browser/ui/ignis/game_staging.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0caa66ba249efc79aa54ded93c38b46dd0b3c27c
+--- /dev/null
++++ b/chrome/browser/ui/ignis/game_staging.cc
+@@ -0,0 +1,413 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/game_staging.h"
++
++#include <algorithm>
++#include <atomic>
++#include <memory>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/barrier_closure.h"
++#include "base/containers/span.h"
++#include "base/files/file.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/ref_counted.h"
++#include "base/memory/weak_ptr.h"
++#include "base/system/sys_info.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/thread_pool.h"
++#include "base/threading/scoped_blocking_call.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "build/build_config.h"
++#include "components/web_package/ignis/signed_block_table.h"
++#include "components/web_package/signed_web_bundles/signed_web_bundle_integrity_block.h"
++#include "components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.h"
++#include "components/webapps/isolated_web_apps/reading/ignis/claimed_integrity_block.h"
++
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++#elif BUILDFLAG(IS_MAC)
++#include <sys/clonefile.h>
++#else
++#include <unistd.h>
++#endif
++
++namespace ignis {
++
++namespace {
++
++constexpr base::FilePath::CharType kStagingDir[] =
++    FILE_PATH_LITERAL("Ignis Staging");
++constexpr base::FilePath::CharType kStagedFile[] =
++    FILE_PATH_LITERAL("game.swbn");
++// Pieces of a copy without a table.
++constexpr uint64_t kChunk = 8 << 20;
++constexpr int kMaxThreads = 8;
++
++using Failure = std::pair<StagingError, std::string>;
++using Result = base::expected<StagedPackage, Failure>;
++
++// The file system gives the package a second name without a second copy.
++bool ShareWithoutCopy(const base::FilePath& from, const base::FilePath& to) {
++#if BUILDFLAG(IS_WIN)
++  return ::CreateHardLinkW(to.value().c_str(), from.value().c_str(),
++                           nullptr) != 0;
++#elif BUILDFLAG(IS_MAC)
++  return clonefile(from.value().c_str(), to.value().c_str(), 0) == 0;
++#else
++  return link(from.value().c_str(), to.value().c_str()) == 0;
++#endif
++}
++
++// Copies a package on several threads. With a table, every group is checked
++// before it is written; the integrity block, which the signature covers and
++// the install checks again, is copied as it is.
++class PackageCopy : public base::RefCountedThreadSafe<PackageCopy> {
++ public:
++  PackageCopy(base::FilePath from,
++              base::FilePath to,
++              uint64_t length,
++              uint64_t content_start,
++              std::optional<SignedBlockTable> table)
++      : from_(std::move(from)),
++        to_(std::move(to)),
++        length_(length),
++        content_start_(content_start),
++        table_(std::move(table)) {}
++
++  uint64_t length() const { return length_; }
++  uint64_t done() const { return done_.load(std::memory_order_relaxed); }
++  // A byte of the package was missing or not what its table says.
++  bool damaged() const { return damaged_.load(); }
++
++  // Runs `finished` with true if every byte arrived and every group was the
++  // signed one, on the thread of the pool that ends last.
++  void Run(base::OnceCallback<void(bool)> finished) {
++    const int threads =
++        std::clamp(base::SysInfo::NumberOfProcessors(), 1, kMaxThreads);
++    const base::RepeatingClosure all_done = base::BarrierClosure(
++        threads, base::BindOnce(&PackageCopy::Finish, this, std::move(finished)));
++    for (int i = 0; i < threads; ++i) {
++      base::ThreadPool::PostTask(
++          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++          base::BindOnce(
++              [](scoped_refptr<PackageCopy> copy, base::OnceClosure done) {
++                copy->Work();
++                std::move(done).Run();
++              },
++              base::WrapRefCounted(this), all_done));
++    }
++  }
++
++ private:
++  friend class base::RefCountedThreadSafe<PackageCopy>;
++  ~PackageCopy() = default;
++
++  size_t PieceCount() const {
++    return table_ ? table_->group_count()
++                  : static_cast<size_t>((length_ + kChunk - 1) / kChunk);
++  }
++
++  // Offset in the file and length of piece `i`.
++  std::pair<uint64_t, uint64_t> Piece(size_t i) const {
++    if (table_) {
++      const uint64_t at = uint64_t{i} * table_->group_size();
++      return {content_start_ + at,
++              std::min(table_->group_size(), table_->content_length() - at)};
++    }
++    const uint64_t at = uint64_t{i} * kChunk;
++    return {at, std::min(kChunk, length_ - at)};
++  }
++
++  bool ReadPiece(base::File& from,
++                 uint64_t at,
++                 uint64_t size,
++                 std::vector<uint8_t>& buffer) {
++    buffer.resize(static_cast<size_t>(size));
++    const std::optional<size_t> read =
++        from.Read(static_cast<int64_t>(at), base::span(buffer));
++    if (!read) {
++      return false;
++    }
++    if (*read != buffer.size()) {
++      // The file is shorter than its table says.
++      damaged_ = true;
++      return false;
++    }
++    return true;
++  }
++
++  bool WritePiece(base::File& to, uint64_t at, base::span<const uint8_t> bytes) {
++    if (!to.WriteAndCheck(static_cast<int64_t>(at), bytes)) {
++      return false;
++    }
++    done_.fetch_add(bytes.size(), std::memory_order_relaxed);
++    return true;
++  }
++
++  void Work() {
++    base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++    base::File from(from_, base::File::FLAG_OPEN | base::File::FLAG_READ);
++    base::File to(to_, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
++    if (!from.IsValid() || !to.IsValid()) {
++      failed_ = true;
++      return;
++    }
++    std::vector<uint8_t> buffer;
++    std::vector<Sha256Hash> blocks;
++    while (!failed_) {
++      const size_t i = next_.fetch_add(1);
++      if (i >= PieceCount()) {
++        return;
++      }
++      const auto [at, size] = Piece(i);
++      if (!ReadPiece(from, at, size, buffer)) {
++        failed_ = true;
++        return;
++      }
++      if (table_ &&
++          SignedBlockTable::HashGroup(buffer, &blocks) != table_->group_hash(i)) {
++        LOG(ERROR) << "Stand-alone game: group " << i
++                   << " of the package is not what its signature says";
++        damaged_ = true;
++        failed_ = true;
++        return;
++      }
++      if (!WritePiece(to, at, buffer)) {
++        failed_ = true;
++        return;
++      }
++    }
++  }
++
++  void Finish(base::OnceCallback<void(bool)> finished) {
++    if (!failed_ && table_) {
++      // The integrity block, unchecked here like in the package.
++      base::ScopedBlockingCall blocking(FROM_HERE,
++                                        base::BlockingType::MAY_BLOCK);
++      base::File from(from_, base::File::FLAG_OPEN | base::File::FLAG_READ);
++      base::File to(to_, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
++      std::vector<uint8_t> buffer;
++      failed_ = !from.IsValid() || !to.IsValid() ||
++                !ReadPiece(from, 0, content_start_, buffer) ||
++                !WritePiece(to, 0, buffer);
++    }
++    std::move(finished).Run(!failed_);
++  }
++
++  const base::FilePath from_;
++  const base::FilePath to_;
++  const uint64_t length_;
++  const uint64_t content_start_;
++  const std::optional<SignedBlockTable> table_;
++  std::atomic<size_t> next_ = 0;
++  std::atomic<uint64_t> done_ = 0;
++  std::atomic<bool> failed_ = false;
++  std::atomic<bool> damaged_ = false;
++};
++
++// What the threads of the pool find out before a copy.
++struct Prepared {
++  base::FilePath target;
++  // Set if a clone or link made the copy unnecessary.
++  std::optional<StagedPackage::Way> shared;
++  uint64_t length = 0;
++};
++
++base::expected<Prepared, Failure> Prepare(const base::FilePath& package,
++                                          const base::FilePath& profile_dir,
++                                          bool check_every_byte) {
++  base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++  const base::FilePath dir = profile_dir.Append(kStagingDir);
++  if (!base::DeletePathRecursively(dir)) {
++    LOG(WARNING) << "Stand-alone game: an old staged package stays";
++  }
++  base::File::Error error;
++  if (!base::CreateDirectoryAndGetError(dir, &error)) {
++    return base::unexpected(
++        Failure(StagingError::kCannotWrite, base::File::ErrorToString(error)));
++  }
++  Prepared prepared;
++  prepared.target = dir.Append(kStagedFile);
++  if (!check_every_byte && ShareWithoutCopy(package, prepared.target)) {
++#if BUILDFLAG(IS_MAC)
++    prepared.shared = StagedPackage::Way::kClone;
++#else
++    prepared.shared = StagedPackage::Way::kLink;
++#endif
++    return prepared;
++  }
++  base::File from(package, base::File::FLAG_OPEN | base::File::FLAG_READ);
++  if (!from.IsValid()) {
++    return base::unexpected(
++        Failure(StagingError::kPackageDamaged,
++                base::File::ErrorToString(from.error_details())));
++  }
++  const int64_t length = from.GetLength();
++  if (length < 0) {
++    return base::unexpected(Failure(StagingError::kPackageDamaged,
++                                    "The package cannot be read."));
++  }
++  prepared.length = static_cast<uint64_t>(length);
++  base::File to(prepared.target,
++                base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_WRITE);
++  if (!to.IsValid() || !to.SetLength(length)) {
++    return base::unexpected(Failure(StagingError::kCannotWrite,
++                                    "There is not enough room on the disk."));
++  }
++  return prepared;
++}
++
++class Stager {
++ public:
++  Stager(base::FilePath package,
++         base::FilePath profile_dir,
++         web_app::IntegrityBlockData checked,
++         bool check_every_byte,
++         StagingProgress progress,
++         StagingCallback callback)
++      : package_(std::move(package)),
++        profile_dir_(std::move(profile_dir)),
++        checked_(std::move(checked)),
++        check_every_byte_(check_every_byte),
++        progress_(std::move(progress)),
++        callback_(std::move(callback)) {}
++
++  void Start() {
++    ReadClaimedIntegrityBlock(
++        package_, base::BindOnce(&Stager::OnClaimRead, weak_factory_.GetWeakPtr()));
++  }
++
++ private:
++  // The package as it is on the disk now. The caller checked it a moment ago,
++  // but it could have been exchanged since.
++  void OnClaimRead(
++      base::expected<web_package::SignedWebBundleIntegrityBlock, std::string>
++          claim) {
++    if (!claim.has_value() ||
++        web_app::IntegrityBlockData::FromIntegrityBlock(*claim) != checked_) {
++      Finish(base::unexpected(Failure(
++          StagingError::kPackageDamaged, "The package changed while it was read.")));
++      return;
++    }
++    auto table = SignedBlockTable::FromAttributes(claim->attributes_cbor());
++    if (!table.has_value()) {
++      Finish(base::unexpected(Failure(StagingError::kPackageDamaged, table.error())));
++      return;
++    }
++    if (table->has_value()) {
++      // The signature over the table; the copy then checks the content.
++      web_package::SignedWebBundleSignatureVerifier verifier;
++      if (!verifier.VerifySignaturesOverSignedHash((*table)->sha512(), *claim)
++               .has_value()) {
++        Finish(base::unexpected(Failure(StagingError::kPackageDamaged,
++                                        "The signature is invalid.")));
++        return;
++      }
++    }
++    table_ = std::move(*table);
++    content_start_ = claim->size_in_bytes();
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(&Prepare, package_, profile_dir_, check_every_byte_),
++        base::BindOnce(&Stager::OnPrepared, weak_factory_.GetWeakPtr()));
++  }
++
++  void OnPrepared(base::expected<Prepared, Failure> prepared) {
++    if (!prepared.has_value()) {
++      Finish(base::unexpected(std::move(prepared).error()));
++      return;
++    }
++    target_ = prepared->target;
++    if (prepared->shared) {
++      Finish(StagedPackage{target_, *prepared->shared});
++      return;
++    }
++    if (table_ &&
++        prepared->length != content_start_ + table_->content_length()) {
++      Finish(base::unexpected(
++          Failure(StagingError::kPackageDamaged,
++                  "The package does not have the length that its signature "
++                  "names.")));
++      return;
++    }
++    way_ = table_ ? StagedPackage::Way::kCheckedCopy : StagedPackage::Way::kCopy;
++    copy_ = base::MakeRefCounted<PackageCopy>(package_, target_, prepared->length,
++                                             content_start_, table_);
++    timer_.Start(FROM_HERE, base::Milliseconds(100),
++                 base::BindRepeating(&Stager::ReportProgress,
++                                     base::Unretained(this)));
++    ReportProgress();
++    copy_->Run(base::BindPostTaskToCurrentDefault(
++        base::BindOnce(&Stager::OnCopied, weak_factory_.GetWeakPtr())));
++  }
++
++  void ReportProgress() { progress_.Run(copy_->done(), copy_->length()); }
++
++  void OnCopied(bool ok) {
++    timer_.Stop();
++    if (!ok) {
++      const bool damaged = copy_->damaged();
++      base::ThreadPool::PostTask(
++          FROM_HERE, {base::MayBlock()},
++          base::BindOnce(base::IgnoreResult(&base::DeleteFile), target_));
++      Finish(base::unexpected(
++          damaged ? Failure(StagingError::kPackageDamaged,
++                            "A part of the package is damaged.")
++                  : Failure(StagingError::kCannotWrite,
++                            "The game could not be copied.")));
++      return;
++    }
++    ReportProgress();
++    Finish(StagedPackage{target_, way_});
++  }
++
++  void Finish(Result result) {
++    auto callback = std::move(callback_);
++    delete this;
++    std::move(callback).Run(std::move(result));
++  }
++
++  const base::FilePath package_;
++  const base::FilePath profile_dir_;
++  const web_app::IntegrityBlockData checked_;
++  const bool check_every_byte_;
++  const StagingProgress progress_;
++  StagingCallback callback_;
++  std::optional<SignedBlockTable> table_;
++  uint64_t content_start_ = 0;
++  base::FilePath target_;
++  StagedPackage::Way way_ = StagedPackage::Way::kCopy;
++  scoped_refptr<PackageCopy> copy_;
++  base::RepeatingTimer timer_;
++  base::WeakPtrFactory<Stager> weak_factory_{this};
++};
++
++}  // namespace
++
++void StagePackage(const base::FilePath& package,
++                  const base::FilePath& profile_dir,
++                  const web_app::IntegrityBlockData& checked,
++                  bool check_every_byte,
++                  StagingProgress progress,
++                  StagingCallback callback) {
++  (new Stager(package, profile_dir, checked, check_every_byte,
++              std::move(progress), std::move(callback)))
++      ->Start();
++}
++
++void RemoveStagedPackages(const base::FilePath& profile_dir) {
++  base::ThreadPool::PostTask(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++      base::BindOnce(base::IgnoreResult(&base::DeletePathRecursively),
++                     profile_dir.Append(kStagingDir)));
++}
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/game_staging.h b/chrome/browser/ui/ignis/game_staging.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d87c7f89fa28503932a75e82a56269af496c9f0
+--- /dev/null
++++ b/chrome/browser/ui/ignis/game_staging.h
+@@ -0,0 +1,72 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Brings the package of a stand-alone game into its profile before it is
++// installed from there with a move, which costs nothing. A studio's game of
++// 100 GB must not take 100 GB twice, so the package is not copied where the
++// file system can avoid it:
++// - macOS (APFS): a clone. It shares the blocks with the store's package until
++//   one of the two is written; a store that patches its file in place does not
++//   touch the installed game.
++// - Windows (NTFS): a hard link. It is the store's file under a second name; a
++//   store that writes in place changes the installed game too, which the block
++//   checks then notice. Stores normally write a new file and rename it, which
++//   leaves the link to the old one until the next start updates the game.
++// - Otherwise (another volume, FAT, no right to link): a copy on several
++//   threads. With a signed block table every group is checked while it is
++//   copied, so the copy is the one pass over the package.
++
++#ifndef CHROME_BROWSER_UI_IGNIS_GAME_STAGING_H_
++#define CHROME_BROWSER_UI_IGNIS_GAME_STAGING_H_
++
++#include <stdint.h>
++
++#include <string>
++#include <utility>
++
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/types/expected.h"
++#include "chrome/browser/web_applications/model/integrity_block_data.h"
++
++namespace ignis {
++
++struct StagedPackage {
++  enum class Way { kClone, kLink, kCheckedCopy, kCopy };
++
++  base::FilePath path;
++  Way way;
++};
++
++enum class StagingError {
++  // The package is not the one that was checked, or a group of it is not what
++  // its signature says. The store's own file check repairs it.
++  kPackageDamaged,
++  // The disk, its room or the rights.
++  kCannotWrite,
++};
++
++// `done` and `total` bytes, while a copy runs. Not called for a clone or link.
++using StagingProgress = base::RepeatingCallback<void(uint64_t, uint64_t)>;
++using StagingCallback = base::OnceCallback<void(
++    base::expected<StagedPackage, std::pair<StagingError, std::string>>)>;
++
++// Brings `package` below `profile_dir`. `checked` is the integrity block that
++// the caller has verified for it: the package must still have it. With
++// `check_every_byte`, never a clone or link: the copy then reads all of it.
++// Owns itself until `callback` has run.
++void StagePackage(const base::FilePath& package,
++                  const base::FilePath& profile_dir,
++                  const web_app::IntegrityBlockData& checked,
++                  bool check_every_byte,
++                  StagingProgress progress,
++                  StagingCallback callback);
++
++// Removes what an earlier start left behind, for example after a crash in the
++// middle of a copy.
++void RemoveStagedPackages(const base::FilePath& profile_dir);
++
++}  // namespace ignis
++
++#endif  // CHROME_BROWSER_UI_IGNIS_GAME_STAGING_H_
+diff --git a/chrome/browser/ui/ignis/install_progress.cc b/chrome/browser/ui/ignis/install_progress.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..67d1e65a0f25bff1c4425110359a4111e1d4442c
+--- /dev/null
++++ b/chrome/browser/ui/ignis/install_progress.cc
+@@ -0,0 +1,78 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/install_progress.h"
++
++#include <utility>
++
++#include "base/functional/callback_helpers.h"
++#include "base/memory/ptr_util.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/base/mojom/ui_base_types.mojom-shared.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/text_constants.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/progress_bar.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++#include "ui/views/window/dialog_delegate.h"
++
++namespace ignis {
++
++namespace {
++
++std::u16string Gigabytes(uint64_t bytes) {
++  return base::UTF8ToUTF16(base::NumberToString(bytes / 100'000'000 / 10.0));
++}
++
++}  // namespace
++
++InstallProgress::InstallProgress(const std::u16string& game_name,
++                                 bool is_update)
++    : is_update_(is_update),
++      delegate_(std::make_unique<views::DialogDelegate>()) {
++  delegate_->SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++  delegate_->SetModalType(ui::mojom::ModalType::kNone);
++  delegate_->SetShowCloseButton(false);
++  delegate_->SetTitle(game_name);
++  delegate_->SetOwnershipOfNewWidget(
++      views::Widget::InitParams::CLIENT_OWNS_WIDGET);
++  auto contents = std::make_unique<views::View>();
++  contents->SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kVertical, gfx::Insets(20), 12));
++  label_ = contents->AddChildView(std::make_unique<views::Label>(
++      is_update_ ? u"Updating the game" : u"Installing the game"));
++  label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  bar_ = contents->AddChildView(std::make_unique<views::ProgressBar>());
++  bar_->SetPreferredSize(gfx::Size(400, 8));
++  delegate_->SetContentsView(std::move(contents));
++  widget_ = base::WrapUnique(views::DialogDelegate::CreateDialogWidget(
++      delegate_.get(), gfx::NativeWindow(), gfx::NativeView()));
++  // Only this object closes the window, so the views stay while it lives.
++  widget_->MakeCloseSynchronous(base::DoNothing());
++  widget_->Show();
++}
++
++InstallProgress::~InstallProgress() {
++  label_ = nullptr;
++  bar_ = nullptr;
++  widget_.reset();
++}
++
++void InstallProgress::SetProgress(uint64_t done, uint64_t total) {
++  if (!total) {
++    return;
++  }
++  bar_->SetValue(static_cast<double>(done) / static_cast<double>(total));
++  label_->SetText(base::StrCat(
++      {is_update_ ? u"Updating the game: " : u"Installing the game: ",
++       Gigabytes(done), u" of ", Gigabytes(total), u" GB"}));
++}
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/install_progress.h b/chrome/browser/ui/ignis/install_progress.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b7449a3dc00ec2c3d320a7c7ef60d07463c1fd4
+--- /dev/null
++++ b/chrome/browser/ui/ignis/install_progress.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_IGNIS_INSTALL_PROGRESS_H_
++#define CHROME_BROWSER_UI_IGNIS_INSTALL_PROGRESS_H_
++
++#include <stdint.h>
++
++#include <memory>
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++
++namespace views {
++class DialogDelegate;
++class Label;
++class ProgressBar;
++class Widget;
++}  // namespace views
++
++namespace ignis {
++
++// A small window with the name of the game and a bar, while a big game is
++// copied before its first start or an update. It has no buttons and goes away
++// with this object.
++class InstallProgress {
++ public:
++  InstallProgress(const std::u16string& game_name, bool is_update);
++  InstallProgress(const InstallProgress&) = delete;
++  InstallProgress& operator=(const InstallProgress&) = delete;
++  ~InstallProgress();
++
++  void SetProgress(uint64_t done, uint64_t total);
++
++ private:
++  const bool is_update_;
++  std::unique_ptr<views::DialogDelegate> delegate_;
++  std::unique_ptr<views::Widget> widget_;
++  raw_ptr<views::Label> label_ = nullptr;
++  raw_ptr<views::ProgressBar> bar_ = nullptr;
++};
++
++}  // namespace ignis
++
++#endif  // CHROME_BROWSER_UI_IGNIS_INSTALL_PROGRESS_H_
+diff --git a/chrome/browser/ui/ignis/standalone_launch.cc b/chrome/browser/ui/ignis/standalone_launch.cc
+index c91d3223419e2f84e9a335f48351db818638f93d..7ab0b391946b550d5377a7b0392b74dfcb7af69c 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.cc
++++ b/chrome/browser/ui/ignis/standalone_launch.cc
+@@ -11,13 +11,17 @@
+ #include <utility>
+ #include <variant>
+ 
++#include "base/files/file_path.h"
+ #include "base/functional/bind.h"
++#include "base/files/file_util.h"
++#include "base/callback_list.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/location.h"
+ #include "base/logging.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
+ #include "base/types/expected.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/ignis/sealed_app.h"
+@@ -26,7 +30,10 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/ignis/game_staging.h"
++#include "chrome/browser/ui/ignis/install_progress.h"
+ #include "chrome/browser/ui/simple_message_box.h"
++#include "chrome/browser/web_applications/isolated_web_apps/commands/cleanup_orphaned_isolated_web_apps_command.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/commands/isolated_web_app_apply_update_command.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/commands/isolated_web_app_prepare_and_store_update_command.h"
+@@ -46,8 +53,11 @@
+ #include "components/keep_alive_registry/scoped_keep_alive.h"
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_integrity_block.h"
+ #include "components/webapps/isolated_web_apps/reading/ignis/claimed_integrity_block.h"
++#include "components/webapps/isolated_web_apps/reading/response_reader_registry.h"
++#include "components/webapps/isolated_web_apps/reading/response_reader_registry_factory.h"
+ #include "components/webapps/isolated_web_apps/types/source.h"
+ #include "components/webapps/isolated_web_apps/types/storage_location.h"
++#include "content/public/browser/storage_partition.h"
+ #include "ui/base/base_window.h"
+ #include "url/gurl.h"
+ 
+@@ -58,6 +68,14 @@ namespace {
+ using web_app::IwaSourceBundleProdFileOp;
+ using web_app::IwaSourceBundleProdMode;
+ 
++// A copy this big gets a window with a bar.
++constexpr uint64_t kShowProgressFrom = 256 << 20;
++
++// In the profile of a stand-alone game: a read found its installed copy
++// damaged. With a block table that can happen long after the start.
++constexpr base::FilePath::CharType kDamagedMark[] =
++    FILE_PATH_LITERAL("Ignis Damaged Copy");
++
+ // Owns itself. Lives from the start of the process until the window is open.
+ class StandaloneLauncher {
+  public:
+@@ -114,6 +132,21 @@ class StandaloneLauncher {
+       ReadPackage();
+       return;
+     }
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(&base::PathExists,
++                       profile_->GetPath().Append(kDamagedMark)),
++        base::BindOnce(&StandaloneLauncher::OnDamageMarkRead, GetWeak()));
++  }
++
++  void OnDamageMarkRead(bool damaged) {
++    if (damaged) {
++      LOG(WARNING) << "Stand-alone game: the installed copy was found damaged "
++                      "in an earlier run and will be replaced";
++      copy_is_damaged_ = true;
++      ReadPackage();
++      return;
++    }
+     ReadClaimedIntegrityBlock(
+         source_.path(),
+         base::BindOnce(&StandaloneLauncher::OnClaimRead, GetWeak()));
+@@ -179,6 +212,8 @@ class StandaloneLauncher {
+       Fail(metadata.has_value() ? "the profile is gone" : metadata.error());
+       return;
+     }
++    package_integrity_block_data_ = metadata->integrity_block_data();
++    game_name_ = metadata->app_name();
+     const web_app::WebApp* const app = installed();
+     if (!app) {
+       Install(metadata->version());
+@@ -206,13 +241,89 @@ class StandaloneLauncher {
+   }
+ 
+   void Install(const web_app::IwaVersion& version) {
++    Stage(/*is_update=*/false,
++          base::BindOnce(&StandaloneLauncher::InstallStaged, GetWeak(), version));
++  }
++
++  void InstallStaged(const web_app::IwaVersion& version,
++                     const base::FilePath& staged) {
+     provider()->isolated_web_app_user_installed_manager().Install(
+         url_info_,
+         web_app::IsolatedWebAppInstallSource::FromGraphicalInstaller(
+-            source_.WithFileOp(IwaSourceBundleProdFileOp::kCopy)),
++            IwaSourceBundleProdMode(staged).WithFileOp(
++                IwaSourceBundleProdFileOp::kMove)),
+         version, base::BindOnce(&StandaloneLauncher::OnInstalled, GetWeak()));
+   }
+ 
++  // Brings the package into the profile, without a second copy where the file
++  // system allows it (game_staging.h). The browser installs it from there by a
++  // move.
++  void Stage(bool is_update,
++             base::OnceCallback<void(const base::FilePath&)> next) {
++    if (!provider() || !package_integrity_block_data_) {
++      Fail("the package has no checked signature");
++      return;
++    }
++    is_update_ = is_update;
++    auto stage = base::BindOnce(&StandaloneLauncher::StartStaging, GetWeak(),
++                                std::move(next));
++    // Lets go of the package: on Windows a hard link to it can only be moved
++    // when nobody holds the file open.
++    auto* registry =
++        web_app::IsolatedWebAppReaderRegistryFactory::Get(profile_.get());
++    if (!registry) {
++      std::move(stage).Run();
++      return;
++    }
++    registry->ClearCacheForPath(source_.path(), std::move(stage));
++  }
++
++  void StartStaging(base::OnceCallback<void(const base::FilePath&)> next) {
++    if (!provider()) {
++      Fail("the profile is gone");
++      return;
++    }
++    // A repair reads every byte: a hard link to a damaged package would be
++    // damaged as well.
++    StagePackage(
++        source_.path(), profile_->GetPath(), *package_integrity_block_data_,
++        /*check_every_byte=*/copy_is_damaged_,
++        base::BindRepeating(&StandaloneLauncher::OnStagingProgress, GetWeak()),
++        base::BindOnce(&StandaloneLauncher::OnStaged, GetWeak(),
++                       std::move(next)));
++  }
++
++  void OnStagingProgress(uint64_t done, uint64_t total) {
++    if (!progress_ && total >= kShowProgressFrom) {
++      progress_ = std::make_unique<InstallProgress>(game_name_, is_update_);
++    }
++    if (progress_) {
++      progress_->SetProgress(done, total);
++    }
++  }
++
++  void OnStaged(base::OnceCallback<void(const base::FilePath&)> next,
++                base::expected<StagedPackage, std::pair<StagingError, std::string>>
++                    staged) {
++    progress_.reset();
++    if (!staged.has_value()) {
++      const auto& [error, text] = staged.error();
++      if (error == StagingError::kPackageDamaged) {
++        Fail("the package is damaged: " + text);
++      } else {
++        Fail("the package could not be copied: " + text,
++             u"This game cannot start because it could not be copied to this "
++             u"computer. Make room on the disk and start it again.");
++      }
++      return;
++    }
++    if (!provider()) {
++      Fail("the profile is gone");
++      return;
++    }
++    std::move(next).Run(staged->path);
++  }
++
+   void OnInstalled(
+       base::expected<web_app::InstallIsolatedWebAppCommandSuccess,
+                      web_app::InstallIsolatedWebAppCommandError> result) {
+@@ -225,9 +336,17 @@ class StandaloneLauncher {
+ 
+   // The origin and its data belong to the game across package revisions.
+   void Update(const web_app::IwaVersion& version) {
++    Stage(/*is_update=*/true,
++          base::BindOnce(&StandaloneLauncher::UpdateStaged, GetWeak(), version));
++  }
++
++  void UpdateStaged(const web_app::IwaVersion& version,
++                    const base::FilePath& staged) {
+     provider()->scheduler().PrepareAndStoreIsolatedWebAppUpdate(
+         web_app::IsolatedWebAppUpdatePrepareAndStoreCommand::UpdateInfo(
+-            source_.WithFileOp(IwaSourceBundleProdFileOp::kCopy), version,
++            IwaSourceBundleProdMode(staged).WithFileOp(
++                IwaSourceBundleProdFileOp::kMove),
++            version,
+             /*allow_downgrades=*/false),
+         url_info_, /*optional_keep_alive=*/nullptr,
+         /*optional_profile_keep_alive=*/nullptr,
+@@ -271,6 +390,32 @@ class StandaloneLauncher {
+       Fail("no window");
+       return;
+     }
++    if (provider()) {
++      // A copy that a repair or an update replaced, and what an interrupted
++      // start left behind.
++      provider()->scheduler().CleanupOrphanedIsolatedApps(base::DoNothing());
++      RemoveStagedPackages(profile_->GetPath());
++      if (copy_is_damaged_) {
++        base::ThreadPool::PostTask(
++            FROM_HERE, {base::MayBlock()},
++            base::BindOnce(base::IgnoreResult(&base::DeleteFile),
++                           profile_->GetPath().Append(kDamagedMark)));
++      }
++      // What the game stored goes to the disk as soon as its window closes,
++      // before the rest of the browser ends: an end that takes long on a busy
++      // computer, or one that is forced, then loses no save.
++      static base::NoDestructor<base::CallbackListSubscription> on_close;
++      *on_close = browser->RegisterBrowserDidClose(base::BindRepeating(
++          [](base::WeakPtr<Profile> profile, BrowserWindowInterface*) {
++            if (profile) {
++              profile->ForEachLoadedStoragePartition(
++                  [](content::StoragePartition* partition) {
++                    partition->Flush();
++                  });
++            }
++          },
++          profile_));
++    }
+     delete this;
+   }
+ 
+@@ -296,6 +441,10 @@ class StandaloneLauncher {
+   const IwaSourceBundleProdMode source_;
+   const ScopedKeepAlive keep_alive_;
+   bool copy_is_damaged_ = false;
++  std::optional<web_app::IntegrityBlockData> package_integrity_block_data_;
++  std::u16string game_name_;
++  bool is_update_ = false;
++  std::unique_ptr<InstallProgress> progress_;
+   base::WeakPtrFactory<StandaloneLauncher> weak_factory_{this};
+ };
+ 
+@@ -335,6 +484,22 @@ bool HandleForeignUrlInStandaloneApp(const GURL& url, bool user_gesture) {
+   return true;
+ }
+ 
++void OnGameDamaged(Profile* profile, const webapps::AppId& app_id) {
++  if (IsStandaloneApp() && profile) {
++    base::ThreadPool::PostTask(
++        FROM_HERE,
++        {base::MayBlock(), base::TaskShutdownBehavior::BLOCK_SHUTDOWN},
++        base::BindOnce(
++            [](const base::FilePath& mark) {
++              if (!base::WriteFile(mark, std::string_view())) {
++                LOG(ERROR) << "Stand-alone game: cannot remember the damage";
++              }
++            },
++            profile->GetPath().Append(kDamagedMark)));
++  }
++  ShowDamagedGameMessage(app_id);
++}
++
+ bool RefuseSealedAppInUncleanBrowser(Profile* profile,
+                                      const webapps::AppId& app_id) {
+   if (!IsSealedApp(profile, app_id)) {
+diff --git a/chrome/browser/ui/ignis/standalone_launch.h b/chrome/browser/ui/ignis/standalone_launch.h
+index 58b33d41155de6be209e8018a7b1cc726ddb5c6f..017810a2d40c72615fdb8d87ef0ad7fcd4631089 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.h
++++ b/chrome/browser/ui/ignis/standalone_launch.h
+@@ -35,6 +35,11 @@ bool RefuseSealedAppInUncleanBrowser(Profile* profile,
+ // game. The browser stays alive until the message was read.
+ void ShowDamagedGameMessage(const webapps::AppId& app_id);
+ 
++// A read found the installed copy of a game damaged. A stand-alone game also
++// remembers it, so that its next start replaces the copy, checking every byte.
++// Then shows the message.
++void OnGameDamaged(Profile* profile, const webapps::AppId& app_id);
++
+ }  // namespace ignis
+ 
+ #endif  // CHROME_BROWSER_UI_IGNIS_STANDALONE_LAUNCH_H_
+diff --git a/chrome/browser/ui/web_applications/web_app_ui_manager_impl.cc b/chrome/browser/ui/web_applications/web_app_ui_manager_impl.cc
+index 8a7e4efbeb57d014349b571bfb5b91466a34e8b0..00971f25acb1314422e4b012cc6751b3de69132b 100644
+--- a/chrome/browser/ui/web_applications/web_app_ui_manager_impl.cc
++++ b/chrome/browser/ui/web_applications/web_app_ui_manager_impl.cc
+@@ -398,7 +398,7 @@ void WebAppUiManagerImpl::CloseAppWindows(const webapps::AppId& app_id) {
+ 
+ void WebAppUiManagerImpl::EndDamagedGame(const webapps::AppId& app_id) {
+   // The message first: it keeps a stand-alone game alive until it is read.
+-  ignis::ShowDamagedGameMessage(app_id);
++  ignis::OnGameDamaged(profile_, app_id);
+   CloseAppWindows(app_id);
+ }
+ 
+diff --git a/chrome/browser/web_applications/isolated_web_apps/trust_and_signature_verifier.cc b/chrome/browser/web_applications/isolated_web_apps/trust_and_signature_verifier.cc
+index fd328c7ab8d4efa69f74844d20460c0e8fd42003..f1031a2bf4aa0d6d20d0db3958422f2602f345a1 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/trust_and_signature_verifier.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/trust_and_signature_verifier.cc
+@@ -17,6 +17,9 @@
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_id.h"
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_integrity_block.h"
+ #include "components/webapps/isolated_web_apps/bundle_operations/bundle_operations.h"
++#include "components/webapps/isolated_web_apps/reading/ignis/bundle_guard.h"
++#include "components/webapps/isolated_web_apps/reading/response_reader_registry.h"
++#include "components/webapps/isolated_web_apps/reading/response_reader_registry_factory.h"
+ #include "third_party/abseil-cpp/absl/functional/overload.h"
+ 
+ namespace web_app {
+@@ -53,6 +56,17 @@ void CheckTrustAndSignatures(
+       absl::Overload{
+           [&](const IwaSourceBundleWithMode& location) {
+             CHECK(!web_bundle_id.is_for_proxy_mode());
++            // Ignis: the check and the readers after it share one guard of
++            // the file, which a development install must not get.
++            if (auto* registry =
++                    IsolatedWebAppReaderRegistryFactory::Get(profile);
++                registry && !registry->bundle_guards().SetDevelopmentInstall(
++                                location.path(), location.dev_mode())) {
++              std::move(callback).Run(base::unexpected(
++                  "The file is used by a development install and by another "
++                  "one. Restart the browser."));
++              return;
++            }
+             ValidateSignedWebBundleSignatures(
+                 profile, location.path(), web_bundle_id,
+                 base::BindOnce(&WrapIntegrityBlock).Then(std::move(callback)));
+diff --git a/components/web_package/ignis/BUILD.gn b/components/web_package/ignis/BUILD.gn
+index 3c5fae263966bd24058fb201bde1e1ea6225f6d1..301d3f810b55abd1eb6fcfbaadecde793f7baffc 100644
+--- a/components/web_package/ignis/BUILD.gn
++++ b/components/web_package/ignis/BUILD.gn
+@@ -6,6 +6,8 @@ source_set("bundle_block_table") {
+   sources = [
+     "bundle_block_table.cc",
+     "bundle_block_table.h",
++    "signed_block_table.cc",
++    "signed_block_table.h",
+   ]
+   public_deps = [
+     "//base",
+@@ -13,12 +15,33 @@ source_set("bundle_block_table") {
+   ]
+ }
+ 
++# Signed web bundles as `ignis build` writes them.
++source_set("test_support") {
++  testonly = true
++  sources = [
++    "signed_bundle_with_table.cc",
++    "signed_bundle_with_table.h",
++  ]
++  public_deps = [ "//components/web_package/test_support" ]
++  deps = [
++    ":bundle_block_table",
++    "//base",
++    "//components/cbor",
++    "//components/web_package",
++    "//crypto",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "bundle_block_table_unittest.cc" ]
++  sources = [
++    "bundle_block_table_unittest.cc",
++    "signed_block_table_unittest.cc",
++  ]
+   deps = [
+     ":bundle_block_table",
+     "//base",
++    "//crypto",
+     "//testing/gtest",
+   ]
+ }
+diff --git a/components/web_package/ignis/DEPS b/components/web_package/ignis/DEPS
+index e802d806efbabf6286a270d520e6806497ef4452..fee52e68840baa2919397b18d3083c68cebf04e1 100644
+--- a/components/web_package/ignis/DEPS
++++ b/components/web_package/ignis/DEPS
+@@ -1,3 +1,13 @@
+ include_rules = [
+   "+crypto/hash.h",
+ ]
++
++specific_include_rules = {
++  "signed_bundle_with_table\\.cc": [
++    "+components/cbor",
++    "+components/web_package/signed_web_bundles",
++  ],
++  "signed_bundle_with_table\\.h": [
++    "+components/web_package/test_support",
++  ],
++}
+diff --git a/components/web_package/ignis/bundle_block_table.cc b/components/web_package/ignis/bundle_block_table.cc
+index 332d74c7fe4b58b730db53f80f80656f3316842f..ad9ef425689a9a3058f14c9cc08934671b68d787 100644
+--- a/components/web_package/ignis/bundle_block_table.cc
++++ b/components/web_package/ignis/bundle_block_table.cc
+@@ -12,18 +12,38 @@
+ 
+ namespace ignis {
+ 
++namespace {
++
++size_t CountBlocks(uint64_t start, uint64_t end) {
++  CHECK_LT(start, end);
++  return static_cast<size_t>((end - start - 1) / BundleBlockTable::kBlockSize + 1);
++}
++
++}  // namespace
++
+ BundleBlockTable::BundleBlockTable(uint64_t start,
+                                    uint64_t end,
+                                    std::vector<BlockHash> hashes)
+-    : start_(start), end_(end), hashes_(std::move(hashes)) {
+-  CHECK_LT(start_, end_);
+-  CHECK_EQ(hashes_.size(), (end_ - start_ - 1) / kBlockSize + 1);
++    : start_(start),
++      end_(end),
++      block_count_(CountBlocks(start, end)),
++      hashes_(std::move(hashes)) {
++  CHECK_EQ(hashes_.size(), block_count_);
+ }
+ 
++BundleBlockTable::BundleBlockTable(uint64_t start,
++                                   SignedBlockTable signed_table)
++    : start_(start),
++      end_(start + signed_table.content_length()),
++      block_count_(CountBlocks(start_, end_)),
++      signed_(std::move(signed_table)),
++      blocks_per_group_(static_cast<size_t>(signed_->group_size() / kBlockSize)),
++      group_blocks_(signed_->group_count()) {}
++
+ BundleBlockTable::~BundleBlockTable() = default;
+ 
+ uint64_t BundleBlockTable::BlockOffset(size_t index) const {
+-  CHECK_LT(index, hashes_.size());
++  CHECK_LT(index, block_count_);
+   return start_ + uint64_t{index} * kBlockSize;
+ }
+ 
+@@ -32,15 +52,74 @@ size_t BundleBlockTable::BlockLength(size_t index) const {
+       std::min<uint64_t>(kBlockSize, end_ - BlockOffset(index)));
+ }
+ 
++std::optional<BundleBlockTable::BlockHash> BundleBlockTable::ExpectedHash(
++    size_t index) const {
++  CHECK_LT(index, block_count_);
++  if (!signed_) {
++    return hashes_[index];
++  }
++  const size_t group = GroupOfBlock(index);
++  base::AutoLock lock(lock_);
++  const std::vector<BlockHash>& blocks = group_blocks_[group];
++  if (blocks.empty()) {
++    return std::nullopt;
++  }
++  return blocks[index - group * blocks_per_group_];
++}
++
+ bool BundleBlockTable::Matches(size_t index,
+                                base::span<const uint8_t> block) const {
+-  return block.size() == BlockLength(index) &&
+-         crypto::hash::Sha256(block) == hashes_[index];
++  const std::optional<BlockHash> expected = ExpectedHash(index);
++  return expected && block.size() == BlockLength(index) &&
++         crypto::hash::Sha256(block) == *expected;
++}
++
++size_t BundleBlockTable::GroupOfBlock(size_t index) const {
++  CHECK(signed_);
++  CHECK_LT(index, block_count_);
++  return index / blocks_per_group_;
++}
++
++uint64_t BundleBlockTable::GroupOffset(size_t group) const {
++  CHECK(signed_);
++  CHECK_LT(group, signed_->group_count());
++  return start_ + uint64_t{group} * signed_->group_size();
++}
++
++size_t BundleBlockTable::GroupLength(size_t group) const {
++  return static_cast<size_t>(
++      std::min<uint64_t>(signed_->group_size(), end_ - GroupOffset(group)));
++}
++
++bool BundleBlockTable::IsGroupChecked(size_t group) const {
++  CHECK(signed_);
++  base::AutoLock lock(lock_);
++  return !group_blocks_[group].empty();
++}
++
++bool BundleBlockTable::CheckGroup(size_t group,
++                                  base::span<const uint8_t> bytes) const {
++  if (bytes.size() != GroupLength(group)) {
++    return false;
++  }
++  std::vector<BlockHash> blocks;
++  if (SignedBlockTable::HashGroup(bytes, &blocks) != signed_->group_hash(group)) {
++    return false;
++  }
++  base::AutoLock lock(lock_);
++  std::vector<BlockHash>& known = group_blocks_[group];
++  if (known.empty()) {
++    known = std::move(blocks);
++    return true;
++  }
++  // Another reader was first. Both hashed the same signed group, so the blocks
++  // are the same unless SHA-256 is broken.
++  return known == blocks;
+ }
+ 
+ bool BundleBlockTable::HasSameBytes(const BundleBlockTable& other) const {
+   return start_ == other.start_ && end_ == other.end_ &&
+-         hashes_ == other.hashes_;
++         hashes_ == other.hashes_ && signed_ == other.signed_;
+ }
+ 
+ BundleBlockTableBuilder::BundleBlockTableBuilder(uint64_t start)
+@@ -115,6 +194,27 @@ base::expected<size_t, CheckedBundleFile::Error> CheckedBundleFile::Read(
+ 
+ void CheckedBundleFile::Close() {
+   file_.Close();
++  group_ = {};
++  group_index_.reset();
++}
++
++base::expected<void, CheckedBundleFile::Error> CheckedBundleFile::LoadGroup(
++    size_t group) {
++  group_index_.reset();
++  group_.resize(table_->GroupLength(group));
++  const std::optional<size_t> read = file_.Read(
++      static_cast<int64_t>(table_->GroupOffset(group)), base::span(group_));
++  if (!read.has_value()) {
++    return base::unexpected(Error::kReadFailed);
++  }
++  // A short group means that the file was cut.
++  if (*read != group_.size() || !table_->CheckGroup(group, group_)) {
++    table_->MarkDamaged();
++    group_ = {};
++    return base::unexpected(Error::kDamaged);
++  }
++  group_index_ = group;
++  return base::ok();
+ }
+ 
+ base::expected<void, CheckedBundleFile::Error> CheckedBundleFile::LoadBlock(
+@@ -128,10 +228,33 @@ base::expected<void, CheckedBundleFile::Error> CheckedBundleFile::LoadBlock(
+     return base::ok();
+   }
+   block_index_.reset();
+-  block_.resize(table_->BlockLength(index));
+   if (!file_.IsValid()) {
+     return base::unexpected(Error::kReadFailed);
+   }
++  if (table_->is_signed()) {
++    const size_t group = table_->GroupOfBlock(index);
++    if (group_index_ != group && !table_->IsGroupChecked(group)) {
++      if (auto loaded = LoadGroup(group); !loaded.has_value()) {
++        return loaded;
++      }
++    }
++    if (group_index_ && group_index_ != group) {
++      // The reader has left the group it checked: its blocks are known now.
++      group_ = {};
++      group_index_.reset();
++    }
++    if (group_index_ == group) {
++      // Checked with its group just now: no second read and hash.
++      const size_t at = static_cast<size_t>(table_->BlockOffset(index) -
++                                            table_->GroupOffset(group));
++      const auto from =
++          base::span<const uint8_t>(group_).subspan(at, table_->BlockLength(index));
++      block_.assign(from.begin(), from.end());
++      block_index_ = index;
++      return base::ok();
++    }
++  }
++  block_.resize(table_->BlockLength(index));
+   const std::optional<size_t> read = file_.Read(
+       static_cast<int64_t>(table_->BlockOffset(index)), base::span(block_));
+   if (!read.has_value()) {
+diff --git a/components/web_package/ignis/bundle_block_table.h b/components/web_package/ignis/bundle_block_table.h
+index a9dd4cf8258fa9fd38f0501404099873f31bc644..7ff98457e003fad76af93f439c31b43ed5da08a0 100644
+--- a/components/web_package/ignis/bundle_block_table.h
++++ b/components/web_package/ignis/bundle_block_table.h
+@@ -7,6 +7,11 @@
+ // file in between must not reach the app. So the pass that checks the signature
+ // also writes down one SHA-256 per block of the file, and every later read
+ // compares the blocks it touches with that table.
++//
++// A package with a signed block table (signed_block_table.h) needs no pass: the
++// table comes from the publisher's signature, and a group of blocks is checked
++// as a whole when a reader first touches it. From then on its blocks are
++// checked one by one like those of a pass.
+ 
+ #ifndef COMPONENTS_WEB_PACKAGE_IGNIS_BUNDLE_BLOCK_TABLE_H_
+ #define COMPONENTS_WEB_PACKAGE_IGNIS_BUNDLE_BLOCK_TABLE_H_
+@@ -23,19 +28,26 @@
+ #include "base/files/file.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/synchronization/lock.h"
++#include "base/thread_annotations.h"
+ #include "base/types/expected.h"
++#include "components/web_package/ignis/signed_block_table.h"
+ #include "crypto/hash.h"
+ 
+ namespace ignis {
+ 
+ // The hashes of the signed part of one file: all bytes behind the integrity
+-// block. Never changes, except that it can be marked as damaged.
++// block. Never changes, except that it can be marked as damaged and that the
++// groups of a signed table become known.
+ class BundleBlockTable : public base::RefCountedThreadSafe<BundleBlockTable> {
+  public:
+-  static constexpr size_t kBlockSize = 64 * 1024;
+-  using BlockHash = std::array<uint8_t, crypto::hash::kSha256Size>;
++  static constexpr size_t kBlockSize = size_t{1} << SignedBlockTable::kBlockLog2;
++  using BlockHash = Sha256Hash;
+ 
++  // From a pass over the file: the hash of every block is known.
+   BundleBlockTable(uint64_t start, uint64_t end, std::vector<BlockHash> hashes);
++  // From the table that the publisher signed, for the content from `start` on.
++  BundleBlockTable(uint64_t start, SignedBlockTable signed_table);
+   BundleBlockTable(const BundleBlockTable&) = delete;
+   BundleBlockTable& operator=(const BundleBlockTable&) = delete;
+ 
+@@ -44,13 +56,26 @@ class BundleBlockTable : public base::RefCountedThreadSafe<BundleBlockTable> {
+   uint64_t end() const { return end_; }
+ 
+   // Block `index` covers BlockLength(index) bytes from BlockOffset(index).
+-  size_t block_count() const { return hashes_.size(); }
++  size_t block_count() const { return block_count_; }
+   uint64_t BlockOffset(size_t index) const;
+   size_t BlockLength(size_t index) const;
+ 
+-  // True if `block` is what the signature pass saw as block `index`.
++  // True if `block` is what was signed as block `index`. False also for a block
++  // of a signed group that no reader has checked yet.
+   bool Matches(size_t index, base::span<const uint8_t> block) const;
+ 
++  // Signed tables only. Group `group` covers GroupLength(group) bytes of the
++  // file from GroupOffset(group).
++  bool is_signed() const { return signed_.has_value(); }
++  size_t GroupOfBlock(size_t index) const;
++  uint64_t GroupOffset(size_t group) const;
++  size_t GroupLength(size_t group) const;
++  bool IsGroupChecked(size_t group) const;
++  // Takes the bytes of a whole group. If they are what the publisher signed,
++  // the hashes of its blocks are known from now on, and it returns true. Any
++  // thread.
++  bool CheckGroup(size_t group, base::span<const uint8_t> bytes) const;
++
+   // True if both tables were made from the same bytes.
+   bool HasSameBytes(const BundleBlockTable& other) const;
+ 
+@@ -63,9 +88,20 @@ class BundleBlockTable : public base::RefCountedThreadSafe<BundleBlockTable> {
+   friend class base::RefCountedThreadSafe<BundleBlockTable>;
+   ~BundleBlockTable();
+ 
++  // The hash that block `index` must have, if it is known.
++  std::optional<BlockHash> ExpectedHash(size_t index) const;
++
+   const uint64_t start_;
+   const uint64_t end_;
++  const size_t block_count_;
++  // Empty for a signed table.
+   const std::vector<BlockHash> hashes_;
++  const std::optional<SignedBlockTable> signed_;
++  const size_t blocks_per_group_ = 0;
++  mutable base::Lock lock_;
++  // The hashes of the blocks of each signed group that was checked. 32 bytes
++  // per block that was used: 5 MB for a game of 10 GB that was read whole.
++  mutable std::vector<std::vector<BlockHash>> group_blocks_ GUARDED_BY(lock_);
+   mutable std::atomic<bool> damaged_ = false;
+ };
+ 
+@@ -124,12 +160,18 @@ class CheckedBundleFile {
+ 
+  private:
+   base::expected<void, Error> LoadBlock(size_t index);
++  // Reads and checks a whole group of a signed table.
++  base::expected<void, Error> LoadGroup(size_t group);
+ 
+   base::File file_;
+   const scoped_refptr<const BundleBlockTable> table_;
+   // The last block that was checked, so that small reads in a row hash it once.
+   std::vector<uint8_t> block_;
+   std::optional<size_t> block_index_;
++  // The last group that this reader checked as a whole, so that its blocks are
++  // not read and hashed a second time. At most one group per open reader.
++  std::vector<uint8_t> group_;
++  std::optional<size_t> group_index_;
+ };
+ 
+ }  // namespace ignis
+diff --git a/components/web_package/ignis/bundle_block_table_unittest.cc b/components/web_package/ignis/bundle_block_table_unittest.cc
+index 55927cd64a0e8cb3ac161bcddf88ec8f56454513..84aa0c698b55a36fabb34cfa379bfbf6a8fcfeb3 100644
+--- a/components/web_package/ignis/bundle_block_table_unittest.cc
++++ b/components/web_package/ignis/bundle_block_table_unittest.cc
+@@ -17,6 +17,8 @@
+ #include "base/files/scoped_temp_dir.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "build/build_config.h"
++#include "components/web_package/ignis/signed_block_table.h"
++#include "crypto/hash.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+ namespace ignis {
+@@ -274,6 +276,132 @@ TEST_F(BundleBlockTableTest, FailedReadIsNoDamage) {
+   EXPECT_FALSE(table_->is_damaged());
+ }
+ 
++// A table that the publisher signed: groups of two blocks, of which the last
++// one has one block and 777 bytes.
++class SignedBundleBlockTableTest : public BundleBlockTableTest {
++ protected:
++  static constexpr uint8_t kGroupLog2 = 17;
++  static constexpr size_t kGroup = size_t{1} << kGroupLog2;
++
++  void SetUp() override {
++    BundleBlockTableTest::SetUp();
++    table_ = base::MakeRefCounted<BundleBlockTable>(kStart, Signed(bytes_));
++  }
++
++  // The table of `ignis build` for the content of `file`.
++  static SignedBlockTable Signed(base::span<const uint8_t> file) {
++    const auto content = file.subspan(kStart);
++    std::vector<uint8_t> value = {'I', 'G', 'B', '1', 16, kGroupLog2, 0, 0};
++    for (int shift = 56; shift >= 0; shift -= 8) {
++      value.push_back(static_cast<uint8_t>(uint64_t{content.size()} >> shift));
++    }
++    const auto sha512 = crypto::hash::Sha512(content);
++    value.insert(value.end(), sha512.begin(), sha512.end());
++    std::vector<Sha256Hash> blocks;
++    for (size_t at = 0; at < content.size(); at += kGroup) {
++      const auto group = SignedBlockTable::HashGroup(
++          content.subspan(at, std::min(kGroup, content.size() - at)), &blocks);
++      value.insert(value.end(), group.begin(), group.end());
++    }
++    return SignedBlockTable::Parse(value).value();
++  }
++};
++
++TEST_F(SignedBundleBlockTableTest, GroupsCoverTheContent) {
++  EXPECT_TRUE(table_->is_signed());
++  EXPECT_EQ(table_->end(), kStart + kSigned);
++  EXPECT_EQ(table_->block_count(), 6u);
++  EXPECT_EQ(table_->GroupOfBlock(5), 2u);
++  EXPECT_EQ(table_->GroupOffset(2), kStart + 2 * kGroup);
++  EXPECT_EQ(table_->GroupLength(2), kBlock + 777);
++  // Nothing is known before a reader has checked a group.
++  EXPECT_FALSE(table_->IsGroupChecked(0));
++  EXPECT_FALSE(table_->Matches(0, base::span(bytes_).subspan(kStart, kBlock)));
++}
++
++TEST_F(SignedBundleBlockTableTest, UnchangedFileReadsAtEveryOffset) {
++  auto file = Open();
++  for (size_t offset :
++       {kStart + kSigned - 1, kStart, kStart + 1, kStart + kBlock - 1,
++        kStart + kGroup - 1, kStart + kGroup, kStart + 3 * kBlock + 5}) {
++    for (size_t size : {size_t{1}, size_t{4096}, kBlock, kGroup + 3}) {
++      std::vector<uint8_t> out(size);
++      const auto read = Open()->Read(offset, out);
++      ASSERT_TRUE(read.has_value());
++      EXPECT_EQ(*read, std::min(size, kStart + kSigned - offset));
++      EXPECT_TRUE(
++          std::equal(out.begin(), out.begin() + *read, bytes_.begin() + offset));
++    }
++  }
++  for (size_t group = 0; group < 3; ++group) {
++    EXPECT_TRUE(table_->IsGroupChecked(group));
++  }
++  // Every block is known now, also to a reader that checked nothing itself.
++  EXPECT_EQ(ReadUntilError(*file, kBodyStart, kBodySize).size(), kBodySize);
++  EXPECT_TRUE(table_->Matches(5, base::span(bytes_).subspan(kStart + 5 * kBlock)));
++  EXPECT_FALSE(table_->is_damaged());
++}
++
++// The first use of a group checks all of it: a wrong byte in block 1 ends a
++// read of block 0.
++TEST_F(SignedBundleBlockTableTest, FirstUseChecksTheWholeGroup) {
++  ChangeInPlace(kStart + kBlock + 5);
++  std::vector<uint8_t> out(10, 0xEE);
++  EXPECT_EQ(Open()->Read(kStart, out).error(), Error::kDamaged);
++  EXPECT_EQ(out, std::vector<uint8_t>(10, 0xEE));
++  EXPECT_FALSE(table_->IsGroupChecked(0));
++  EXPECT_TRUE(table_->is_damaged());
++}
++
++// Changed after its group was checked: every later read checks the blocks.
++TEST_F(SignedBundleBlockTableTest, ChangedAfterTheGroupWasChecked) {
++  auto first = Open();
++  EXPECT_EQ(ReadUntilError(*first, kBodyStart, kBodySize).size(), kBodySize);
++  ChangeInPlace(kBodyStart + 10);
++  EXPECT_TRUE(ReadUntilError(*Open(), kBodyStart, kBodySize).empty());
++  EXPECT_TRUE(table_->is_damaged());
++}
++
++TEST_F(SignedBundleBlockTableTest, BlocksAtTheEdges) {
++  for (size_t offset : {size_t{kStart}, kStart + kSigned - 1}) {
++    ASSERT_TRUE(base::WriteFile(path_, bytes_));
++    table_ = base::MakeRefCounted<BundleBlockTable>(kStart, Signed(bytes_));
++    ChangeInPlace(offset);
++    std::vector<uint8_t> out(1);
++    EXPECT_EQ(Open()->Read(offset, out).error(), Error::kDamaged) << offset;
++  }
++}
++
++TEST_F(SignedBundleBlockTableTest, CutInTheLastGroup) {
++  base::File writer(path_, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
++  ASSERT_TRUE(writer.SetLength(kStart + kSigned - 1));
++  std::vector<uint8_t> out(1);
++  EXPECT_TRUE(Open()->Read(kStart, out).has_value());
++  EXPECT_EQ(Open()->Read(kStart + 2 * kGroup, out).error(), Error::kDamaged);
++}
++
++TEST_F(SignedBundleBlockTableTest, BytesBehindTheTableAreNeverServed) {
++  auto grown = bytes_;
++  grown.resize(grown.size() + kGroup, 0xCC);
++  ASSERT_TRUE(base::WriteFile(path_, grown));
++  const auto got = ReadUntilError(*Open(), kStart, grown.size() - kStart);
++  EXPECT_EQ(got.size(), kSigned);
++  std::vector<uint8_t> out(10);
++  EXPECT_EQ(Open()->Read(kStart - 1, out).error(), Error::kReadFailed);
++  EXPECT_FALSE(table_->is_damaged());
++}
++
++TEST_F(SignedBundleBlockTableTest, SameBytesOnlyForTheSameSignedTable) {
++  EXPECT_TRUE(table_->HasSameBytes(
++      *base::MakeRefCounted<BundleBlockTable>(kStart, Signed(bytes_))));
++  // The same file, checked by a pass instead.
++  EXPECT_FALSE(table_->HasSameBytes(*MakeTable(bytes_, kBlock)));
++  auto other = bytes_;
++  other.back() ^= 1;
++  EXPECT_FALSE(table_->HasSameBytes(
++      *base::MakeRefCounted<BundleBlockTable>(kStart, Signed(other))));
++}
++
+ }  // namespace
+ 
+ }  // namespace ignis
+diff --git a/components/web_package/ignis/signed_block_table.cc b/components/web_package/ignis/signed_block_table.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e176e856cdbeb10689baee321e38b3f9265c436
+--- /dev/null
++++ b/components/web_package/ignis/signed_block_table.cc
+@@ -0,0 +1,223 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/web_package/ignis/signed_block_table.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/memory/raw_span.h"
++#include "crypto/hash.h"
++
++namespace ignis {
++
++namespace {
++
++constexpr std::array<uint8_t, 4> kMagic = {'I', 'G', 'B', '1'};
++// As deep as Chromium's own CBOR reader goes.
++constexpr size_t kMaxDepth = 16;
++
++// Just enough CBOR to find one attribute in a map that Chromium's own reader
++// has accepted and written again: definite lengths, no floats, no tags.
++class CborScanner {
++ public:
++  struct Head {
++    uint8_t major;
++    uint8_t info;
++    uint64_t argument;
++  };
++
++  explicit CborScanner(base::span<const uint8_t> input) : input_(input) {}
++
++  bool at_end() const { return input_.empty(); }
++
++  std::optional<Head> ReadHead() {
++    if (input_.empty()) {
++      return std::nullopt;
++    }
++    const uint8_t first = input_[0];
++    input_ = input_.subspan(1u);
++    Head head{static_cast<uint8_t>(first >> 5), static_cast<uint8_t>(first & 31),
++              0};
++    if (head.info < 24) {
++      head.argument = head.info;
++      return head;
++    }
++    if (head.info > 27) {
++      return std::nullopt;
++    }
++    const auto bytes = Take(uint64_t{1} << (head.info - 24));
++    if (!bytes) {
++      return std::nullopt;
++    }
++    for (const uint8_t byte : *bytes) {
++      head.argument = head.argument << 8 | byte;
++    }
++    return head;
++  }
++
++  std::optional<base::span<const uint8_t>> Take(uint64_t size) {
++    if (size > input_.size()) {
++      return std::nullopt;
++    }
++    const auto taken = input_.first(static_cast<size_t>(size));
++    input_ = input_.subspan(static_cast<size_t>(size));
++    return taken;
++  }
++
++  // Skips the rest of an item whose head was read. Every item has at least one
++  // byte, so a count that is too large runs out of input and fails.
++  bool SkipBody(const Head& head, size_t depth) {
++    if (depth > kMaxDepth) {
++      return false;
++    }
++    switch (head.major) {
++      case 0:
++      case 1:
++        return true;
++      case 2:
++      case 3:
++        return Take(head.argument).has_value();
++      case 4:
++      case 5: {
++        const int parts = head.major == 5 ? 2 : 1;
++        for (uint64_t i = 0; i < head.argument; ++i) {
++          for (int part = 0; part < parts; ++part) {
++            const auto inner = ReadHead();
++            if (!inner || !SkipBody(*inner, depth + 1)) {
++              return false;
++            }
++          }
++        }
++        return true;
++      }
++      case 7:
++        // false, true, null, undefined
++        return head.info >= 20 && head.info <= 23;
++      default:
++        return false;
++    }
++  }
++
++ private:
++  base::raw_span<const uint8_t> input_;
++};
++
++}  // namespace
++
++SignedBlockTable::SignedBlockTable() = default;
++SignedBlockTable::SignedBlockTable(const SignedBlockTable&) = default;
++SignedBlockTable& SignedBlockTable::operator=(const SignedBlockTable&) =
++    default;
++SignedBlockTable::SignedBlockTable(SignedBlockTable&&) = default;
++SignedBlockTable& SignedBlockTable::operator=(SignedBlockTable&&) = default;
++SignedBlockTable::~SignedBlockTable() = default;
++bool SignedBlockTable::operator==(const SignedBlockTable&) const = default;
++
++// static
++base::expected<std::optional<SignedBlockTable>, std::string>
++SignedBlockTable::FromAttributes(base::span<const uint8_t> attributes_cbor) {
++  CborScanner cbor(attributes_cbor);
++  const auto map = cbor.ReadHead();
++  if (!map || map->major != 5) {
++    return base::unexpected("The attributes are not a map.");
++  }
++  std::optional<SignedBlockTable> table;
++  for (uint64_t i = 0; i < map->argument; ++i) {
++    const auto key = cbor.ReadHead();
++    if (!key) {
++      return base::unexpected("The attributes end early.");
++    }
++    bool is_table = false;
++    if (key->major == 3) {
++      const auto name = cbor.Take(key->argument);
++      if (!name) {
++        return base::unexpected("The attributes end early.");
++      }
++      is_table = std::ranges::equal(*name, kAttributeName,
++                                    [](uint8_t a, char b) {
++                                      return a == static_cast<uint8_t>(b);
++                                    });
++    } else if (!cbor.SkipBody(*key, 1)) {
++      return base::unexpected("The attributes are malformed.");
++    }
++    const auto value = cbor.ReadHead();
++    if (!value) {
++      return base::unexpected("The attributes end early.");
++    }
++    if (!is_table) {
++      if (!cbor.SkipBody(*value, 1)) {
++        return base::unexpected("The attributes are malformed.");
++      }
++      continue;
++    }
++    if (value->major != 2 || table) {
++      return base::unexpected("The block table is not one byte string.");
++    }
++    const auto bytes = cbor.Take(value->argument);
++    if (!bytes) {
++      return base::unexpected("The attributes end early.");
++    }
++    auto parsed = Parse(*bytes);
++    if (!parsed.has_value()) {
++      return base::unexpected(std::move(parsed).error());
++    }
++    table = std::move(*parsed);
++  }
++  if (!cbor.at_end()) {
++    return base::unexpected("The attributes are followed by other bytes.");
++  }
++  return table;
++}
++
++// static
++base::expected<SignedBlockTable, std::string> SignedBlockTable::Parse(
++    base::span<const uint8_t> value) {
++  if (value.size() < kHeaderSize || !std::ranges::equal(value.first(4u), kMagic)) {
++    return base::unexpected("The block table has an unknown format.");
++  }
++  SignedBlockTable table;
++  table.group_log2_ = value[5];
++  if (value[4] != kBlockLog2 || value[6] != 0 || value[7] != 0 ||
++      table.group_log2_ < kBlockLog2 || table.group_log2_ > kMaxGroupLog2) {
++    return base::unexpected("The block table has an unknown kind of blocks.");
++  }
++  for (const uint8_t byte : value.subspan(8u, 8u)) {
++    table.content_length_ = table.content_length_ << 8 | byte;
++  }
++  if (table.content_length_ == 0) {
++    return base::unexpected("The block table is for no content.");
++  }
++  const uint64_t groups = ((table.content_length_ - 1) >> table.group_log2_) + 1;
++  if (groups > kMaxGroups || value.size() != kHeaderSize + 32 * groups) {
++    return base::unexpected(
++        "The block table does not have one hash for each group.");
++  }
++  base::span(table.sha512_).copy_from(value.subspan(16u, 64u));
++  table.groups_.resize(static_cast<size_t>(groups));
++  for (size_t i = 0; i < table.groups_.size(); ++i) {
++    base::span(table.groups_[i]).copy_from(value.subspan(kHeaderSize + 32 * i, 32u));
++  }
++  return table;
++}
++
++// static
++Sha256Hash SignedBlockTable::HashGroup(base::span<const uint8_t> bytes,
++                                       std::vector<Sha256Hash>* block_hashes) {
++  constexpr size_t kBlock = size_t{1} << kBlockLog2;
++  crypto::hash::Hasher group(crypto::hash::kSha256);
++  block_hashes->clear();
++  block_hashes->reserve((bytes.size() + kBlock - 1) / kBlock);
++  while (!bytes.empty()) {
++    const size_t size = std::min(kBlock, bytes.size());
++    block_hashes->push_back(crypto::hash::Sha256(bytes.first(size)));
++    group.Update(block_hashes->back());
++    bytes = bytes.subspan(size);
++  }
++  Sha256Hash hash;
++  group.Finish(hash);
++  return hash;
++}
++
++}  // namespace ignis
+diff --git a/components/web_package/ignis/signed_block_table.h b/components/web_package/ignis/signed_block_table.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b81fdf508974f52235b213744107f1f21423cd0
+--- /dev/null
++++ b/components/web_package/ignis/signed_block_table.h
+@@ -0,0 +1,98 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The block table that `ignis build` signs into the integrity block, so that a
++// game of any size starts without a pass over its file.
++//
++// The content of the bundle (every byte behind the integrity block) is cut into
++// blocks of 64 KiB, and the blocks into groups of 2^group_log2 bytes. The table
++// holds one SHA-256 per group: the hash of the SHA-256 of its blocks. It is the
++// byte string of the attribute "ignisBlocks":
++//
++//   "IGB1" | 16 | group_log2 | 0 0 | content length, u64 big-endian |
++//   SHA-512 of the content | one SHA-256 per group
++//
++// The publisher's signature covers the attributes and, as its first part, the
++// SHA-512. Stock Chromium ignores the attribute and hashes the whole content;
++// Ignis takes the SHA-512 from the table, checks the signature over it without
++// reading the content, and then checks every group against the table before
++// its first byte is used. So what Ignis proves is that every byte it serves is
++// what the publisher's table describes. It does not prove that the SHA-512 in
++// the table is the one of the content: only the key holder could make the two
++// differ, and that one can sign any content anyway.
++//
++// The writer is `tool/build/src/blocks.rs`; both must stay the same.
++
++#ifndef COMPONENTS_WEB_PACKAGE_IGNIS_SIGNED_BLOCK_TABLE_H_
++#define COMPONENTS_WEB_PACKAGE_IGNIS_SIGNED_BLOCK_TABLE_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <array>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/types/expected.h"
++
++namespace ignis {
++
++using Sha256Hash = std::array<uint8_t, 32>;
++
++class SignedBlockTable {
++ public:
++  static constexpr std::string_view kAttributeName = "ignisBlocks";
++  static constexpr uint8_t kBlockLog2 = 16;
++  // At most 64 MiB are read and hashed as a whole when a group is first used,
++  // and the table stays below 512 KiB, well inside the 1 MiB that Chromium
++  // reads for an integrity block.
++  static constexpr uint8_t kMaxGroupLog2 = 26;
++  static constexpr size_t kMaxGroups = 16384;
++  static constexpr size_t kHeaderSize = 80;
++
++  // From the attributes of an integrity block, as Chromium encoded them again
++  // after parsing (canonical CBOR). No value without an "ignisBlocks"
++  // attribute: such a package is checked the way of stock Chromium. An error
++  // for a table that `ignis build` would not have written.
++  static base::expected<std::optional<SignedBlockTable>, std::string>
++  FromAttributes(base::span<const uint8_t> attributes_cbor);
++
++  // The value of the attribute.
++  static base::expected<SignedBlockTable, std::string> Parse(
++      base::span<const uint8_t> value);
++
++  // The hash that a table holds for `bytes`, which must be one whole group.
++  // Also returns the hashes of its blocks.
++  static Sha256Hash HashGroup(base::span<const uint8_t> bytes,
++                              std::vector<Sha256Hash>* block_hashes);
++
++  SignedBlockTable(const SignedBlockTable&);
++  SignedBlockTable& operator=(const SignedBlockTable&);
++  SignedBlockTable(SignedBlockTable&&);
++  SignedBlockTable& operator=(SignedBlockTable&&);
++  ~SignedBlockTable();
++
++  bool operator==(const SignedBlockTable&) const;
++
++  uint64_t content_length() const { return content_length_; }
++  uint64_t group_size() const { return uint64_t{1} << group_log2_; }
++  size_t group_count() const { return groups_.size(); }
++  const std::array<uint8_t, 64>& sha512() const { return sha512_; }
++  const Sha256Hash& group_hash(size_t group) const { return groups_[group]; }
++
++ private:
++  SignedBlockTable();
++
++  uint64_t content_length_ = 0;
++  uint8_t group_log2_ = 0;
++  std::array<uint8_t, 64> sha512_ = {};
++  std::vector<Sha256Hash> groups_;
++};
++
++}  // namespace ignis
++
++#endif  // COMPONENTS_WEB_PACKAGE_IGNIS_SIGNED_BLOCK_TABLE_H_
+diff --git a/components/web_package/ignis/signed_block_table_unittest.cc b/components/web_package/ignis/signed_block_table_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0bd5469441ea716a0891ae53240a8c81825054a
+--- /dev/null
++++ b/components/web_package/ignis/signed_block_table_unittest.cc
+@@ -0,0 +1,206 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/web_package/ignis/signed_block_table.h"
++
++#include <stdint.h>
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/strings/string_number_conversions.h"
++#include "crypto/hash.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace ignis {
++
++namespace {
++
++std::vector<uint8_t> Content(size_t size) {
++  std::vector<uint8_t> bytes(size);
++  for (size_t i = 0; i < size; ++i) {
++    bytes[i] = static_cast<uint8_t>(i * 31 + 7);
++  }
++  return bytes;
++}
++
++void Append(std::vector<uint8_t>& out, base::span<const uint8_t> bytes) {
++  out.insert(out.end(), bytes.begin(), bytes.end());
++}
++
++// What `ignis build` writes for `content`, made here from the description in
++// signed_block_table.h.
++std::vector<uint8_t> Encode(base::span<const uint8_t> content,
++                            uint8_t group_log2) {
++  std::vector<uint8_t> out = {'I', 'G', 'B', '1', 16, group_log2, 0, 0};
++  for (int shift = 56; shift >= 0; shift -= 8) {
++    out.push_back(static_cast<uint8_t>(uint64_t{content.size()} >> shift));
++  }
++  Append(out, crypto::hash::Sha512(content));
++  std::vector<Sha256Hash> blocks;
++  for (size_t at = 0; at < content.size(); at += size_t{1} << group_log2) {
++    const size_t size = std::min(size_t{1} << group_log2, content.size() - at);
++    Append(out, SignedBlockTable::HashGroup(content.subspan(at, size), &blocks));
++  }
++  return out;
++}
++
++std::vector<uint8_t> Head(uint8_t major, uint64_t argument) {
++  std::vector<uint8_t> out;
++  const uint8_t kind = static_cast<uint8_t>(major << 5);
++  if (argument < 24) {
++    out.push_back(kind | static_cast<uint8_t>(argument));
++  } else if (argument < 0x100) {
++    out = {static_cast<uint8_t>(kind | 24), static_cast<uint8_t>(argument)};
++  } else if (argument < 0x10000) {
++    out = {static_cast<uint8_t>(kind | 25), static_cast<uint8_t>(argument >> 8),
++           static_cast<uint8_t>(argument)};
++  } else {
++    out = {static_cast<uint8_t>(kind | 26), static_cast<uint8_t>(argument >> 24),
++           static_cast<uint8_t>(argument >> 16),
++           static_cast<uint8_t>(argument >> 8), static_cast<uint8_t>(argument)};
++  }
++  return out;
++}
++
++std::vector<uint8_t> Text(std::string_view text) {
++  std::vector<uint8_t> out = Head(3, text.size());
++  out.insert(out.end(), text.begin(), text.end());
++  return out;
++}
++
++std::vector<uint8_t> Bytes(base::span<const uint8_t> bytes) {
++  std::vector<uint8_t> out = Head(2, bytes.size());
++  Append(out, bytes);
++  return out;
++}
++
++// A map of `entries`, which are given in canonical order.
++std::vector<uint8_t> Map(
++    const std::vector<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>>&
++        entries) {
++  std::vector<uint8_t> out = Head(5, entries.size());
++  for (const auto& [key, value] : entries) {
++    Append(out, key);
++    Append(out, value);
++  }
++  return out;
++}
++
++std::vector<uint8_t> Id() {
++  return Text("aerugqztij5biqquuk3mfwpsaibuegaqcitgfchwuosuofdjabzqaaic");
++}
++
++}  // namespace
++
++// The same bytes as `the_table_is_the_one_the_browser_expects` in
++// tool/build/tests/blocks.rs, which `ignis build` writes.
++TEST(IgnisSignedBlockTableTest, SameTableAsTheBuildTool) {
++  const std::vector<uint8_t> content = Content(200'000);
++  const std::vector<uint8_t> encoded = Encode(content, 16);
++  EXPECT_EQ(encoded.size(), 80u + 4 * 32);
++  EXPECT_EQ(base::HexEncodeLower(crypto::hash::Sha256(encoded)),
++            "a50e168b7638a5cbb1b1d076203b472523022ed1603bc5f0de6d987016a50338");
++
++  const auto table = SignedBlockTable::Parse(encoded);
++  ASSERT_TRUE(table.has_value()) << table.error();
++  EXPECT_EQ(table->content_length(), 200'000u);
++  EXPECT_EQ(table->group_size(), 65536u);
++  EXPECT_EQ(table->group_count(), 4u);
++  EXPECT_EQ(table->sha512(), crypto::hash::Sha512(content));
++}
++
++TEST(IgnisSignedBlockTableTest, GroupHashCoversEveryBlockInOrder) {
++  const std::vector<uint8_t> content = Content(3 * 65536 + 5);
++  std::vector<Sha256Hash> blocks;
++  const Sha256Hash group = SignedBlockTable::HashGroup(content, &blocks);
++  ASSERT_EQ(blocks.size(), 4u);
++  EXPECT_EQ(blocks[3], crypto::hash::Sha256(base::span(content).subspan(size_t{3} * 65536)));
++  std::vector<uint8_t> joined;
++  for (const Sha256Hash& block : blocks) {
++    Append(joined, block);
++  }
++  EXPECT_EQ(group, crypto::hash::Sha256(joined));
++}
++
++TEST(IgnisSignedBlockTableTest, FoundBetweenOtherAttributes) {
++  const std::vector<uint8_t> value = Encode(Content(100'000), 17);
++  // Keys in canonical order: shorter first. A future attribute with a nested
++  // value is skipped.
++  std::vector<uint8_t> nested = Head(4, 2);
++  Append(nested, std::vector<uint8_t>{0x01, 0xf5});
++  const std::vector<uint8_t> fixed = Map({
++      {Text("a"), Map({{Text("x"), nested}})},
++      {Text("ignisBlocks"), Bytes(value)},
++      {Text("webBundleId"), Id()},
++  });
++  const auto table = SignedBlockTable::FromAttributes(fixed);
++  ASSERT_TRUE(table.has_value()) << table.error();
++  ASSERT_TRUE(table->has_value());
++  EXPECT_EQ((*table)->group_size(), 131072u);
++  EXPECT_EQ(**table, *SignedBlockTable::Parse(value));
++}
++
++TEST(IgnisSignedBlockTableTest, NoTableMeansTheStockWay) {
++  const auto table =
++      SignedBlockTable::FromAttributes(Map({{Text("webBundleId"), Id()}}));
++  ASSERT_TRUE(table.has_value());
++  EXPECT_FALSE(table->has_value());
++}
++
++TEST(IgnisSignedBlockTableTest, MalformedAttributesAreRefused) {
++  const std::vector<uint8_t> value = Encode(Content(70'000), 16);
++  const std::vector<uint8_t> good =
++      Map({{Text("ignisBlocks"), Bytes(value)}, {Text("webBundleId"), Id()}});
++  ASSERT_TRUE(SignedBlockTable::FromAttributes(good).has_value());
++
++  std::vector<uint8_t> cut = good;
++  cut.pop_back();
++  std::vector<uint8_t> longer = good;
++  longer.push_back(0);
++  for (const auto& bad : {
++           cut,
++           longer,
++           Head(4, 0),  // not a map
++           Map({{Text("ignisBlocks"), Text("text")}}),
++           Map({{Text("ignisBlocks"), Bytes(value)},
++                {Text("ignisBlocks"), Bytes(value)}}),
++           // A map that claims more entries than there are bytes.
++           Head(5, uint64_t{1} << 31),
++       }) {
++    EXPECT_FALSE(SignedBlockTable::FromAttributes(bad).has_value());
++  }
++}
++
++TEST(IgnisSignedBlockTableTest, TablesThatTheBuildToolWouldNotWriteAreRefused) {
++  const std::vector<uint8_t> good = Encode(Content(300'000), 16);
++  ASSERT_TRUE(SignedBlockTable::Parse(good).has_value());
++  auto changed = [&](size_t at, uint8_t value) {
++    std::vector<uint8_t> bytes = good;
++    bytes[at] = value;
++    return bytes;
++  };
++  std::vector<uint8_t> hash_cut(good.begin(), good.end() - 1);
++  std::vector<uint8_t> group_too_many = good;
++  group_too_many.resize(good.size() + 32);
++  for (const auto& bad : {
++           hash_cut, group_too_many,
++           changed(0, 'X'),   // magic
++           changed(4, 17),    // block size
++           changed(5, 15),    // group smaller than a block
++           changed(5, 27),    // group larger than 64 MiB
++           changed(7, 1),     // reserved
++           changed(13, 0xff), // a length that needs more groups
++       }) {
++    EXPECT_FALSE(SignedBlockTable::Parse(bad).has_value());
++  }
++  std::vector<uint8_t> empty = good;
++  std::fill(empty.begin() + 8, empty.begin() + 16, 0);
++  EXPECT_FALSE(SignedBlockTable::Parse(empty).has_value());
++  EXPECT_FALSE(SignedBlockTable::Parse(base::span(good).first(79u)).has_value());
++}
++
++}  // namespace ignis
+diff --git a/components/web_package/ignis/signed_bundle_with_table.cc b/components/web_package/ignis/signed_bundle_with_table.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fc958d0ec965d6b7d70fc64445977a33127b649
+--- /dev/null
++++ b/components/web_package/ignis/signed_bundle_with_table.cc
+@@ -0,0 +1,113 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/web_package/ignis/signed_bundle_with_table.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/check.h"
++#include "base/containers/extend.h"
++#include "base/containers/to_vector.h"
++#include "components/cbor/reader.h"
++#include "components/cbor/values.h"
++#include "components/cbor/writer.h"
++#include "components/web_package/ignis/signed_block_table.h"
++#include "components/web_package/signed_web_bundles/constants.h"
++#include "components/web_package/signed_web_bundles/signed_web_bundle_id.h"
++#include "components/web_package/signed_web_bundles/signed_web_bundle_utils.h"
++#include "crypto/hash.h"
++
++namespace ignis::test {
++
++namespace {
++
++cbor::Value IntegrityBlock(const std::string& web_bundle_id,
++                           const std::optional<std::vector<uint8_t>>& table,
++                           cbor::Value::ArrayValue signature_stack) {
++  cbor::Value::MapValue attributes;
++  attributes.emplace(web_package::kWebBundleIdAttributeName, web_bundle_id);
++  if (table) {
++    attributes.emplace(std::string(SignedBlockTable::kAttributeName), *table);
++  }
++  cbor::Value::ArrayValue block;
++  block.emplace_back(web_package::kIntegrityBlockMagicBytes);
++  block.emplace_back(web_package::kIntegrityBlockV2VersionBytes);
++  block.emplace_back(std::move(attributes));
++  block.emplace_back(std::move(signature_stack));
++  return cbor::Value(std::move(block));
++}
++
++}  // namespace
++
++std::vector<uint8_t> EncodeBlockTable(base::span<const uint8_t> content) {
++  uint8_t group_log2 = SignedBlockTable::kBlockLog2;
++  while (((content.size() - 1) >> group_log2) + 1 >
++         SignedBlockTable::kMaxGroups) {
++    ++group_log2;
++  }
++  std::vector<uint8_t> out = {'I', 'G', 'B', '1', SignedBlockTable::kBlockLog2,
++                              group_log2, 0, 0};
++  for (int shift = 56; shift >= 0; shift -= 8) {
++    out.push_back(static_cast<uint8_t>(uint64_t{content.size()} >> shift));
++  }
++  const auto sha512 = crypto::hash::Sha512(content);
++  out.insert(out.end(), sha512.begin(), sha512.end());
++  std::vector<Sha256Hash> blocks;
++  const size_t group = size_t{1} << group_log2;
++  for (size_t at = 0; at < content.size(); at += group) {
++    const Sha256Hash hash = SignedBlockTable::HashGroup(
++        content.subspan(at, std::min(group, content.size() - at)), &blocks);
++    out.insert(out.end(), hash.begin(), hash.end());
++  }
++  return out;
++}
++
++std::vector<uint8_t> SignBundle(base::span<const uint8_t> unsigned_bundle,
++                                const web_package::test::Ed25519KeyPair& key,
++                                const TableSigning& signing) {
++  const std::string id =
++      web_package::SignedWebBundleId::CreateForPublicKey(key.public_key).id();
++  const std::array<uint8_t, 64> sha512 =
++      signing.signed_sha512.value_or(crypto::hash::Sha512(unsigned_bundle));
++
++  cbor::Value::MapValue signature_attributes;
++  signature_attributes.emplace(web_package::kEd25519PublicKeyAttributeName,
++                               base::ToVector(key.public_key.bytes()));
++  const std::vector<uint8_t> attributes_cbor =
++      *cbor::Writer::Write(cbor::Value(signature_attributes));
++  const std::vector<uint8_t> empty_block =
++      *cbor::Writer::Write(IntegrityBlock(id, signing.table, {}));
++  const std::vector<uint8_t> payload = web_package::CreateSignaturePayload(
++      {.unsigned_web_bundle_hash = sha512,
++       .integrity_block_cbor = empty_block,
++       .attributes_cbor = attributes_cbor});
++
++  cbor::Value::ArrayValue entry;
++  entry.emplace_back(std::move(signature_attributes));
++  entry.emplace_back(web_package::test::SignMessage(payload, key));
++  cbor::Value::ArrayValue stack;
++  stack.emplace_back(std::move(entry));
++  std::vector<uint8_t> file = *cbor::Writer::Write(IntegrityBlock(
++      id,
++      signing.drop_table_after_signing ? std::nullopt : signing.table,
++      std::move(stack)));
++  base::Extend(file, unsigned_bundle);
++  return file;
++}
++
++base::span<const uint8_t> UnsignedPart(base::span<const uint8_t> file) {
++  size_t integrity_block_size = 0;
++  CHECK(cbor::Reader::Read(file, &integrity_block_size));
++  return file.subspan(integrity_block_size);
++}
++
++std::vector<uint8_t> SignBundleWithTable(
++    base::span<const uint8_t> unsigned_bundle,
++    const web_package::test::Ed25519KeyPair& key) {
++  return SignBundle(unsigned_bundle, key,
++                    {.table = EncodeBlockTable(unsigned_bundle)});
++}
++
++}  // namespace ignis::test
+diff --git a/components/web_package/ignis/signed_bundle_with_table.h b/components/web_package/ignis/signed_bundle_with_table.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..60ef44f91c619ceff75d5289434bb3bb8e6db785
+--- /dev/null
++++ b/components/web_package/ignis/signed_bundle_with_table.h
+@@ -0,0 +1,52 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Test support: signed web bundles as `ignis build` writes them, with the block
++// table among the signed attributes, and the ways to get one wrong.
++
++#ifndef COMPONENTS_WEB_PACKAGE_IGNIS_SIGNED_BUNDLE_WITH_TABLE_H_
++#define COMPONENTS_WEB_PACKAGE_IGNIS_SIGNED_BUNDLE_WITH_TABLE_H_
++
++#include <stdint.h>
++
++#include <array>
++#include <optional>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/web_package/test_support/signed_web_bundles/ed25519_key_pair.h"
++
++namespace ignis::test {
++
++// The value of the "ignisBlocks" attribute for `content` (the unsigned
++// bundle), with the group size that `ignis build` chooses.
++std::vector<uint8_t> EncodeBlockTable(base::span<const uint8_t> content);
++
++struct TableSigning {
++  // The attribute value; none for a bundle without a table.
++  std::optional<std::vector<uint8_t>> table;
++  // What the signature names as the SHA-512 of the content. By default the
++  // real one.
++  std::optional<std::array<uint8_t, 64>> signed_sha512;
++  // Signs with the table but leaves it out of the file: a downgrade to "no
++  // table" by somebody without the key.
++  bool drop_table_after_signing = false;
++};
++
++// The unsigned bundle behind the integrity block of a signed `file`.
++base::span<const uint8_t> UnsignedPart(base::span<const uint8_t> file);
++
++// Signs `unsigned_bundle` with `key` and returns the whole file.
++std::vector<uint8_t> SignBundle(base::span<const uint8_t> unsigned_bundle,
++                                const web_package::test::Ed25519KeyPair& key,
++                                const TableSigning& signing);
++
++// The usual case: the table of the content, signed with the real hash.
++std::vector<uint8_t> SignBundleWithTable(
++    base::span<const uint8_t> unsigned_bundle,
++    const web_package::test::Ed25519KeyPair& key);
++
++}  // namespace ignis::test
++
++#endif  // COMPONENTS_WEB_PACKAGE_IGNIS_SIGNED_BUNDLE_WITH_TABLE_H_
+diff --git a/components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.cc b/components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.cc
+index 8944187652f0f48828637c70986054f11f0a7450..c218535cdbd2584fcf2e3266060bfed34edbed9b 100644
+--- a/components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.cc
++++ b/components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.cc
+@@ -170,6 +170,15 @@ void SignedWebBundleSignatureVerifier::OnHashOfUnsignedWebBundleCalculated(
+       *unsigned_web_bundle_hash, std::move(integrity_block)));
+ }
+ 
++base::expected<void, SignedWebBundleSignatureVerifier::Error>
++SignedWebBundleSignatureVerifier::VerifySignaturesOverSignedHash(
++    base::span<const uint8_t, 64> signed_sha512,
++    SignedWebBundleIntegrityBlock integrity_block) const {
++  SHA512Digest digest;
++  base::span(digest).copy_from(signed_sha512);
++  return VerifyWithHashForIntegrityBlock(digest, std::move(integrity_block));
++}
++
+ base::expected<void, SignedWebBundleSignatureVerifier::Error>
+ SignedWebBundleSignatureVerifier::VerifyWithHashForIntegrityBlock(
+     SHA512Digest unsigned_web_bundle_hash,
+diff --git a/components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.h b/components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.h
+index 7a87be70f4a34152896d7941065ba1af5bcc712e..fbd4489ec8e2e1354574f7cfabf8949ac6ee6949 100644
+--- a/components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.h
++++ b/components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.h
+@@ -9,6 +9,7 @@
+ #include <optional>
+ #include <string>
+ 
++#include "base/containers/span.h"
+ #include "base/files/file.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -64,6 +65,14 @@ class SignedWebBundleSignatureVerifier {
+                                 SignedWebBundleIntegrityBlock integrity_block,
+                                 SignatureVerificationCallback callback) const;
+ 
++  // Ignis: checks the signatures over `signed_sha512`, which a block table that
++  // is among the signed attributes names, instead of hashing the file. Nothing
++  // of the content is read; every group of it is checked when it is used
++  // (components/web_package/ignis/signed_block_table.h).
++  base::expected<void, Error> VerifySignaturesOverSignedHash(
++      base::span<const uint8_t, 64> signed_sha512,
++      SignedWebBundleIntegrityBlock integrity_block) const;
++
+   // The next VerifySignatures() also feeds `builder` with the bytes it hashes.
+   void set_block_table_builder(
+       scoped_refptr<ignis::BundleBlockTableBuilder> builder) {
+diff --git a/components/webapps/isolated_web_apps/bundle_operations/bundle_operations.cc b/components/webapps/isolated_web_apps/bundle_operations/bundle_operations.cc
+index 298b9135aae4f34ec60605355c08f32b7505849f..c1e39dd626c4ebbda873693c3670b2c8fe4daa6d 100644
+--- a/components/webapps/isolated_web_apps/bundle_operations/bundle_operations.cc
++++ b/components/webapps/isolated_web_apps/bundle_operations/bundle_operations.cc
+@@ -100,11 +100,13 @@ void ValidateSignedWebBundleSignatures(
+     const base::FilePath& path,
+     const web_package::SignedWebBundleId& expected_web_bundle_id,
+     base::OnceCallback<void(IntegrityBlockResult)> callback) {
+-  // With the guard of the file, those who read it later need no second pass.
++  // The guard of the file for this run: the check builds its table once, and
++  // the readers after it (the window of the game) need no second pass. A
++  // development install has no guard and gets one of its own here.
+   scoped_refptr<ignis::BundleGuard> guard;
+   if (auto* registry =
+           IsolatedWebAppReaderRegistryFactory::Get(browser_context)) {
+-    guard = registry->bundle_guards().Find(path);
++    guard = registry->bundle_guards().ForPath(path);
+   }
+   if (!guard) {
+     guard = base::MakeRefCounted<ignis::BundleGuard>();
+diff --git a/components/webapps/isolated_web_apps/reading/BUILD.gn b/components/webapps/isolated_web_apps/reading/BUILD.gn
+index 105a01207ea780ac98c20c8b11a3ed4529ef5e02..c67bf10dd2a51cbe57b88748b99eb1eaabb7843e 100644
+--- a/components/webapps/isolated_web_apps/reading/BUILD.gn
++++ b/components/webapps/isolated_web_apps/reading/BUILD.gn
+@@ -66,6 +66,7 @@ source_set("unit_tests") {
+     "//base/test:test_support",
+     "//components/web_package",
+     "//components/web_package/ignis:bundle_block_table",
++    "//components/web_package/ignis:test_support",
+     "//components/web_package/test_support",
+     "//components/webapps/isolated_web_apps",
+     "//components/webapps/isolated_web_apps/test_support",
+diff --git a/components/webapps/isolated_web_apps/reading/ignis/bundle_guard_unittest.cc b/components/webapps/isolated_web_apps/reading/ignis/bundle_guard_unittest.cc
+index 6d7cc9b02d5c8847ff03ae3fcea1b8d9f71852ba..710f37092d75107ec2ea24671af39deb703e30e0 100644
+--- a/components/webapps/isolated_web_apps/reading/ignis/bundle_guard_unittest.cc
++++ b/components/webapps/isolated_web_apps/reading/ignis/bundle_guard_unittest.cc
+@@ -24,10 +24,12 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/test/bind.h"
++#include "base/test/metrics/histogram_tester.h"
+ #include "base/test/scoped_feature_list.h"
+ #include "base/test/test_future.h"
+ #include "base/types/expected.h"
+ #include "build/build_config.h"
++#include "components/web_package/ignis/signed_bundle_with_table.h"
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_id.h"
+ #include "components/web_package/test_support/signed_web_bundles/key_pair.h"
+ #include "components/webapps/isolated_web_apps/error/unusable_swbn_file_error.h"
+@@ -118,6 +120,15 @@ class IgnisBundleGuardTest : public testing::Test {
+     builder.AddJavaScript("/small.js", "start();");
+     web_app::TestSignedWebBundle bundle = builder.Build();
+     id_ = bundle.id;
++    if (table_) {
++      // As `ignis build` signs it (patch 0015).
++      test::TableSigning signing = *table_;
++      const auto content = test::UnsignedPart(bundle.data);
++      if (!signing.table) {
++        signing.table = test::EncodeBlockTable(content);
++      }
++      return test::SignBundle(content, key_, signing);
++    }
+     return bundle.data;
+   }
+ 
+@@ -214,6 +225,8 @@ class IgnisBundleGuardTest : public testing::Test {
+   const web_package::test::Ed25519KeyPair key_ =
+       web_package::test::Ed25519KeyPair::CreateRandom();
+   std::optional<web_package::SignedWebBundleId> id_;
++  // How MakeBundle() signs a block table into the bundle; no table without.
++  std::optional<test::TableSigning> table_;
+   std::string page_;
+   std::vector<uint8_t> bytes_;
+   std::unique_ptr<IsolatedWebAppReaderRegistry> registry_;
+@@ -390,5 +403,93 @@ TEST_F(IgnisBundleGuardTwoReadersTest, SecondVerificationOfAnotherFile) {
+   EXPECT_EQ(table, guard_->table());
+ }
+ 
++// Packages with a signed block table: the signature is checked over the table,
++// nothing of the content is read before it is used, and then every group is
++// checked when it is first read.
++class IgnisBundleGuardTableTest : public IgnisBundleGuardTest {
++ protected:
++  IgnisBundleGuardTableTest() { table_.emplace(); }
++
++  // Once the guard has a table.
++  bool HasSignedTable() {
++    const scoped_refptr<BundleGuard> guard =
++        registry_->bundle_guards().Find(path_);
++    return guard && guard->table() && guard->table()->is_signed();
++  }
++};
++
++TEST_F(IgnisBundleGuardTableTest, ReadsWithoutAPass) {
++  base::HistogramTester histograms;
++  ExpectGood(Read());
++  EXPECT_EQ("start();", Read("/small.js").body);
++  EXPECT_TRUE(HasSignedTable());
++  histograms.ExpectTotalCount("WebApp.Isolated.SignatureVerificationDuration",
++                              0);
++  CloseReader();
++  ExpectGood(Read());
++  EXPECT_EQ(0, client_.count);
++}
++
++// Before the first read the signature cannot see it: the read of its group
++// does, and nothing of that group goes out.
++TEST_F(IgnisBundleGuardTableTest, ChangedBeforeTheFirstRead) {
++  ASSERT_TRUE(ChangeInPlace(kMarker));
++  EXPECT_EQ("start();", Read("/small.js").body);
++  ExpectDamaged(Read());
++}
++
++TEST_F(IgnisBundleGuardTableTest, ChangedInPlace) {
++  ExpectGood(Read());
++  ASSERT_EQ(!kOpenFileIsLocked, ChangeInPlace(kMarker));
++  if (kOpenFileIsLocked) {
++    ExpectGood(Read());
++    return;
++  }
++  ExpectDamaged(Read());
++}
++
++// The table names the length of the content: a file of another length does
++// not open, without a read of the content.
++TEST_F(IgnisBundleGuardTableTest, AnotherLengthDoesNotOpen) {
++  ASSERT_TRUE(SetLength(static_cast<int64_t>(bytes_.size()) + 1));
++  EXPECT_NE(net::OK, Read().error);
++  ASSERT_TRUE(SetLength(static_cast<int64_t>(bytes_.size()) - 1));
++  EXPECT_NE(net::OK, Read().error);
++  EXPECT_FALSE(HasSignedTable());
++}
++
++TEST_F(IgnisBundleGuardTableTest, SignedOverATableOfAnotherLength) {
++  std::vector<uint8_t> longer(page_.begin(), page_.end());
++  table_->table = test::EncodeBlockTable(longer);
++  ASSERT_TRUE(base::WriteFile(path_, MakeBundle(page_)));
++  EXPECT_NE(net::OK, Read().error);
++}
++
++// Without the table the signature does not fit: the stock way refuses it.
++TEST_F(IgnisBundleGuardTableTest, TableDroppedDoesNotOpen) {
++  table_->drop_table_after_signing = true;
++  ASSERT_TRUE(base::WriteFile(path_, MakeBundle(page_)));
++  EXPECT_NE(net::OK, Read().error);
++  EXPECT_EQ(0, client_.count);
++}
++
++TEST_F(IgnisBundleGuardTableTest, ReplacedByAnotherSignedPackage) {
++  ExpectGood(Read());
++  CloseReader();
++  ASSERT_TRUE(ReplaceByRename(MakeBundle(MakePage("an older game\n"))));
++  EXPECT_NE(net::OK, Read().error);
++  EXPECT_GE(client_.count, 1);
++}
++
++// The same game in the format before and after: two files, not one.
++TEST_F(IgnisBundleGuardTableTest, TableAndPassOfTheSameContentDiffer) {
++  ExpectGood(Read());
++  CloseReader();
++  table_.reset();
++  ASSERT_TRUE(ReplaceByRename(MakeBundle(page_)));
++  EXPECT_NE(net::OK, Read().error);
++  EXPECT_GE(client_.count, 1);
++}
++
+ }  // namespace
+ }  // namespace ignis
+diff --git a/components/webapps/isolated_web_apps/reading/signed_web_bundle_reader.cc b/components/webapps/isolated_web_apps/reading/signed_web_bundle_reader.cc
+index 9a61b3451cba22ae9a6a0c3093a90da4731f2e89..1fed1edb4a81947c2264b6167b2150be9dcaabec 100644
+--- a/components/webapps/isolated_web_apps/reading/signed_web_bundle_reader.cc
++++ b/components/webapps/isolated_web_apps/reading/signed_web_bundle_reader.cc
+@@ -35,6 +35,7 @@
+ #include "base/time/time.h"
+ #include "base/types/expected.h"
+ #include "base/types/expected_macros.h"
++#include "components/web_package/ignis/signed_block_table.h"
+ #include "components/web_package/mojom/web_bundle_parser.mojom.h"
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_integrity_block.h"
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.h"
+@@ -412,6 +413,21 @@ class SignedWebBundleReaderImpl : public SignedWebBundleReader {
+ 
+     CHECK(integrity_block_.has_value()) << "The integrity block must have been "
+                                            "read before verifying signatures.";
++    if (NeedsTable()) {
++      auto signed_table = ignis::SignedBlockTable::FromAttributes(
++          integrity_block_->attributes_cbor());
++      if (!signed_table.has_value()) {
++        FulfillWithError(UnusableSwbnFileError(
++            UnusableSwbnFileError::Error::kIntegrityBlockParserFormatError,
++            "The block table of the bundle is malformed: " +
++                signed_table.error()));
++        return;
++      }
++      if (signed_table->has_value()) {
++        UseSignedTable(*file_length, std::move(**signed_table));
++        return;
++      }
++    }
+     scoped_refptr<ignis::BundleBlockTableBuilder> table_builder;
+     if (guard_) {
+       table_builder = base::MakeRefCounted<ignis::BundleBlockTableBuilder>(
+@@ -466,6 +482,37 @@ class SignedWebBundleReaderImpl : public SignedWebBundleReader {
+     ReadMetadata();
+   }
+ 
++  // A package of `ignis build`: the signature covers a table of the content,
++  // so the content is not read now, whatever its size. Every group of it is
++  // checked against the table before its first byte is used.
++  void UseSignedTable(uint64_t file_length,
++                      ignis::SignedBlockTable signed_table) {
++    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++    const uint64_t start = integrity_block_->size_in_bytes();
++    if (file_length < start ||
++        file_length - start != signed_table.content_length()) {
++      FulfillWithError(UnusableSwbnFileError(
++          UnusableSwbnFileError::Error::kSignatureVerificationError,
++          "The file does not have the length that its signature names."));
++      return;
++    }
++    RETURN_IF_ERROR(
++        signature_verifier_.VerifySignaturesOverSignedHash(
++            signed_table.sha512(), *integrity_block_),
++        [&](web_package::SignedWebBundleSignatureVerifier::Error error) {
++          FulfillWithError(UnusableSwbnFileError(error));
++        });
++    if (!guard_->Adopt(base::MakeRefCounted<ignis::BundleBlockTable>(
++                           start, std::move(signed_table)),
++                       *integrity_block_)) {
++      FulfillWithDamagedError();
++      return;
++    }
++    parser_->Close(
++        base::BindOnce(&SignedWebBundleReaderImpl::ReadMetadataChecked,
++                       weak_ptr_factory_.GetWeakPtr()));
++  }
++
+   // A guarded file is never read further without a table. Only the verifier of
+   // a test, which does not look at the file, gets away with it.
+   bool NeedsTable() const {

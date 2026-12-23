@@ -1,0 +1,16 @@
+[package]
+name = "ignis-pack"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "ignis_pack"
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+getrandom = "0.4"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11.3"
+thiserror = "2"

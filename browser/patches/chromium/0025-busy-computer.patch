@@ -1,0 +1,62 @@
+A stand-alone game closes at once on a busy Windows PC: none of its worker threads has a low priority.
+
+diff --git a/base/task/thread_pool/environment_config.cc b/base/task/thread_pool/environment_config.cc
+index 1d7a1bcb6dec15f40541658dcba22f6e4b41afa5..1f009ce3d2e5a0438b22c089d78d72f662c6e783 100644
+--- a/base/task/thread_pool/environment_config.cc
++++ b/base/task/thread_pool/environment_config.cc
+@@ -5,6 +5,7 @@
+ #include "base/task/thread_pool/environment_config.h"
+ 
+ #include "base/base_switches.h"
++#include "base/command_line.h"
+ #include "base/synchronization/lock.h"
+ #include "base/synchronization/lock_impl.h"
+ #include "base/threading/platform_thread.h"
+@@ -17,11 +18,34 @@
+ namespace base::internal {
+ namespace {
+ 
++#if BUILDFLAG(IS_WIN)
++// True in every process of an Ignis stand-alone game (the switches are those of
++// components/ignis/lockdown/start_filter.h, which base cannot include). When
++// other programs keep every core busy, Windows gives a thread of low priority
++// a turn about every four seconds, and a process ends only when all its
++// threads have had theirs. A game took 20 seconds to close that way, one
++// process after the other. So a game has no worker threads of low priority.
++bool IsStandaloneGameProcess() {
++  if (!CommandLine::InitializedForCurrentProcess()) {
++    return false;
++  }
++  const CommandLine& command_line = *CommandLine::ForCurrentProcess();
++  return command_line.HasSwitch("ignis-app") ||
++         command_line.HasSwitch("ignis-sealed");
++}
++#endif  // BUILDFLAG(IS_WIN)
++
+ bool CanUseBackgroundThreadTypeForWorkerThreadImpl() {
+ #if BUILDFLAG(IS_ANDROID)
+   return base::android::BackgroundThreadPoolFieldTrial::
+       ShouldUseBackgroundThreadPool();
+ #else   // BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_WIN)
++  if (IsStandaloneGameProcess()) {
++    return false;
++  }
++#endif
++
+   // When Lock doesn't handle multiple thread priorities, run all
+   // WorkerThread with a normal priority to avoid priority inversion when a
+   // thread running with a normal priority tries to acquire a lock held by a
+@@ -47,6 +71,12 @@ bool CanUseBackgroundThreadTypeForWorkerThreadImpl() {
+ 
+ bool CanUseUtilityThreadTypeForWorkerThreadImpl() {
+ #if !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_WIN)
++  if (IsStandaloneGameProcess()) {
++    return false;
++  }
++#endif
++
+   // Same as CanUseBackgroundThreadTypeForWorkerThreadImpl()
+   if (!PlatformThread::CanChangeThreadType(ThreadType::kUtility,
+                                            ThreadType::kDefault)) {

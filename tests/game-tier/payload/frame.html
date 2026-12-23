@@ -1,0 +1,4 @@
+<!doctype html><script src="probe.js"></script><script>
+const id = new URLSearchParams(location.search).get('id'), send = (n) => (r) => parent.postMessage({ id: n, r }, '*'); probe().then(send(id));
+if (id === 'other-site frame') { const w = new Worker('worker.js'); w.onmessage = (e) => send('worker of other-site frame')(e.data); }
+</script>

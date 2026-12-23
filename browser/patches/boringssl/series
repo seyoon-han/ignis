@@ -1,0 +1,3 @@
+# Patches to third_party/boringssl/src (BoringSSL 7968531b8f882e3ab4c38fac8d8674231f40442e, the revision in DEPS
+# of Chromium 159.0.8154.113), in this order. Applied inside that directory, like patches/dawn for Dawn.
+0001-sha512-ror-on-e-cores.patch

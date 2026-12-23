@@ -1,0 +1,523 @@
+Ignis is ignis.exe on Windows, and the program its shortcuts start is ignis_proxy.exe.
+
+Graphics drivers know the large browsers by their names (chrome.exe, msedge.exe, firefox.exe) and treat them
+differently; a name of our own also gives us App Paths, which 0014 had to leave to the browser that owns chrome.exe.
+chrome.dll, chrome_elf.dll and the other files keep their names: nobody starts them.
+
+The name stands in three places: build/config/chrome_build.gni (the build), chrome/common/chrome_constants.cc and
+chrome/installer/util/util_constants.h (the code). Gated on is_ignis_branded / IGNIS_BRANDING.
+
+diff --git a/build/config/chrome_build.gni b/build/config/chrome_build.gni
+index 9213a78..b730987 100644
+--- a/build/config/chrome_build.gni
++++ b/build/config/chrome_build.gni
+@@ -166,3 +166,13 @@ if (is_ignis_branded) {
+ } else {
+   ignis_no_safe_browsing = false
+ }
++
++# The file names, without ".exe", of the browser's program on Windows and of the program that shortcuts start. A name
++# of our own: graphics drivers know the large browsers by their names and treat them differently. The C++ side of the
++# same names is in chrome/common/chrome_constants.cc and chrome/installer/util/util_constants.h.
++chrome_exe_name = "chrome"
++chrome_proxy_exe_name = "chrome_proxy"
++if (is_ignis_branded) {
++  chrome_exe_name = "ignis"
++  chrome_proxy_exe_name = "ignis_proxy"
++}
+diff --git a/build/win/reorder-imports.py b/build/win/reorder-imports.py
+index 11602df..ea0f435 100755
+--- a/build/win/reorder-imports.py
++++ b/build/win/reorder-imports.py
+@@ -18,7 +18,7 @@ sys.path.insert(
+ import pefile
+ 
+ 
+-def reorder_imports(input_dir, output_dir, architecture):
++def reorder_imports(input_dir, output_dir, architecture, name='chrome'):
+     """Swap chrome_elf.dll to be the first import of chrome.exe.
+     Also copy over any related files that might be needed
+     (pdbs, manifests etc.).
+@@ -27,8 +27,8 @@ def reorder_imports(input_dir, output_dir, architecture):
+     # correct executable in the first place, so that this script
+     # only needs to verify that and not write a whole new exe.
+ 
+-    input_image = os.path.join(input_dir, 'chrome.exe')
+-    output_image = os.path.join(output_dir, 'chrome.exe')
++    input_image = os.path.join(input_dir, name + '.exe')
++    output_image = os.path.join(output_dir, name + '.exe')
+ 
+     # pefile mmap()s the whole executable, and then parses parts of
+     # it into python data structures for ease of processing.
+@@ -90,7 +90,7 @@ def reorder_imports(input_dir, output_dir, architecture):
+ 
+     pe.write(filename=output_image)
+ 
+-    for fname in glob.iglob(os.path.join(input_dir, 'chrome.exe.*')):
++    for fname in glob.iglob(os.path.join(input_dir, name + '.exe.*')):
+         shutil.copy(fname, os.path.join(output_dir, os.path.basename(fname)))
+     return 0
+ 
+@@ -107,11 +107,14 @@ def main(argv):
+     parser.add_option(
+         '-a', '--arch', help='architecture of build (optional)', default='ia32'
+     )
++    parser.add_option(
++        '-n', '--name', help='the program without .exe', default='chrome'
++    )
+     opts, args = parser.parse_args()
+ 
+     if not opts.input or not opts.output:
+         parser.error('Please provide and input and output directory')
+-    return reorder_imports(opts.input, opts.output, opts.arch)
++    return reorder_imports(opts.input, opts.output, opts.arch, opts.name)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+index 5a9c3da..8cff233 100644
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -89,12 +89,12 @@ if (is_win) {
+     # initialexe/ is used so that the we can reorder imports and write back to
+     # the final destination at $root_out_dir/.
+     inputs = [
+-      "$root_out_dir/initialexe/chrome.exe",
+-      "$root_out_dir/initialexe/chrome.exe.pdb",
++      "$root_out_dir/initialexe/$chrome_exe_name.exe",
++      "$root_out_dir/initialexe/$chrome_exe_name.exe.pdb",
+     ]
+     outputs = [
+-      "$root_out_dir/chrome.exe",
+-      "$root_out_dir/chrome.exe.pdb",
++      "$root_out_dir/$chrome_exe_name.exe",
++      "$root_out_dir/$chrome_exe_name.exe.pdb",
+     ]
+     args = [
+       "-i",
+@@ -103,6 +103,8 @@ if (is_win) {
+       rebase_path("$root_out_dir", root_build_dir),
+       "-a",
+       current_cpu,
++      "--name",
++      chrome_exe_name,
+     ]
+     deps = [ ":chrome_initial" ]
+   }
+@@ -157,7 +159,7 @@ if (!is_android && !is_mac) {
+   }
+ 
+   if (is_win) {
+-    _chrome_output_name = "initialexe/chrome"
++    _chrome_output_name = "initialexe/$chrome_exe_name"
+   } else {
+     _chrome_output_name = "chrome"
+   }
+@@ -1734,6 +1736,9 @@ group("dependencies") {
+ if (is_win) {
+   process_version_rc_template("chrome_exe_version") {
+     sources = [ "app/chrome_exe.ver" ]
++    if (is_ignis_branded) {
++      sources += [ "app/theme/ignis/chrome_exe.ver" ]
++    }
+     output = "$target_gen_dir/chrome_exe_version.rc"
+   }
+ 
+diff --git a/chrome/app/theme/ignis/README.md b/chrome/app/theme/ignis/README.md
+index 322ca74cff8cfe2b47b0c549bfc52ea642bf0465..9f3076e03234bea2af7fc42b0876c5f082a8ad8f 100644
+--- a/chrome/app/theme/ignis/README.md
++++ b/chrome/app/theme/ignis/README.md
+@@ -56,8 +56,8 @@ is a *slot* name, not the product name; it stays when the product is renamed.
+ * The user agent (`Chrome/159.0.0.0`) and the client hints (`"Chromium";v="159"`, no "Google Chrome" brand): unchanged,
+   so sites work. Sites that test for the brand *Google Chrome* (a few Google pages, some "use Chrome" prompts and
+   Chrome-only feature gates) treat us as Chromium. Real streaming services decide by Widevine, not by brand.
+-* `chrome.exe` on Windows: the file name stays (about 40 files use it). Ignis therefore does not write
+-  `App Paths\chrome.exe` (it would overwrite or delete the key of the Chromium or Chrome that owns it).
++* `chrome.dll` and `chrome_elf.dll` keep their names. The program is `ignis.exe` and `ignis_proxy.exe` (patch
++  0038, `chrome_exe_name` in `build/config/chrome_build.gni`), so Ignis has `App Paths\ignis.exe` of its own.
+ * `kSafeBrowsingName = "chromium"` (a protocol value), `org.chromium.extension` / `org.chromium.shortcut` (macOS file types,
+   identical in Chrome), the `chrome://` scheme, "The Chromium Authors" in the credits.
+ * Shared messages keep "Chrome" only where it names something else (ChromeOS, Chrome Web Store, Chrome Enterprise,
+diff --git a/chrome/app/theme/ignis/chrome_exe.ver b/chrome/app/theme/ignis/chrome_exe.ver
+new file mode 100644
+index 0000000..51f8f34
+--- /dev/null
++++ b/chrome/app/theme/ignis/chrome_exe.ver
+@@ -0,0 +1 @@
++ORIGINAL_FILENAME=ignis.exe
+diff --git a/chrome/app/theme/ignis/chrome_proxy.ver b/chrome/app/theme/ignis/chrome_proxy.ver
+new file mode 100644
+index 0000000..00b6380
+--- /dev/null
++++ b/chrome/app/theme/ignis/chrome_proxy.ver
+@@ -0,0 +1 @@
++ORIGINAL_FILENAME=ignis_proxy.exe
+diff --git a/chrome/browser/shortcuts/platform_util_win.cc b/chrome/browser/shortcuts/platform_util_win.cc
+index e5ff01a..52effc4 100644
+--- a/chrome/browser/shortcuts/platform_util_win.cc
++++ b/chrome/browser/shortcuts/platform_util_win.cc
+@@ -7,13 +7,14 @@
+ #include "base/check.h"
+ #include "base/files/file_path.h"
+ #include "base/path_service.h"
++#include "chrome/installer/util/util_constants.h"
+ 
+ namespace shortcuts {
+ 
+ namespace {
+ 
+-constexpr base::FilePath::CharType kChromeProxyExecutable[] =
+-    FILE_PATH_LITERAL("chrome_proxy.exe");
++constexpr const base::FilePath::CharType* kChromeProxyExecutable =
++    installer::kChromeProxyExe;
+ 
+ }  // namespace
+ 
+diff --git a/chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_shortcut_win.cc b/chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_shortcut_win.cc
+index c32aa5d..3589f43 100644
+--- a/chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_shortcut_win.cc
++++ b/chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_shortcut_win.cc
+@@ -21,6 +21,7 @@
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/grit/branded_strings.h"
+ #include "chrome/install_static/install_details.h"
++#include "chrome/installer/util/util_constants.h"
+ #include "components/version_info/channel.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/win/shell.h"
+@@ -42,7 +43,7 @@ base::FilePath GetChromeProxyPath() {
+   if (!base::PathService::Get(base::DIR_EXE, &chrome_dir)) {
+     return base::FilePath();
+   }
+-  return chrome_dir.Append(FILE_PATH_LITERAL("chrome_proxy.exe"));
++  return chrome_dir.Append(installer::kChromeProxyExe);
+ }
+ 
+ int GetDisplayNameMessageId() {
+diff --git a/chrome/chrome_proxy/BUILD.gn b/chrome/chrome_proxy/BUILD.gn
+index fd19272..cc357ca 100644
+--- a/chrome/chrome_proxy/BUILD.gn
++++ b/chrome/chrome_proxy/BUILD.gn
+@@ -4,17 +4,24 @@
+ 
+ assert(is_win)
+ 
++import("//build/config/chrome_build.gni")
+ import("//chrome/process_version_rc_template.gni")
+ 
+ process_version_rc_template("chrome_proxy_version") {
+   sources = [ "chrome_proxy.ver" ]
++  if (is_ignis_branded) {
++    sources += [ "//chrome/app/theme/ignis/chrome_proxy.ver" ]
++  }
+   output = "$target_gen_dir/chrome_proxy_version.rc"
+ }
+ 
+ executable("chrome_proxy") {
++  output_name = chrome_proxy_exe_name
++
+   deps = [
+     ":chrome_proxy_version",
+     "//base",
++    "//build:branding_buildflags",
+     "//chrome/app/version_assembly:chrome_exe_manifest",
+     "//chrome/common:non_code_constants",
+   ]
+diff --git a/chrome/chrome_proxy/chrome_proxy_main_win.cc b/chrome/chrome_proxy/chrome_proxy_main_win.cc
+index 776f544..f8e8bd6 100644
+--- a/chrome/chrome_proxy/chrome_proxy_main_win.cc
++++ b/chrome/chrome_proxy/chrome_proxy_main_win.cc
+@@ -10,15 +10,24 @@
+ #include "base/logging/logging_settings.h"
+ #include "base/path_service.h"
+ #include "base/process/launch.h"
++#include "build/branding_buildflags.h"
+ #include "chrome/common/chrome_switches.h"
+ 
+ namespace {
+ 
++#if BUILDFLAG(IGNIS_BRANDING)
++constexpr base::FilePath::CharType kChromeExecutable[] =
++    FILE_PATH_LITERAL("ignis.exe");
++
++constexpr base::FilePath::CharType kChromeProxyExecutable[] =
++    FILE_PATH_LITERAL("ignis_proxy.exe");
++#else
+ constexpr base::FilePath::CharType kChromeExecutable[] =
+     FILE_PATH_LITERAL("chrome.exe");
+ 
+ constexpr base::FilePath::CharType kChromeProxyExecutable[] =
+     FILE_PATH_LITERAL("chrome_proxy.exe");
++#endif
+ 
+ }  // namespace
+ 
+diff --git a/chrome/common/chrome_constants.cc b/chrome/common/chrome_constants.cc
+index 1a6b899..0b4640f 100644
+--- a/chrome/common/chrome_constants.cc
++++ b/chrome/common/chrome_constants.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "build/branding_buildflags.h"
+ #include "chrome/common/chrome_constants.h"
+ 
+ #include "build/build_config.h"
+@@ -32,9 +33,17 @@ const char kChromeVersion[] = CHROME_VERSION_STRING;
+ 
+ #if BUILDFLAG(IS_WIN)
+ const base::FilePath::CharType kBrowserProcessExecutableName[] =
++#if BUILDFLAG(IGNIS_BRANDING)
++    FPL("ignis.exe");
++#else
+     FPL("chrome.exe");
++#endif
+ const base::FilePath::CharType kHelperProcessExecutableName[] =
++#if BUILDFLAG(IGNIS_BRANDING)
++    FPL("ignis.exe");
++#else
+     FPL("chrome.exe");
++#endif
+ #elif BUILDFLAG(IS_MAC)
+ const base::FilePath::CharType kBrowserProcessExecutableName[] =
+     FPL(PRODUCT_FULLNAME_STRING);
+@@ -54,9 +63,17 @@ const base::FilePath::CharType kHelperProcessExecutableName[] = FPL("exe");
+ 
+ #if BUILDFLAG(IS_WIN)
+ const base::FilePath::CharType kBrowserProcessExecutablePath[] =
++#if BUILDFLAG(IGNIS_BRANDING)
++    FPL("ignis.exe");
++#else
+     FPL("chrome.exe");
++#endif
+ const base::FilePath::CharType kHelperProcessExecutablePath[] =
++#if BUILDFLAG(IGNIS_BRANDING)
++    FPL("ignis.exe");
++#else
+     FPL("chrome.exe");
++#endif
+ #elif BUILDFLAG(IS_MAC)
+ const base::FilePath::CharType kBrowserProcessExecutablePath[] =
+     FPL(PRODUCT_FULLNAME_STRING ".app/Contents/MacOS/" PRODUCT_FULLNAME_STRING);
+diff --git a/chrome/installer/launcher_support/chrome_launcher_support.cc b/chrome/installer/launcher_support/chrome_launcher_support.cc
+index 9989c3c..507ce31 100644
+--- a/chrome/installer/launcher_support/chrome_launcher_support.cc
++++ b/chrome/installer/launcher_support/chrome_launcher_support.cc
+@@ -37,7 +37,11 @@ const wchar_t kInstallationRegKey[] = L"Software\\Chromium";
+ #endif
+ 
+ // Copied from util_constants.cc.
++#if BUILDFLAG(IGNIS_BRANDING)
++const wchar_t kChromeExe[] = L"ignis.exe";
++#else
+ const wchar_t kChromeExe[] = L"chrome.exe";
++#endif
+ const wchar_t kUninstallStringField[] = L"UninstallString";
+ const wchar_t kVersionStringField[] = L"pv";
+ 
+diff --git a/chrome/installer/mini_installer/BUILD.gn b/chrome/installer/mini_installer/BUILD.gn
+index df9408b..8ead896 100644
+--- a/chrome/installer/mini_installer/BUILD.gn
++++ b/chrome/installer/mini_installer/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/chrome_build.gni")
+ import("//build/config/compiler/compiler.gni")
+ import("//build/config/python.gni")
+ import("//build/config/ui.gni")
+@@ -151,7 +152,7 @@ action("mini_installer_archive") {
+   inputs = [
+     "$root_out_dir/chrome.dll",
+     "$root_out_dir/chrome_elf.dll",
+-    "$root_out_dir/chrome.exe",
++    "$root_out_dir/$chrome_exe_name.exe",
+     "$root_out_dir/locales/en-US.pak",
+     "$root_out_dir/setup.exe",
+     "//chrome/tools/build/win/makecab.py",
+@@ -175,6 +176,10 @@ action("mini_installer_archive") {
+     rebase_path(packed_files_rc_file, root_build_dir),
+     "--target_arch=$current_cpu",
+     "--distribution=_${branding_path_product}",
++    "--program_name",
++    chrome_exe_name,
++    "--proxy_name",
++    chrome_proxy_exe_name,
+     "--output_dir",
+     rebase_path(root_out_dir, root_build_dir),
+     "--chrome_runtime_deps",
+diff --git a/chrome/installer/setup/setup_constants.cc b/chrome/installer/setup/setup_constants.cc
+index ddfac63..88282d9 100644
+--- a/chrome/installer/setup/setup_constants.cc
++++ b/chrome/installer/setup/setup_constants.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "build/branding_buildflags.h"
+ #include "chrome/installer/setup/setup_constants.h"
+ 
+ namespace installer {
+@@ -10,7 +11,12 @@ namespace installer {
+ const wchar_t kChromeArchive[] = L"chrome.7z";
+ const wchar_t kChromeCompressedArchive[] = L"chrome.packed.7z";
+ const char kVisualElements[] = "VisualElements";
++// Windows looks for <program>.VisualElementsManifest.xml beside the program.
++#if BUILDFLAG(IGNIS_BRANDING)
++const wchar_t kVisualElementsManifest[] = L"ignis.VisualElementsManifest.xml";
++#else
+ const wchar_t kVisualElementsManifest[] = L"chrome.VisualElementsManifest.xml";
++#endif
+ 
+ // Sub directory of install source package under install temporary directory.
+ const wchar_t kInstallSourceDir[] = L"source";
+diff --git a/chrome/installer/util/BUILD.gn b/chrome/installer/util/BUILD.gn
+index 68ba3c4..a7ebe24 100644
+--- a/chrome/installer/util/BUILD.gn
++++ b/chrome/installer/util/BUILD.gn
+@@ -263,7 +263,10 @@ source_set("constants") {
+ 
+     sources += [ "google_update_constants.cc" ]
+ 
+-    public_deps = [ "//base" ]
++    public_deps = [
++      "//base",
++      "//build:branding_buildflags",
++    ]
+   }
+ }
+ 
+diff --git a/chrome/installer/util/shell_util.cc b/chrome/installer/util/shell_util.cc
+index c95c9c1..cf7fd18 100644
+--- a/chrome/installer/util/shell_util.cc
++++ b/chrome/installer/util/shell_util.cc
+@@ -48,7 +48,6 @@
+ #include "base/win/shortcut.h"
+ #include "base/win/win_util.h"
+ #include "base/win/windows_version.h"
+-#include "build/branding_buildflags.h"
+ #include "chrome/common/chrome_constants.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/install_static/install_constants.h"
+@@ -445,11 +444,6 @@ void GetChromeAppRegistrationEntries(
+     const base::FilePath& chrome_exe,
+     const std::wstring& suffix,
+     std::vector<std::unique_ptr<RegistryEntry>>* entries) {
+-#if !BUILDFLAG(IGNIS_BRANDING)
+-  // "App Paths\chrome.exe" is a single key for every browser built from
+-  // Chromium. Ignis also runs as chrome.exe, so it leaves the key to the
+-  // browser that has it instead of overwriting it now and deleting it when it
+-  // is uninstalled.
+   std::wstring app_path_key =
+       base::StrCat({ShellUtil::kAppPathsRegistryKey, kFilePathSeparator,
+                     chrome_exe.BaseName().value()});
+@@ -458,7 +452,6 @@ void GetChromeAppRegistrationEntries(
+   entries->push_back(std::make_unique<RegistryEntry>(
+       app_path_key, ShellUtil::kAppPathsRegistryPathName,
+       chrome_exe.DirName().value()));
+-#endif  // !BUILDFLAG(IGNIS_BRANDING)
+ 
+   const std::wstring html_prog_id(GetBrowserProgId(suffix));
+   for (auto association : ShellUtil::kPotentialFileAssociations) {
+diff --git a/chrome/installer/util/util_constants.h b/chrome/installer/util/util_constants.h
+index 825aba2..c269ebe 100644
+--- a/chrome/installer/util/util_constants.h
++++ b/chrome/installer/util/util_constants.h
+@@ -11,6 +11,7 @@
+ #include <stddef.h>
+ 
+ #include "base/files/file_path.h"
++#include "build/branding_buildflags.h"
+ 
+ namespace installer {
+ 
+@@ -393,12 +394,21 @@ inline constexpr char kGoogleUpdateIsMachineEnvVar[] = "GoogleUpdateIsMachine";
+ // Active Setup.
+ inline constexpr wchar_t kActiveSetupExe[] = L"chrmstp.exe";
+ inline constexpr wchar_t kChromeDll[] = L"chrome.dll";
++#if BUILDFLAG(IGNIS_BRANDING)
++inline constexpr wchar_t kChromeExe[] = L"ignis.exe";
++inline constexpr wchar_t kChromeNewExe[] = L"new_ignis.exe";
++inline constexpr wchar_t kChromeOldExe[] = L"old_ignis.exe";
++inline constexpr wchar_t kChromeProxyExe[] = L"ignis_proxy.exe";
++inline constexpr wchar_t kChromeProxyNewExe[] = L"new_ignis_proxy.exe";
++inline constexpr wchar_t kChromeProxyOldExe[] = L"old_ignis_proxy.exe";
++#else
+ inline constexpr wchar_t kChromeExe[] = L"chrome.exe";
+ inline constexpr wchar_t kChromeNewExe[] = L"new_chrome.exe";
+ inline constexpr wchar_t kChromeOldExe[] = L"old_chrome.exe";
+ inline constexpr wchar_t kChromeProxyExe[] = L"chrome_proxy.exe";
+ inline constexpr wchar_t kChromeProxyNewExe[] = L"new_chrome_proxy.exe";
+ inline constexpr wchar_t kChromeProxyOldExe[] = L"old_chrome_proxy.exe";
++#endif
+ inline constexpr wchar_t kCmdRenameChromeExe[] = L"cmd";
+ inline constexpr wchar_t kCmdOnOsUpgrade[] = L"on-os-upgrade";
+ inline constexpr wchar_t kCmdRotateDeviceTrustKey[] = L"rotate-dtkey";
+diff --git a/chrome/tools/build/win/create_installer_archive.py b/chrome/tools/build/win/create_installer_archive.py
+index d118254..c5c5a46 100755
+--- a/chrome/tools/build/win/create_installer_archive.py
++++ b/chrome/tools/build/win/create_installer_archive.py
+@@ -217,7 +217,13 @@ def CopySectionFilesToStagingDir(
+                 )
+             continue
+ 
+-        src_subdir = option.replace('\\', os.sep)
++        # The list names chrome.exe and chrome_proxy.exe; a product may give
++        # its programs names of its own.
++        renamed = {
++            'chrome.exe': options.program_name + '.exe',
++            'chrome_proxy.exe': options.proxy_name + '.exe',
++        }
++        src_subdir = renamed.get(option, option).replace('\\', os.sep)
+         dst_dir = os.path.join(staging_dir, config.get(section, option))
+         dst_dir = dst_dir.replace('\\', os.sep)
+         # There are specific issues with libEGL.dll and libGLESv2.dll which
+@@ -958,6 +964,8 @@ def _ParseOptions():
+         help='Epoch second in string. If set, overwrite the timestamp for '
+         'files archived, to keep output artifacts deterministic.',
+     )
++    parser.add_option('--program_name', default='chrome')
++    parser.add_option('--proxy_name', default='chrome_proxy')
+     parser.add_option(
+         '-v', '--verbose', action='store_true', dest='verbose', default=False
+     )
+diff --git a/components/tracing/BUILD.gn b/components/tracing/BUILD.gn
+index 74237ca..4633039 100644
+--- a/components/tracing/BUILD.gn
++++ b/components/tracing/BUILD.gn
+@@ -68,6 +68,7 @@ if (is_win) {
+     deps = [
+       "//base",
+       "//base/win:pe_image",
++      "//build:branding_buildflags",
+       "//crypto",
+       "//services/tracing/public/cpp:perfetto_interning_index",
+       "//third_party/perfetto:libperfetto",
+diff --git a/components/tracing/common/etw_stack_sampling_win.cc b/components/tracing/common/etw_stack_sampling_win.cc
+index cb5977b..f4de28a 100644
+--- a/components/tracing/common/etw_stack_sampling_win.cc
++++ b/components/tracing/common/etw_stack_sampling_win.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "build/branding_buildflags.h"
+ #include "components/tracing/common/etw_stack_sampling_win.h"
+ 
+ #include <windows.h>
+@@ -29,7 +30,12 @@ namespace {
+ // Images whose functions should be symbolized in ETW call stacks, and the
+ // directory where each is expected to be.
+ constexpr std::pair<const wchar_t*, int> kImagesOfInterest[] = {
+-    {L"chrome.exe", base::DIR_EXE},        {L"chrome.dll", base::DIR_MODULE},
++#if BUILDFLAG(IGNIS_BRANDING)
++    {L"ignis.exe", base::DIR_EXE},
++#else
++    {L"chrome.exe", base::DIR_EXE},
++#endif
++    {L"chrome.dll", base::DIR_MODULE},
+     {L"dxcompiler.dll", base::DIR_MODULE}, {L"dxil.dll", base::DIR_MODULE},
+     {L"libEGL.dll", base::DIR_MODULE},     {L"libGLESv2.dll", base::DIR_MODULE},
+     {L"vulkan-1.dll", base::DIR_MODULE},   {L"advapi32.dll", base::DIR_SYSTEM},

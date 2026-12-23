@@ -1,0 +1,303 @@
+MetalFX: compile the shaders of the first upscaler off the device's thread
+
+The first scaler of a kind and size on a computer takes MetalFX 0.8 to 1.1 s,
+with `denoise` 3.7 to 4.2 s (M5 Max, macOS 27). It was made on the main thread
+of the graphics process, so every picture of the browser and every pipeline
+that was ready waited. The warm-up of RequestUpscalerSupport() now makes one
+like it on the thread of the upscalers and drops it. The one that is used then
+takes 12 to 50 ms.
+
+diff --git a/src/dawn/native/metal/DeviceMTL.mm b/src/dawn/native/metal/DeviceMTL.mm
+--- a/src/dawn/native/metal/DeviceMTL.mm
++++ b/src/dawn/native/metal/DeviceMTL.mm
+@@ -246,8 +246,7 @@ ResultOrError<Ref<ResourceTableBase>> Device::CreateResourceTableImpl(
+ }
+ UpscalerSupportTask Device::GetUpscalerSupportTask(const UpscalerDescriptor& descriptor,
+                                                    bool warmUp) {
+-    // MetalFX has nothing to warm up.
+-    return Upscaler::GetSupportTask(this, descriptor);
++    return Upscaler::GetSupportTask(this, descriptor, warmUp);
+ }
+ ResultOrUnknownError<Ref<UpscalerBase>> Device::CreateUpscalerImpl(
+     const UpscalerDescriptor* descriptor) {
+diff --git a/src/dawn/native/metal/UpscalerMTL.h b/src/dawn/native/metal/UpscalerMTL.h
+--- a/src/dawn/native/metal/UpscalerMTL.h
++++ b/src/dawn/native/metal/UpscalerMTL.h
+@@ -52,8 +52,11 @@ class Upscaler final : public UpscalerBase {
+ 
+     static ResultOrUnknownError<Ref<Upscaler>> Create(Device* device,
+                                                       const UpscalerDescriptor* descriptor);
+-    // Asks MetalFX for the input sizes.
+-    static UpscalerSupportTask GetSupportTask(Device* device, const UpscalerDescriptor& descriptor);
++    // Asks MetalFX for the input sizes. With `warmUp` the task also makes what the first upscaler like
++    // `descriptor` needs.
++    static UpscalerSupportTask GetSupportTask(Device* device,
++                                              const UpscalerDescriptor& descriptor,
++                                              bool warmUp);
+ 
+     // No encoder may be open. The command buffer is left without an open encoder.
+     MaybeError Encode(CommandRecordingContext* commandContext, const UpscaleCmd* cmd);
+diff --git a/src/dawn/native/metal/UpscalerMTL.mm b/src/dawn/native/metal/UpscalerMTL.mm
+--- a/src/dawn/native/metal/UpscalerMTL.mm
++++ b/src/dawn/native/metal/UpscalerMTL.mm
+@@ -134,6 +134,119 @@ UpscalerSupportAnswer GetSupport(id<MTLDevice> device, const UpscalerDescriptor&
+     return answer;
+ }
+ 
++// The description of the scaler for `desc`, or null if this version of the OS has none.
++NSRef<NSObject> MakeScalerDescriptor(const Device* device, const UpscalerDescriptor& desc) {
++    if (desc.denoise) {
++        if (@available(macOS 26.0, iOS 26.0, *)) {
++            NSRef<MTLFXTemporalDenoisedScalerDescriptor> mtlDescRef =
++                AcquireNSRef([MTLFXTemporalDenoisedScalerDescriptor new]);
++            MTLFXTemporalDenoisedScalerDescriptor* mtlDesc = mtlDescRef.Get();
++            mtlDesc.colorTextureFormat = MetalPixelFormat(device, desc.colorFormat);
++            mtlDesc.depthTextureFormat = MetalPixelFormat(device, desc.depthFormat);
++            mtlDesc.motionTextureFormat = MetalPixelFormat(device, desc.motionFormat);
++            mtlDesc.outputTextureFormat = MetalPixelFormat(device, desc.outputFormat);
++            mtlDesc.diffuseAlbedoTextureFormat =
++                MetalPixelFormat(device, desc.diffuseAlbedoFormat);
++            mtlDesc.specularAlbedoTextureFormat =
++                MetalPixelFormat(device, desc.specularAlbedoFormat);
++            mtlDesc.normalTextureFormat = MetalPixelFormat(device, desc.normalRoughnessFormat);
++            mtlDesc.roughnessTextureFormat =
++                MetalPixelFormat(device, desc.normalRoughnessFormat);
++            if (desc.specularHitDistanceFormat != wgpu::TextureFormat::Undefined) {
++                mtlDesc.specularHitDistanceTextureEnabled = YES;
++                mtlDesc.specularHitDistanceTextureFormat =
++                    MetalPixelFormat(device, desc.specularHitDistanceFormat);
++            }
++            if (desc.reactiveMaskFormat != wgpu::TextureFormat::Undefined) {
++                mtlDesc.reactiveMaskTextureEnabled = YES;
++                mtlDesc.reactiveMaskTextureFormat =
++                    MetalPixelFormat(device, desc.reactiveMaskFormat);
++            }
++            mtlDesc.autoExposureEnabled = desc.autoExposure;
++            mtlDesc.inputWidth = desc.maxInputSize.width;
++            mtlDesc.inputHeight = desc.maxInputSize.height;
++            mtlDesc.outputWidth = desc.outputSize.width;
++            mtlDesc.outputHeight = desc.outputSize.height;
++            return NSRef<NSObject>(mtlDesc);
++        }
++    } else if (@available(macOS 14.4, iOS 17.4, *)) {
++        const bool isDynamic = desc.minInputSize.width != desc.maxInputSize.width ||
++                               desc.minInputSize.height != desc.maxInputSize.height;
++        NSRef<MTLFXTemporalScalerDescriptor> mtlDescRef =
++            AcquireNSRef([MTLFXTemporalScalerDescriptor new]);
++        MTLFXTemporalScalerDescriptor* mtlDesc = mtlDescRef.Get();
++        mtlDesc.colorTextureFormat = MetalPixelFormat(device, desc.colorFormat);
++        mtlDesc.depthTextureFormat = MetalPixelFormat(device, desc.depthFormat);
++        mtlDesc.motionTextureFormat = MetalPixelFormat(device, desc.motionFormat);
++        mtlDesc.outputTextureFormat = MetalPixelFormat(device, desc.outputFormat);
++        if (desc.reactiveMaskFormat != wgpu::TextureFormat::Undefined) {
++            mtlDesc.reactiveMaskTextureEnabled = YES;
++            mtlDesc.reactiveMaskTextureFormat =
++                MetalPixelFormat(device, desc.reactiveMaskFormat);
++        }
++        mtlDesc.autoExposureEnabled = desc.autoExposure;
++        mtlDesc.inputWidth = desc.maxInputSize.width;
++        mtlDesc.inputHeight = desc.maxInputSize.height;
++        mtlDesc.outputWidth = desc.outputSize.width;
++        mtlDesc.outputHeight = desc.outputSize.height;
++        // A third can be rounded down, as in 853 for 2560. MetalFX refuses more than 3
++        // times for a fixed size, but not for one that is within its largest one.
++        const float maxScale = GetScale(device->GetMTLDevice(), /*denoise=*/false,
++                                        /*minimum=*/false);
++        const bool isRoundedThird =
++            static_cast<float>(desc.maxInputSize.width) * maxScale <
++                static_cast<float>(desc.outputSize.width) ||
++            static_cast<float>(desc.maxInputSize.height) * maxScale <
++                static_cast<float>(desc.outputSize.height);
++        if (isDynamic || isRoundedThird) {
++            // The scales are output / input, so the smallest one is for the largest input.
++            auto Scale = [](uint32_t output, uint32_t input) {
++                return static_cast<float>(output) / static_cast<float>(input);
++            };
++            mtlDesc.inputContentPropertiesEnabled = YES;
++            mtlDesc.inputContentMinScale =
++                std::min(Scale(desc.outputSize.width, desc.maxInputSize.width),
++                         Scale(desc.outputSize.height, desc.maxInputSize.height));
++            mtlDesc.inputContentMaxScale =
++                std::max(Scale(desc.outputSize.width, desc.minInputSize.width),
++                         Scale(desc.outputSize.height, desc.minInputSize.height));
++            mtlDesc.inputContentMinScale = std::min(mtlDesc.inputContentMinScale, maxScale);
++            mtlDesc.inputContentMaxScale = std::min(mtlDesc.inputContentMaxScale, maxScale);
++        }
++        return NSRef<NSObject>(mtlDesc);
++    }
++    return nullptr;
++}
++
++// The first scaler of a kind and size on a computer takes one second, with `denoise` four: MetalFX
++// compiles its shaders. The system keeps them, for later scalers and later starts.
++NSPRef<id<NSObject>> MakeScaler(id<MTLDevice> device,
++                                NSObject* mtlDesc,
++                                MTLTextureUsage* outputUsage) {
++    if (@available(macOS 26.0, iOS 26.0, *)) {
++        if ([mtlDesc isKindOfClass:[MTLFXTemporalDenoisedScalerDescriptor class]]) {
++            id<MTLFXTemporalDenoisedScaler> scaler =
++                [static_cast<MTLFXTemporalDenoisedScalerDescriptor*>(mtlDesc)
++                    newTemporalDenoisedScalerWithDevice:device];
++            if (scaler != nil) {
++                *outputUsage = scaler.outputTextureUsage;
++            }
++            return AcquireNSPRef<id<NSObject>>(scaler);
++        }
++    }
++    if (@available(macOS 14.4, iOS 17.4, *)) {
++        if ([mtlDesc isKindOfClass:[MTLFXTemporalScalerDescriptor class]]) {
++            id<MTLFXTemporalScaler> scaler = [static_cast<MTLFXTemporalScalerDescriptor*>(mtlDesc)
++                newTemporalScalerWithDevice:device];
++            if (scaler != nil) {
++                *outputUsage = scaler.outputTextureUsage;
++            }
++            return AcquireNSPRef<id<NSObject>>(scaler);
++        }
++    }
++    return nullptr;
++}
++
+ // The part that is the same in the two kinds of scalers. They have no common protocol for it.
+ template <typename Scaler>
+ void SetCommonProperties(Scaler scaler, const UpscaleCmd* cmd, bool depthInverted) {
+@@ -183,10 +296,31 @@ bool Upscaler::SupportsTemporalDenoise(id<MTLDevice> device) {
+ }
+ 
+ // static
+-UpscalerSupportTask Upscaler::GetSupportTask(Device* device, const UpscalerDescriptor& descriptor) {
+-    return [mtlDevice = NSPRef<id<MTLDevice>>(device->GetMTLDevice()), descriptor] {
++UpscalerSupportTask Upscaler::GetSupportTask(Device* device,
++                                             const UpscalerDescriptor& descriptor,
++                                             bool warmUp) {
++    NSRef<NSObject> mtlDesc;
++    if (warmUp && !(descriptor.denoise && descriptor.minInputSize != descriptor.maxInputSize)) {
++        // A question may leave out sizes and formats. Then there is nothing to make yet.
++        MaybeValError validation = ValidateUpscalerDescriptor(device, &descriptor);
++        if (validation.IsError()) {
++            validation.AcquireError();
++        } else {
++            @autoreleasepool {
++                mtlDesc = MakeScalerDescriptor(device, descriptor);
++            }
++        }
++    }
++    return [mtlDevice = NSPRef<id<MTLDevice>>(device->GetMTLDevice()), descriptor, mtlDesc] {
+         @autoreleasepool {
+-            return GetSupport(mtlDevice.Get(), descriptor);
++            UpscalerSupportAnswer answer = GetSupport(mtlDevice.Get(), descriptor);
++            if (mtlDesc != nullptr && answer.support.kind != wgpu::UpscalerKind::Undefined) {
++                // Made only to be dropped. Upscaler::Create() then finds the shaders compiled and
++                // takes 15 ms on the device's thread. Whether it works is seen there.
++                MTLTextureUsage usage = 0;
++                MakeScaler(mtlDevice.Get(), mtlDesc.Get(), &usage);
++            }
++            return answer;
+         }
+     };
+ }
+@@ -210,100 +344,11 @@ MaybeUnknownError Upscaler::Initialize() {
+     @autoreleasepool {
+         const UpscalerSupportAnswer answer = GetSupport(device->GetMTLDevice(), desc);
+         DAWN_INVALID_IF(answer.support.kind == wgpu::UpscalerKind::Undefined, "%s", answer.message);
+-        if (desc.denoise) {
+-            DAWN_INVALID_IF(isDynamic,
+-                            "minInputSize is not equal to maxInputSize, which the Metal backend "
+-                            "doesn't support with denoise.");
+-            if (@available(macOS 26.0, iOS 26.0, *)) {
+-                NSRef<MTLFXTemporalDenoisedScalerDescriptor> mtlDescRef =
+-                    AcquireNSRef([MTLFXTemporalDenoisedScalerDescriptor new]);
+-                MTLFXTemporalDenoisedScalerDescriptor* mtlDesc = mtlDescRef.Get();
+-                mtlDesc.colorTextureFormat = MetalPixelFormat(device, desc.colorFormat);
+-                mtlDesc.depthTextureFormat = MetalPixelFormat(device, desc.depthFormat);
+-                mtlDesc.motionTextureFormat = MetalPixelFormat(device, desc.motionFormat);
+-                mtlDesc.outputTextureFormat = MetalPixelFormat(device, desc.outputFormat);
+-                mtlDesc.diffuseAlbedoTextureFormat =
+-                    MetalPixelFormat(device, desc.diffuseAlbedoFormat);
+-                mtlDesc.specularAlbedoTextureFormat =
+-                    MetalPixelFormat(device, desc.specularAlbedoFormat);
+-                mtlDesc.normalTextureFormat = MetalPixelFormat(device, desc.normalRoughnessFormat);
+-                mtlDesc.roughnessTextureFormat =
+-                    MetalPixelFormat(device, desc.normalRoughnessFormat);
+-                if (desc.specularHitDistanceFormat != wgpu::TextureFormat::Undefined) {
+-                    mtlDesc.specularHitDistanceTextureEnabled = YES;
+-                    mtlDesc.specularHitDistanceTextureFormat =
+-                        MetalPixelFormat(device, desc.specularHitDistanceFormat);
+-                }
+-                if (desc.reactiveMaskFormat != wgpu::TextureFormat::Undefined) {
+-                    mtlDesc.reactiveMaskTextureEnabled = YES;
+-                    mtlDesc.reactiveMaskTextureFormat =
+-                        MetalPixelFormat(device, desc.reactiveMaskFormat);
+-                }
+-                mtlDesc.autoExposureEnabled = desc.autoExposure;
+-                mtlDesc.inputWidth = desc.maxInputSize.width;
+-                mtlDesc.inputHeight = desc.maxInputSize.height;
+-                mtlDesc.outputWidth = desc.outputSize.width;
+-                mtlDesc.outputHeight = desc.outputSize.height;
+-
+-                id<MTLFXTemporalDenoisedScaler> scaler =
+-                    [mtlDesc newTemporalDenoisedScalerWithDevice:device->GetMTLDevice()];
+-                if (scaler != nil) {
+-                    mOutputUsage = scaler.outputTextureUsage;
+-                }
+-                mScaler = AcquireNSPRef<id<NSObject>>(scaler);
+-            }
+-        } else {
+-            if (@available(macOS 14.4, iOS 17.4, *)) {
+-                NSRef<MTLFXTemporalScalerDescriptor> mtlDescRef =
+-                    AcquireNSRef([MTLFXTemporalScalerDescriptor new]);
+-                MTLFXTemporalScalerDescriptor* mtlDesc = mtlDescRef.Get();
+-                mtlDesc.colorTextureFormat = MetalPixelFormat(device, desc.colorFormat);
+-                mtlDesc.depthTextureFormat = MetalPixelFormat(device, desc.depthFormat);
+-                mtlDesc.motionTextureFormat = MetalPixelFormat(device, desc.motionFormat);
+-                mtlDesc.outputTextureFormat = MetalPixelFormat(device, desc.outputFormat);
+-                if (desc.reactiveMaskFormat != wgpu::TextureFormat::Undefined) {
+-                    mtlDesc.reactiveMaskTextureEnabled = YES;
+-                    mtlDesc.reactiveMaskTextureFormat =
+-                        MetalPixelFormat(device, desc.reactiveMaskFormat);
+-                }
+-                mtlDesc.autoExposureEnabled = desc.autoExposure;
+-                mtlDesc.inputWidth = desc.maxInputSize.width;
+-                mtlDesc.inputHeight = desc.maxInputSize.height;
+-                mtlDesc.outputWidth = desc.outputSize.width;
+-                mtlDesc.outputHeight = desc.outputSize.height;
+-                // A third can be rounded down, as in 853 for 2560. MetalFX refuses more than 3
+-                // times for a fixed size, but not for one that is within its largest one.
+-                const float maxScale = GetScale(device->GetMTLDevice(), /*denoise=*/false,
+-                                                /*minimum=*/false);
+-                const bool isRoundedThird =
+-                    static_cast<float>(desc.maxInputSize.width) * maxScale <
+-                        static_cast<float>(desc.outputSize.width) ||
+-                    static_cast<float>(desc.maxInputSize.height) * maxScale <
+-                        static_cast<float>(desc.outputSize.height);
+-                if (isDynamic || isRoundedThird) {
+-                    // The scales are output / input, so the smallest one is for the largest input.
+-                    auto Scale = [](uint32_t output, uint32_t input) {
+-                        return static_cast<float>(output) / static_cast<float>(input);
+-                    };
+-                    mtlDesc.inputContentPropertiesEnabled = YES;
+-                    mtlDesc.inputContentMinScale =
+-                        std::min(Scale(desc.outputSize.width, desc.maxInputSize.width),
+-                                 Scale(desc.outputSize.height, desc.maxInputSize.height));
+-                    mtlDesc.inputContentMaxScale =
+-                        std::max(Scale(desc.outputSize.width, desc.minInputSize.width),
+-                                 Scale(desc.outputSize.height, desc.minInputSize.height));
+-                    mtlDesc.inputContentMinScale = std::min(mtlDesc.inputContentMinScale, maxScale);
+-                    mtlDesc.inputContentMaxScale = std::min(mtlDesc.inputContentMaxScale, maxScale);
+-                }
+-
+-                id<MTLFXTemporalScaler> scaler =
+-                    [mtlDesc newTemporalScalerWithDevice:device->GetMTLDevice()];
+-                if (scaler != nil) {
+-                    mOutputUsage = scaler.outputTextureUsage;
+-                }
+-                mScaler = AcquireNSPRef<id<NSObject>>(scaler);
+-            }
+-        }
++        DAWN_INVALID_IF(desc.denoise && isDynamic,
++                        "minInputSize is not equal to maxInputSize, which the Metal backend "
++                        "doesn't support with denoise.");
++        const NSRef<NSObject> mtlDesc = MakeScalerDescriptor(device, desc);
++        mScaler = MakeScaler(device->GetMTLDevice(), mtlDesc.Get(), &mOutputUsage);
+     }
+ 
+     // MetalFX doesn't say why it failed. The frontend checked what is known to be refused, so what

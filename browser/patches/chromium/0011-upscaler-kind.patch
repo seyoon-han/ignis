@@ -1,0 +1,91 @@
+diff --git a/third_party/blink/renderer/bindings/generated_in_modules.gni b/third_party/blink/renderer/bindings/generated_in_modules.gni
+index 271801884c..bb9a008180 100644
+--- a/third_party/blink/renderer/bindings/generated_in_modules.gni
++++ b/third_party/blink/renderer/bindings/generated_in_modules.gni
+@@ -1684,6 +1684,8 @@ generated_enumeration_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_mode.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_quality.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_quality.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_kind.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_kind.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_vertex_format.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_vertex_format.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_gpu_vertex_step_mode.cc",
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc
+index a3dd572323..7443cf7305 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.cc
+@@ -443,4 +443,20 @@ V8GPUUpscaleEffectiveMode GPUUpscaler::effectiveMode() const {
+   return effective_mode_;
+ }
+ 
++std::optional<V8GPUUpscalerKind> GPUUpscaler::kind() const {
++  // The answer of the GPU process came before those of the error scopes, so it
++  // is there when the page gets this object.
++  switch (GetHandle().GetKind()) {
++    case wgpu::UpscalerKind::Learned:
++      return V8GPUUpscalerKind(V8GPUUpscalerKind::Enum::kLearned);
++    case wgpu::UpscalerKind::Temporal:
++      return V8GPUUpscalerKind(V8GPUUpscalerKind::Enum::kTemporal);
++    case wgpu::UpscalerKind::Spatial:
++      return V8GPUUpscalerKind(V8GPUUpscalerKind::Enum::kSpatial);
++    case wgpu::UpscalerKind::Undefined:
++      return std::nullopt;
++  }
++  NOTREACHED();
++}
++
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h
+index 23cb742f01..c33d632a73 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h
++++ b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.h
+@@ -3,8 +3,11 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_UPSCALER_H_
+ #define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_GPU_UPSCALER_H_
+ 
++#include <optional>
++
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscale_effective_mode.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_upscaler_kind.h"
+ #include "third_party/blink/renderer/modules/webgpu/dawn_object.h"
+ 
+ namespace blink {
+@@ -58,6 +61,7 @@ class GPUUpscaler : public DawnObject<wgpu::Upscaler> {
+   void destroy();
+   GPUExtent3DDict* recommendedInputSize() const;
+   V8GPUUpscaleEffectiveMode effectiveMode() const;
++  std::optional<V8GPUUpscalerKind> kind() const;
+   // }}} End of WebIDL binding implementation.
+ 
+  private:
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl
+index f1abd40d2c..4738140905 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl
++++ b/third_party/blink/renderer/modules/webgpu/gpu_upscaler.idl
+@@ -16,6 +16,16 @@ enum GPUUpscaleEffectiveMode {
+     "analytical",
+ };
+ 
++// How the pictures are made on this computer. Single frames can be simpler.
++enum GPUUpscalerKind {
++    // By a neural network of the vendor of the graphics card.
++    "learned",
++    // By a filter with a history.
++    "temporal",
++    // From one frame alone.
++    "spatial",
++};
++
+ enum GPUUpscaleQuality {
+     "auto",
+     "native-aa",
+@@ -115,5 +125,7 @@ dictionary GPUUpscaleInputs {
+     GPUExtent3DDict recommendedInputSize();
+ 
+     readonly attribute GPUUpscaleEffectiveMode effectiveMode;
++    // Null after the device was lost during the creation.
++    readonly attribute GPUUpscalerKind? kind;
+ };
+ GPUUpscaler includes GPUObjectBase;

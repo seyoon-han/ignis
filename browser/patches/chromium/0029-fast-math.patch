@@ -1,0 +1,52 @@
+diff --git a/gpu/command_buffer/service/webgpu_decoder_impl.cc b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+index 59f4620f51c72ea555f247c42302d4416ae9af87..fc87465783d9627dde7b94ab367a2b75203ac1bd 100644
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -1331,9 +1331,14 @@ bool WebGPUDecoderImpl::IsFeatureExposed(wgpu::FeatureName feature) const {
+     case wgpu::FeatureName::AdapterPropertiesD3D:
+     case wgpu::FeatureName::AdapterPropertiesVk:
+     case wgpu::FeatureName::AdapterPropertiesMemoryHeaps:
+-    case wgpu::FeatureName::ShaderModuleCompilationOptions:
+       return safety_level() == webgpu::SafetyLevel::kUnsafe ||
+              safety_level() == webgpu::SafetyLevel::kSafeExperimental;
++    // Ignis: a game may say strictMath: false for its shaders. On Windows that is
++    // faster. It is not the default: `ceil(1.0 * 255.0)` can then be 256, and
++    // shaders of real engines count on 255.
++    case wgpu::FeatureName::ShaderModuleCompilationOptions:
++      return game_tier_ || safety_level() == webgpu::SafetyLevel::kUnsafe ||
++             safety_level() == webgpu::SafetyLevel::kSafeExperimental;
+     case wgpu::FeatureName::CoreFeaturesAndLimits:
+     case wgpu::FeatureName::DepthClipControl:
+     case wgpu::FeatureName::Depth32FloatStencil8:
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+index 5d35a355c7743111841128548855e86338bbd7c2..a64490996b3a7de9c6033c8d35df8efabdeda05a 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -265,11 +265,10 @@ ScriptPromise<GPUDevice> GPUAdapter::requestDevice(
+   // Use a set to prevent duplicate features.
+   HashSet<wgpu::FeatureName> required_features_set;
+   // The ShaderModuleCompilationOptions feature is required only if the adapter
+-  // has the ShaderModuleCompilationOptions feature and the user has enabled the
+-  // WebGPUDeveloperFeatures flag. It is needed to control
+-  // strict math during shader module compilation.
+-  if (RuntimeEnabledFeatures::WebGPUDeveloperFeaturesEnabled() &&
+-      GetHandle().HasFeature(
++  // has the ShaderModuleCompilationOptions feature. It is needed to control
++  // strict math during shader module compilation. Ignis: the GPU process shows
++  // this feature only to games and with the developer switches of WebGPU.
++  if (GetHandle().HasFeature(
+           wgpu::FeatureName::ShaderModuleCompilationOptions)) {
+     required_features_set.insert(
+         wgpu::FeatureName::ShaderModuleCompilationOptions);
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_shader_module_descriptor.idl b/third_party/blink/renderer/modules/webgpu/gpu_shader_module_descriptor.idl
+index 48ea422fc6bceea176ed26ffde0c69d98616d866..c142760a6d854ad36ae84dc7f18e6af4c84e43dc 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_shader_module_descriptor.idl
++++ b/third_party/blink/renderer/modules/webgpu/gpu_shader_module_descriptor.idl
+@@ -7,5 +7,6 @@
+ dictionary GPUShaderModuleDescriptor : GPUObjectDescriptorBase {
+     required USVString code;
+     sequence<GPUShaderModuleCompilationHint> compilationHints = [];
+-    [RuntimeEnabled=WebGPUDeveloperFeatures] boolean strictMath;
++    // Ignis: for games too. Without the device feature it has no effect.
++    boolean strictMath;
+ };

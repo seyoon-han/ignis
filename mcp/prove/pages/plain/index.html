@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>Plain page</title>
+<style>body{font:14px sans-serif;margin:10px}.box{display:inline-block;width:90px;height:50px;border:1px solid;margin:4px;user-select:none}#far{margin-top:1800px}</style>
+<h1>A page to try things on</h1>
+<nav aria-label="Pages"><a href="next.html">Next page</a> <a href="/file/notes.txt" download>Get notes</a> <a href="/away/notes.txt" download>Get moved notes</a></nav>
+<form onsubmit="event.preventDefault();out.textContent='sent '+n.value+' '+c.value+' '+k.checked"><label>Name <input id="n"></label> <label>Colour <select id="c"><option>Red</option><option>Green</option></select></label> <label><input id="k" type="checkbox"> Keep</label> <button>Send</button></form>
+<p id="out" role="status">nothing yet</p>
+<label>Photo <input id="f" type="file"></label> <button onclick="f.click()">Choose a photo</button> <span id="got"></span>
+<div><div class="box" id="a" draggable="true" role="button" tabindex="0" aria-label="card">card</div><div class="box" id="b" role="button" tabindex="0" aria-label="tray">tray</div><input id="s" type="range" min="0" max="100" value="0" aria-label="volume"></div>
+<button id="late" onclick="setTimeout(()=>out.textContent='the late text',400)">Later</button> <button ondblclick="out.textContent='double'">Twice</button>
+<button id="keys" onkeydown="out.textContent+=' '+event.code+(event.ctrlKey?'^':'')">Key field</button>
+<p id="far">The far end</p>
+<script>
+b.ondragover = e => e.preventDefault(); b.ondrop = e => { e.preventDefault(); out.textContent = 'dropped ' + e.dataTransfer.getData('text'); };
+a.ondragstart = e => e.dataTransfer.setData('text', 'the card');
+f.onchange = async () => { got.textContent = f.files[0].name + ': ' + (await f.files[0].text()).trim(); };
+s.oninput = () => { out.textContent = 'volume ' + (s.value > 40 ? 'high' : 'low'); };
+console.log('hello from the page', { a: 1 }); console.error('a made-up error'); fetch('/missing.json');
+document.cookie = 'who=' + (document.cookie.match(/who=(\w+)/)?.[1] ?? Math.random().toString(36).slice(2, 8));
+</script>

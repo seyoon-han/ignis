@@ -1,0 +1,1307 @@
+diff --git a/include/dawn/native/D3D12Backend.h b/include/dawn/native/D3D12Backend.h
+index a58ea8a056303a673612928251560eb2f9a23e6f..1e7a1921105bc768ba49b9b40ec1d7555c7b5a37 100644
+--- a/include/dawn/native/D3D12Backend.h
++++ b/include/dawn/native/D3D12Backend.h
+@@ -79,15 +79,18 @@ DAWN_NATIVE_EXPORT uint64_t SetExternalMemoryReservation(WGPUDevice device,
+                                                          uint64_t requestedReservationSize,
+                                                          MemorySegment memorySegment);
+ 
+-// Loads NVIDIA's upscalers (nvngx_dlss.dll and nvngx_dlssd.dll) for wgpu::Upscaler. The host has to
+-// do this before its sandbox stops the process from loading libraries, and before the adapters are
+-// enumerated because the features of an adapter depend on it. `installDir` is an absolute path that
+-// only trusted code can write to. NGX puts its logs in `dataDir`, or `installDir` if it is null.
+-// Upscalers can be learned ones as long as the result is alive. It is null if there is no library.
++// Loads the upscalers of the GPU vendors for wgpu::Upscaler: NVIDIA's (nvngx_dlss.dll and
++// nvngx_dlssd.dll), and AMD's (amd_fidelityfx_upscaler_dx12.dll), which is for all GPUs. The ones that
++// are missing are not used. The host has to do this before its sandbox stops the process from loading
++// libraries, and before the adapters are enumerated because the features of an adapter depend on it.
++// `installDir` is an absolute path that only trusted code can write to. NGX puts its logs in
++// `dataDir`, or `installDir` if it is null. Without `hasNvidiaGPU` NVIDIA's are not loaded. Upscalers
++// can use the libraries as long as the result is alive. It is null if there is no library.
+ class UpscaleLibraries;
+ using UpscalePreload = std::shared_ptr<UpscaleLibraries>;
+ DAWN_NATIVE_EXPORT UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir,
+-                                                          const wchar_t* dataDir = nullptr);
++                                                          const wchar_t* dataDir = nullptr,
++                                                          bool hasNvidiaGPU = true);
+ 
+ // May be chained on SharedBufferMemoryDescriptor
+ struct DAWN_NATIVE_EXPORT SharedBufferMemoryD3D12ResourceDescriptor : wgpu::ChainedStruct {
+diff --git a/scripts/dawn_features.gni b/scripts/dawn_features.gni
+index 78d98842361f38f4e904e23b9a66f51ef72e84ab..99fe62a34568734d37a95de8b2cbc443b24b62d7 100644
+--- a/scripts/dawn_features.gni
++++ b/scripts/dawn_features.gni
+@@ -139,6 +139,11 @@ declare_args() {
+   # D3D12 backend. Empty: upscaling uses the built-in filter only.
+   dawn_upscale_ngx_dir = ""
+ 
++  # The Kits/FidelityFX folder of AMD's FidelityFX SDK (api/ and upscalers/) for
++  # FSR in the D3D12 backend, on all GPUs that DLSS doesn't support. Empty: they
++  # use the built-in filter.
++  dawn_upscale_ffx_dir = ""
++
+   # Enables the compilation of Dawn's Metal backend
+   dawn_enable_metal = is_mac || is_ios
+ 
+diff --git a/src/dawn/native/BUILD.gn b/src/dawn/native/BUILD.gn
+index 51b3ff948bfb96ce17ddf42534bd99d15f46618b..951a1181cc11066c57cb434426d075fd80649f2d 100644
+--- a/src/dawn/native/BUILD.gn
++++ b/src/dawn/native/BUILD.gn
+@@ -606,6 +606,15 @@ source_set("sources") {
+       defines += [ "DAWN_USE_BUILT_DXC" ]
+     }
+     libs += [ "dxguid.lib" ]
++    if (dawn_upscale_ffx_dir != "") {
++      # Only the headers: the library is loaded by PreloadUpscaleLibraries().
++      defines += [ "DAWN_UPSCALE_FFX" ]
++      if (is_clang) {
++        cflags += [ "-imsvc" + rebase_path(dawn_upscale_ffx_dir, root_build_dir) ]
++      } else {
++        include_dirs += [ dawn_upscale_ffx_dir ]
++      }
++    }
+     if (dawn_upscale_ngx_dir != "") {
+       defines += [ "DAWN_UPSCALE_NGX" ]
+ 
+@@ -704,6 +713,10 @@ source_set("sources") {
+       "d3d12/TextureCopySplitter.h",
+       "d3d12/TextureD3D12.cpp",
+       "d3d12/TextureD3D12.h",
++      "d3d12/UpscaleFSRD3D12.cpp",
++      "d3d12/UpscaleFSRD3D12.h",
++      "d3d12/UpscaleLibrariesD3D12.cpp",
++      "d3d12/UpscaleLibrariesD3D12.h",
+       "d3d12/UpscaleNGXD3D12.cpp",
+       "d3d12/UpscaleNGXD3D12.h",
+       "d3d12/UpscalerD3D12.cpp",
+diff --git a/src/dawn/native/CMakeLists.txt b/src/dawn/native/CMakeLists.txt
+index 41df6c11ef51ba70e420f24f869a4764a8c4ae28..b22784a878394d3c09d3c4ff91b1870569278b59 100644
+--- a/src/dawn/native/CMakeLists.txt
++++ b/src/dawn/native/CMakeLists.txt
+@@ -476,6 +476,8 @@ if (DAWN_ENABLE_D3D12)
+         "d3d12/SwapChainD3D12.h"
+         "d3d12/TextureCopySplitter.h"
+         "d3d12/TextureD3D12.h"
++        "d3d12/UpscaleFSRD3D12.h"
++        "d3d12/UpscaleLibrariesD3D12.h"
+         "d3d12/UpscaleNGXD3D12.h"
+         "d3d12/UpscalerD3D12.h"
+         "d3d12/UtilsD3D12.h"
+@@ -520,6 +522,8 @@ if (DAWN_ENABLE_D3D12)
+         "d3d12/SwapChainD3D12.cpp"
+         "d3d12/TextureCopySplitter.cpp"
+         "d3d12/TextureD3D12.cpp"
++        "d3d12/UpscaleFSRD3D12.cpp"
++        "d3d12/UpscaleLibrariesD3D12.cpp"
+         "d3d12/UpscaleNGXD3D12.cpp"
+         "d3d12/UpscalerD3D12.cpp"
+         "d3d12/UtilsD3D12.cpp"
+@@ -1017,6 +1021,11 @@ if (DAWN_ENABLE_D3D12)
+         set(DAWN_UPSCALE_NGX_LIBRARY "${DAWN_UPSCALE_NGX_DIR}/nvsdk_ngx_d.lib" CACHE FILEPATH "NGX library built with the matching MSVC runtime")
+         target_link_libraries(dawn_native PRIVATE "${DAWN_UPSCALE_NGX_LIBRARY}" shlwapi)
+     endif()
++    set(DAWN_UPSCALE_FFX_DIR "" CACHE PATH "Optional Kits/FidelityFX directory of AMD's FidelityFX SDK, for FSR")
++    if (DAWN_UPSCALE_FFX_DIR)
++        target_compile_definitions(dawn_native_objects PRIVATE DAWN_UPSCALE_FFX)
++        target_include_directories(dawn_native_objects SYSTEM PRIVATE "${DAWN_UPSCALE_FFX_DIR}")
++    endif()
+     if (DAWN_USE_BUILT_DXC)
+         target_compile_definitions(dawn_native PRIVATE "DAWN_USE_BUILT_DXC")
+         target_compile_definitions(dawn_native_objects PRIVATE "DAWN_USE_BUILT_DXC")
+diff --git a/src/dawn/native/Toggles.cpp b/src/dawn/native/Toggles.cpp
+index 85483ddfcf3ec6cb92c724ee1f72221a6fbb2654..1312342f30147a8ec0bf32070092664e7319473b 100644
+--- a/src/dawn/native/Toggles.cpp
++++ b/src/dawn/native/Toggles.cpp
+@@ -312,6 +312,11 @@ static constexpr ToggleEnumAndInfoList kToggleNameAndInfoList = {{
+       "Make all upscalers use the built-in filter instead of the upscaler of the GPU vendor. This "
+       "toggle is for testing and to compare.",
+       "https://github.com/gpuweb/gpuweb/issues/11088", ToggleStage::Device}},
++    {Toggle::D3D12DisableDLSS,
++     {"d3d12_disable_dlss",
++      "Upscale on NVIDIA GPUs with the library that is used on all other ones, and don't offer the "
++      "denoiser. This toggle is for testing and to compare.",
++      "https://github.com/gpuweb/gpuweb/issues/11088", ToggleStage::Adapter}},
+     {Toggle::D3D12AllocateExtraMemoryFor2DArrayColorTexture,
+      {"d3d12_allocate_extra_memory_for_2d_array_color_texture",
+       "Memory allocation for 2D array color texture may be smaller than it should be on D3D12 on "
+diff --git a/src/dawn/native/Toggles.h b/src/dawn/native/Toggles.h
+index f265108c4d57b556d7ff6e5d4a5fa9e6df1102f3..3b8f3112045a6129f0f698e3046ce6e74c1a74a3 100644
+--- a/src/dawn/native/Toggles.h
++++ b/src/dawn/native/Toggles.h
+@@ -94,6 +94,7 @@ enum class Toggle {
+     D3D12DontSetClearValueOnDepthTextureCreation,
+     D3D12AlwaysUseTypelessFormatsForCastableTexture,
+     D3D12DisableVendorUpscalers,
++    D3D12DisableDLSS,
+     D3D12AllocateExtraMemoryFor2DArrayColorTexture,
+     D3D12UseTempBufferInDepthStencilTextureAndBufferCopyWithNonZeroBufferOffset,
+     D3D12UseTempBufferInTextureToTextureCopyBetweenDifferentDimensions,
+diff --git a/src/dawn/native/d3d12/DeviceD3D12.cpp b/src/dawn/native/d3d12/DeviceD3D12.cpp
+index ba3700cf1281470ab4f397f25cbcdd7a52b837c8..33e1199559b7057144ae41502625c225cff5fa59 100644
+--- a/src/dawn/native/d3d12/DeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/DeviceD3D12.cpp
+@@ -66,6 +66,7 @@
+ #include "src/dawn/native/d3d12/SharedTextureMemoryD3D12.h"
+ #include "src/dawn/native/d3d12/StagingDescriptorAllocatorD3D12.h"
+ #include "src/dawn/native/d3d12/SwapChainD3D12.h"
++#include "src/dawn/native/d3d12/UpscaleFSRD3D12.h"
+ #include "src/dawn/native/d3d12/UpscaleNGXD3D12.h"
+ #include "src/dawn/native/d3d12/UpscalerD3D12.h"
+ #include "src/dawn/native/d3d12/UtilsD3D12.h"
+@@ -221,17 +222,23 @@ MaybeError Device::Initialize(const UnpackedPtr<DeviceDescriptor>& descriptor) {
+ 
+     SetLabelImpl();
+ 
+-    // Starting NGX takes seconds. Do it now on another thread, so that the first upscaler has less
+-    // to wait for.
++    // Starting NGX takes seconds, and FSR one second. Do it now on another thread, so that the first
++    // upscaler has less to wait for.
+     if (HasFeature(Feature::TemporalUpscale) &&
+         !IsToggleEnabled(Toggle::D3D12DisableVendorUpscalers)) {
+         PhysicalDevice* physicalDevice = ToBackend(GetPhysicalDevice());
+-        const NGXSupport support = physicalDevice->GetNGXSupport();
++        const NGXSupport support = IsToggleEnabled(Toggle::D3D12DisableDLSS)
++                                       ? NGXSupport{}
++                                       : physicalDevice->GetNGXSupport();
++        // The device waits for its tasks before it drops the physical device.
+         if (support.upscale || support.denoise) {
+-            // The device waits for its tasks before it drops the physical device.
+             GetAsyncTaskManager()->PostTask<AsyncTask>(
+                 [physicalDevice] { physicalDevice->GetOrStartNGXRuntime(); });
+         }
++        if (!support.upscale && HasFSR(physicalDevice)) {
++            GetAsyncTaskManager()->PostTask<AsyncTask>(
++                [physicalDevice] { WarmUpFSR(physicalDevice); });
++        }
+     }
+ 
+     return {};
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+index c6c9932e9aa5fbc768180d0d30c36593fba857c4..6212fd7552e6d673cdf91d8925f77db9ea804230 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+@@ -572,7 +572,7 @@ FeatureValidationResult PhysicalDevice::ValidateFeatureSupportedWithTogglesImpl(
+         }
+         // Not reached without the toggle AllowUnsafeAPIs, see InitializeSupportedFeaturesImpl.
+         case wgpu::FeatureName::TemporalDenoise:
+-            if (!GetNGXSupport().denoise) {
++            if (toggles.IsEnabled(Toggle::D3D12DisableDLSS) || !GetNGXSupport().denoise) {
+                 return FeatureValidationResult(
+                     absl::StrFormat("There is no denoiser for feature %s.", feature));
+             }
+diff --git a/src/dawn/native/d3d12/UpscaleFSRD3D12.cpp b/src/dawn/native/d3d12/UpscaleFSRD3D12.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cd92dc91aee2ef53bc20d179c8d5d0861d7a3de
+--- /dev/null
++++ b/src/dawn/native/d3d12/UpscaleFSRD3D12.cpp
+@@ -0,0 +1,487 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "src/dawn/native/d3d12/UpscaleFSRD3D12.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <deque>
++#include <mutex>
++#include <utility>
++
++#include "absl/base/no_destructor.h"
++#include "absl/container/flat_hash_set.h"
++#include "src/dawn/native/Commands.h"
++#include "src/dawn/native/d3d12/CommandRecordingContext.h"
++#include "src/dawn/native/d3d12/DeviceD3D12.h"
++#include "src/dawn/native/d3d12/PhysicalDeviceD3D12.h"
++#include "src/dawn/native/d3d12/QueueD3D12.h"
++#include "src/dawn/native/d3d12/UpscaleLibrariesD3D12.h"
++#include "src/utils/log.h"
++
++#if defined(DAWN_UPSCALE_FFX)
++#include "api/include/dx12/ffx_api_dx12.h"
++#include "api/include/ffx_api.h"
++#include "upscalers/include/ffx_upscale.h"
++#endif
++
++namespace dawn::native::d3d12 {
++
++#if defined(DAWN_UPSCALE_FFX)
++
++namespace {
++
++// Each context takes hundreds of megabytes at 4K that no WebGPU limit accounts for. More upscalers
++// than this at the same time get the built-in filter.
++constexpr uint32_t kMaxLiveContexts = 16;
++
++// The memory of a context grows with the size of the output.
++constexpr uint32_t kMaxOutputDimension = 8192;
++
++// A context has ring buffers for the descriptors and constants of 4 frames of 200 passes and
++// doesn't check that the GPU is done with them. A dispatch has less than 50 passes, so this many
++// can be unfinished. It must be larger than kMaxUpscalesPerSubmit, because only submitted ones can
++// be waited for.
++constexpr size_t kMaxUnfinishedDispatches = 16;
++static_assert(kMaxUnfinishedDispatches > kMaxUpscalesPerSubmit);
++
++struct GlobalState {
++    // Contexts of different devices share state in the library. Protects all calls to it and the
++    // members below. Always the last mutex to be taken.
++    std::mutex mutex;
++    uint32_t liveContexts = 0;
++    // The library threw an exception, see Call().
++    bool isBroken = false;
++    // LUIDs of the adapters.
++    absl::flat_hash_set<uint64_t> warmedUp;
++};
++
++GlobalState& GetGlobalState() {
++    static absl::NoDestructor<GlobalState> sState;
++    return *sState;
++}
++
++struct FSRFunctions {
++    PfnFfxCreateContext createContext = nullptr;
++    PfnFfxDestroyContext destroyContext = nullptr;
++    PfnFfxQuery query = nullptr;
++    PfnFfxDispatch dispatch = nullptr;
++};
++
++template <typename T>
++bool GetFunction(HMODULE library, const char* name, T* function) {
++    *function = reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(library, name)));
++    return *function != nullptr;
++}
++
++bool GetFunctions(const UpscaleLibraries& libraries, FSRFunctions* functions) {
++    return GetFunction(libraries.fsr, "ffxCreateContext", &functions->createContext) &&
++           GetFunction(libraries.fsr, "ffxDestroyContext", &functions->destroyContext) &&
++           GetFunction(libraries.fsr, "ffxQuery", &functions->query) &&
++           GetFunction(libraries.fsr, "ffxDispatch", &functions->dispatch);
++}
++
++// The library throws a C++ exception when D3D12 refuses something, for example because there is no
++// memory left. This code is built without exceptions, so it would end the process. Other kinds of
++// exceptions are crashes and stay that. Needs a function without destructors.
++template <typename Function, typename... Args>
++bool CallAndCatch(ffxReturnCode_t* result, Function function, Args... args) {
++    constexpr DWORD kCppException = 0xE06D7363;
++    __try {
++        *result = function(args...);
++    } __except (GetExceptionCode() == kCppException ? EXCEPTION_EXECUTE_HANDLER
++                                                    : EXCEPTION_CONTINUE_SEARCH) {
++        return false;
++    }
++    return true;
++}
++
++// Calls a function of the library. The mutex must be held. After an exception, whatever the call
++// had made is leaked, so the library isn't used any more.
++template <typename Function, typename... Args>
++ffxReturnCode_t Call(const char* what, Function function, Args... args) {
++    GlobalState& state = GetGlobalState();
++    if (state.isBroken) {
++        return FFX_API_RETURN_ERROR;
++    }
++    ffxReturnCode_t result = FFX_API_RETURN_OK;
++    if (!CallAndCatch(&result, function, args...)) {
++        state.isBroken = true;
++        dawn::WarningLog() << "FSR failed to " << what
++                           << " with an exception, using the built-in filter from now on.";
++        return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
++    }
++    if (result != FFX_API_RETURN_OK) {
++        dawn::WarningLog() << "FSR could not " << what << " (" << result
++                           << "), using the built-in filter.";
++    }
++    return result;
++}
++
++FfxApiDimensions2D ToFFX(const Extent2D& size) {
++    return {size.width, size.height};
++}
++
++uint32_t GetContextFlags(const UpscalerDescriptor& desc) {
++    uint32_t flags = 0;
++    if (desc.hdr) {
++        flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
++    } else {
++        // Like DLSS, which expects tone mapped colors when they are not HDR.
++        flags |= FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
++    }
++    if (desc.depthInverted) {
++        flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
++    }
++    if (desc.autoExposure) {
++        flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
++    }
++    if (desc.minInputSize.width != desc.maxInputSize.width ||
++        desc.minInputSize.height != desc.maxInputSize.height) {
++        flags |= FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
++    }
++    return flags;
++}
++
++// Whether a context fits in what the process may use now. Failed allocations of the library are
++// expensive, see Call().
++bool HasMemoryFor(const FSRFunctions& functions,
++                  IDXGIAdapter3* adapter,
++                  ID3D12Device* d3d12Device,
++                  const UpscalerDescriptor& desc) {
++    FfxApiEffectMemoryUsage usage = {};
++    ffxQueryDescUpscaleGetGPUMemoryUsageV2 query = {};
++    query.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2;
++    query.device = d3d12Device;
++    query.maxRenderSize = ToFFX(desc.maxInputSize);
++    query.maxUpscaleSize = ToFFX(desc.outputSize);
++    query.flags = GetContextFlags(desc);
++    query.gpuMemoryUsageUpscaler = &usage;
++    if (Call("tell how much memory it needs", functions.query, static_cast<ffxContext*>(nullptr),
++             &query.header) != FFX_API_RETURN_OK) {
++        return false;
++    }
++
++    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
++    if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
++        return false;
++    }
++    // It takes more than it says, for descriptors, constants and uploads: 15 MB for a tiny output,
++    // 83 MB for 8192 x 4320.
++    constexpr uint64_t kOverhead = 64 * 1024 * 1024;
++    const uint64_t needed = usage.totalUsageInBytes + usage.totalUsageInBytes / 8 + kOverhead;
++    return info.CurrentUsage + needed <= info.Budget;
++}
++
++// A context of the library as a COM object, for Device::ReferenceUntilUnused.
++class FSRContext final : public UpscaleObject {
++  public:
++    static ComPtr<FSRContext> Create(const PhysicalDevice* physicalDevice,
++                                     const UpscalerDescriptor& desc) {
++        UpscalePreload libraries = GetUpscaleLibraries();
++        FSRFunctions functions;
++        if (libraries == nullptr || !GetFunctions(*libraries, &functions)) {
++            return nullptr;
++        }
++        ComPtr<FSRContext> context;
++        context.Attach(new FSRContext(std::move(libraries), functions));
++        bool success;
++        {
++            std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++            success = context->InitializeLocked(physicalDevice, desc);
++        }
++        return success ? context : nullptr;
++    }
++
++    bool IsLearned() const { return mIsLearned; }
++    bool UsesReactiveMask() const { return mUsesReactiveMask; }
++
++    // The mutex must not be held.
++    bool Dispatch(const ffxDispatchDescUpscale& desc) {
++        std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++        return Call("upscale", mFunctions.dispatch, &mContext, &desc.header) == FFX_API_RETURN_OK;
++    }
++
++  private:
++    FSRContext(UpscalePreload libraries, const FSRFunctions& functions)
++        : mLibraries(std::move(libraries)), mFunctions(functions) {}
++
++    ~FSRContext() override {
++        // mLibraries is released after the lock.
++        std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
++        if (mContext != nullptr) {
++            Call("delete a context", mFunctions.destroyContext, &mContext,
++                 static_cast<const ffxAllocationCallbacks*>(nullptr));
++            GetGlobalState().liveContexts--;
++        }
++    }
++
++    bool InitializeLocked(const PhysicalDevice* physicalDevice, const UpscalerDescriptor& desc) {
++        GlobalState& state = GetGlobalState();
++        ComPtr<ID3D12Device> d3d12Device = physicalDevice->GetDevice();
++        if (state.liveContexts >= kMaxLiveContexts ||
++            !HasMemoryFor(mFunctions, physicalDevice->GetHardwareAdapter(), d3d12Device.Get(),
++                          desc)) {
++            return false;
++        }
++
++        ffxCreateContextDescUpscaleVersion version = {};
++        version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
++        version.version = FFX_UPSCALER_VERSION;
++        ffxCreateBackendDX12Desc backend = {};
++        backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
++        backend.header.pNext = &version.header;
++        backend.device = d3d12Device.Get();
++        ffxCreateContextDescUpscale upscale = {};
++        upscale.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
++        upscale.header.pNext = &backend.header;
++        upscale.flags = GetContextFlags(desc);
++        upscale.maxRenderSize = ToFFX(desc.maxInputSize);
++        upscale.maxUpscaleSize = ToFFX(desc.outputSize);
++        if (Call("create a context", mFunctions.createContext, &mContext, &upscale.header,
++                 static_cast<const ffxAllocationCallbacks*>(nullptr)) != FFX_API_RETURN_OK) {
++            mContext = nullptr;
++            return false;
++        }
++        state.liveContexts++;
++
++        ffxQueryGetProviderVersion provider = {};
++        provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
++        if (Call("tell its version", mFunctions.query, &mContext, &provider.header) !=
++                FFX_API_RETURN_OK ||
++            provider.versionName == nullptr) {
++            return false;
++        }
++        // "3.1.6", or "FSR 4.1.2 *" when it comes from the driver. FSR 4 is the first neural
++        // network.
++        const char* number = provider.versionName;
++        while (*number != '\0' && (*number < '0' || *number > '9')) {
++            ++number;
++        }
++        mIsLearned = std::strtoul(number, nullptr, 10) >= 4;
++
++        ffxQueryDescUpscaleGetResourceRequirements requirements = {};
++        requirements.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS;
++        if (Call("tell which textures it uses", mFunctions.query, &mContext,
++                 &requirements.header) == FFX_API_RETURN_OK) {
++            mUsesReactiveMask =
++                ((requirements.required_resources | requirements.optional_resources) &
++                 FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK) != 0;
++        }
++        return true;
++    }
++
++    const UpscalePreload mLibraries;
++    const FSRFunctions mFunctions;
++    ffxContext mContext = nullptr;
++    bool mIsLearned = false;
++    bool mUsesReactiveMask = false;
++};
++
++struct Camera {
++    float nearPlane;
++    float farPlane;
++    float fovY;
++};
++
++// The camera is optional in UpscaleInputs and can be any number. FSR only uses it to tell how far
++// apart surfaces are.
++Camera GetCamera(const UpscaleCmd& cmd) {
++    constexpr float kMinNear = 1e-4f;
++    constexpr float kMaxNear = 1e6f;
++    constexpr float kInfinity = 1e4f;
++    Camera camera = {0.1f, 0.0f, 1.0f};
++    if (cmd.cameraNear >= kMinNear && cmd.cameraNear <= kMaxNear) {
++        camera.nearPlane = cmd.cameraNear;
++    }
++    camera.farPlane = camera.nearPlane * kInfinity;
++    // 0 is for an infinite one.
++    if (cmd.cameraFar > camera.nearPlane * 1.001f && cmd.cameraFar < camera.farPlane) {
++        camera.farPlane = cmd.cameraFar;
++    }
++    if (cmd.cameraFovY >= 0.01f && cmd.cameraFovY <= 3.0f) {
++        camera.fovY = cmd.cameraFovY;
++    }
++    return camera;
++}
++
++class FSRUpscaleEngine final : public UpscaleEngine {
++  public:
++    FSRUpscaleEngine(Device* device, ComPtr<FSRContext> context, const UpscalerDescriptor& desc)
++        : mDevice(device), mContext(std::move(context)), mDesc(desc) {}
++
++    ~FSRUpscaleEngine() override { DropContext(); }
++
++    wgpu::UpscalerKind GetKind() const override {
++        return mContext->IsLearned() ? wgpu::UpscalerKind::Learned : wgpu::UpscalerKind::Temporal;
++    }
++
++    bool HandlesReactiveMask() const override { return mHandlesReactiveMask; }
++
++    ResultOrError<bool> Record(CommandRecordingContext* commandContext,
++                               const UpscaleCmd& cmd,
++                               const UpscaleResources& resources) override {
++        if (mContext == nullptr) {
++            return false;
++        }
++        DAWN_TRY(WaitForRingBuffers());
++
++        const Camera camera = GetCamera(cmd);
++        ffxDispatchDescUpscale desc = {};
++        desc.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
++        desc.commandList = commandContext->GetCommandList();
++        desc.color = ffxApiGetResourceDX12(resources.color);
++        desc.depth = ffxApiGetResourceDX12(resources.depth);
++        desc.motionVectors = ffxApiGetResourceDX12(resources.motion);
++        desc.exposure = ffxApiGetResourceDX12(resources.exposure);
++        desc.reactive = ffxApiGetResourceDX12(resources.reactiveMask);
++        desc.output =
++            ffxApiGetResourceDX12(resources.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
++        // FSR has the same conventions as UpscaleCmd for the jitter and the motion.
++        desc.jitterOffset = {cmd.jitterX, cmd.jitterY};
++        desc.motionVectorScale = {cmd.motionScaleX, cmd.motionScaleY};
++        desc.renderSize = ToFFX(cmd.inputSize);
++        desc.upscaleSize = ToFFX(mDesc.outputSize);
++        // Without a time, as at 60 Hz.
++        desc.frameTimeDelta =
++            cmd.frameTimeMs > 0.0f ? std::clamp(cmd.frameTimeMs, 1.0f, 1000.0f) : 1000.0f / 60.0f;
++        desc.preExposure = cmd.preExposure;
++        desc.reset = cmd.reset || !mHasHistory;
++        desc.cameraNear = camera.nearPlane;
++        desc.cameraFar = camera.farPlane;
++        desc.cameraFovAngleVertical = camera.fovY;
++        desc.viewSpaceToMetersFactor = 1.0f;
++        if (!mDesc.hdr) {
++            desc.flags |= FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
++        }
++
++        if (!mContext->Dispatch(desc)) {
++            // What it refuses once it would refuse again.
++            DropContext();
++            return false;
++        }
++        mUnfinishedDispatches.push_back(mDevice->GetQueue()->GetPendingCommandSerial());
++        mHasHistory = true;
++        return true;
++    }
++
++  private:
++    void DropContext() {
++        if (mContext != nullptr) {
++            mDevice->ReferenceUntilUnused(std::move(mContext));
++        }
++        mContext = nullptr;
++    }
++
++    MaybeError WaitForRingBuffers() {
++        Queue* queue = ToBackend(mDevice->GetQueue());
++        if (mUnfinishedDispatches.size() >= kMaxUnfinishedDispatches) {
++            DAWN_TRY(queue->WaitForSerial(
++                mUnfinishedDispatches[mUnfinishedDispatches.size() - kMaxUnfinishedDispatches]));
++        }
++        const ExecutionSerial completed = queue->GetCompletedCommandSerial();
++        while (!mUnfinishedDispatches.empty() && mUnfinishedDispatches.front() <= completed) {
++            mUnfinishedDispatches.pop_front();
++        }
++        return {};
++    }
++
++    // The upscaler that owns the engine keeps the device alive.
++    raw_ptr<Device> mDevice;
++    // Null after a failure.
++    ComPtr<FSRContext> mContext;
++    const UpscalerDescriptor mDesc;
++    const bool mHandlesReactiveMask = mContext->UsesReactiveMask();
++    std::deque<ExecutionSerial> mUnfinishedDispatches;
++    bool mHasHistory = false;
++};
++
++}  // namespace
++
++bool HasFSR(const PhysicalDevice* physicalDevice) {
++    // FSR 3.1.6 crashes in its first dispatch on WARP.
++    if (physicalDevice->GetAdapterType() == wgpu::AdapterType::CPU) {
++        return false;
++    }
++    UpscalePreload libraries = GetUpscaleLibraries();
++    return libraries != nullptr && libraries->fsr != nullptr;
++}
++
++void WarmUpFSR(const PhysicalDevice* physicalDevice) {
++    DXGI_ADAPTER_DESC adapterDesc = {};
++    if (FAILED(physicalDevice->GetHardwareAdapter()->GetDesc(&adapterDesc))) {
++        return;
++    }
++    {
++        GlobalState& state = GetGlobalState();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        const LUID& luid = adapterDesc.AdapterLuid;
++        const uint64_t key =
++            (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) | luid.LowPart;
++        if (!state.warmedUp.insert(key).second) {
++            return;
++        }
++    }
++    UpscalerDescriptor desc = {};
++    desc.maxInputSize = {64, 64};
++    desc.minInputSize = {64, 64};
++    desc.outputSize = {128, 128};
++    desc.hdr = true;
++    // Deleted right away. Nothing was recorded with it.
++    FSRContext::Create(physicalDevice, desc);
++}
++
++std::unique_ptr<UpscaleEngine> CreateFSRUpscaleEngine(Device* device,
++                                                      const UpscalerDescriptor& descriptor) {
++    const PhysicalDevice* physicalDevice = ToBackend(device->GetPhysicalDevice());
++    if (descriptor.denoise || descriptor.outputSize.width > kMaxOutputDimension ||
++        descriptor.outputSize.height > kMaxOutputDimension || !HasFSR(physicalDevice)) {
++        return nullptr;
++    }
++    ComPtr<FSRContext> context = FSRContext::Create(physicalDevice, descriptor);
++    if (context == nullptr) {
++        return nullptr;
++    }
++    return std::make_unique<FSRUpscaleEngine>(device, std::move(context), descriptor);
++}
++
++#else  // defined(DAWN_UPSCALE_FFX)
++
++bool HasFSR(const PhysicalDevice* physicalDevice) {
++    return false;
++}
++
++void WarmUpFSR(const PhysicalDevice* physicalDevice) {}
++
++std::unique_ptr<UpscaleEngine> CreateFSRUpscaleEngine(Device* device,
++                                                      const UpscalerDescriptor& descriptor) {
++    return nullptr;
++}
++
++#endif  // defined(DAWN_UPSCALE_FFX)
++
++}  // namespace dawn::native::d3d12
+diff --git a/src/dawn/native/d3d12/UpscaleFSRD3D12.h b/src/dawn/native/d3d12/UpscaleFSRD3D12.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0253fdc59e246b1ebce1fdac1d9ee0cfa90fd6b7
+--- /dev/null
++++ b/src/dawn/native/d3d12/UpscaleFSRD3D12.h
+@@ -0,0 +1,57 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef SRC_DAWN_NATIVE_D3D12_UPSCALEFSRD3D12_H_
++#define SRC_DAWN_NATIVE_D3D12_UPSCALEFSRD3D12_H_
++
++#include <memory>
++
++#include "src/dawn/native/d3d12/UpscalerD3D12.h"
++
++namespace dawn::native::d3d12 {
++
++class PhysicalDevice;
++
++// AMD's FidelityFX upscaler, which runs on the GPUs of all vendors. The library picks the best
++// version for the GPU and its driver: FSR 4, a neural network, on the Radeons that can run it,
++// FSR 3.1 elsewhere. It cannot denoise. All of this does nothing in builds without
++// DAWN_UPSCALE_FFX, or in processes that did not call PreloadUpscaleLibraries.
++
++// Whether the library is there and `physicalDevice` can run it.
++bool HasFSR(const PhysicalDevice* physicalDevice);
++
++// The first context on a GPU takes about a second because the driver compiles the shaders. This
++// does it ahead of time, once for each GPU. Can be called on any thread.
++void WarmUpFSR(const PhysicalDevice* physicalDevice);
++
++// Returns null if FSR cannot do it.
++std::unique_ptr<UpscaleEngine> CreateFSRUpscaleEngine(Device* device,
++                                                      const UpscalerDescriptor& descriptor);
++
++}  // namespace dawn::native::d3d12
++
++#endif  // SRC_DAWN_NATIVE_D3D12_UPSCALEFSRD3D12_H_
+diff --git a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5ebce830d3fb886082c0a823ef3d72b00c4576d
+--- /dev/null
++++ b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp
+@@ -0,0 +1,96 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "src/dawn/native/d3d12/UpscaleLibrariesD3D12.h"
++
++#include <memory>
++#include <mutex>
++
++#include "absl/base/no_destructor.h"
++
++namespace dawn::native::d3d12 {
++
++namespace {
++
++struct GlobalState {
++    std::mutex mutex;
++    std::weak_ptr<UpscaleLibraries> libraries;
++};
++
++GlobalState& GetGlobalState() {
++    static absl::NoDestructor<GlobalState> sState;
++    return *sState;
++}
++
++[[maybe_unused]] HMODULE Load(const std::wstring& dir, const wchar_t* name) {
++    // These flags only accept an absolute path.
++    return LoadLibraryExW((dir + L"\\" + name).c_str(), nullptr,
++                          LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
++}
++
++}  // namespace
++
++UpscaleLibraries::~UpscaleLibraries() {
++    for (HMODULE library : {fsr, dlssd, dlss}) {
++        if (library != nullptr) {
++            FreeLibrary(library);
++        }
++    }
++}
++
++UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir,
++                                       const wchar_t* dataDir,
++                                       bool hasNvidiaGPU) {
++    auto libraries = std::make_shared<UpscaleLibraries>();
++    libraries->installDir = installDir;
++    libraries->dataDir = dataDir != nullptr ? dataDir : installDir;
++#if defined(DAWN_UPSCALE_NGX)
++    if (hasNvidiaGPU) {
++        libraries->dlss = Load(libraries->installDir, L"nvngx_dlss.dll");
++        libraries->dlssd = Load(libraries->installDir, L"nvngx_dlssd.dll");
++    }
++#endif
++#if defined(DAWN_UPSCALE_FFX)
++    libraries->fsr = Load(libraries->installDir, L"amd_fidelityfx_upscaler_dx12.dll");
++#endif
++    if (libraries->dlss == nullptr && libraries->dlssd == nullptr && libraries->fsr == nullptr) {
++        return nullptr;
++    }
++
++    GlobalState& state = GetGlobalState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    state.libraries = libraries;
++    return libraries;
++}
++
++UpscalePreload GetUpscaleLibraries() {
++    GlobalState& state = GetGlobalState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    return state.libraries.lock();
++}
++
++}  // namespace dawn::native::d3d12
+diff --git a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..440e863501c82864b484bfca9a5dbc8b70d57b98
+--- /dev/null
++++ b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef SRC_DAWN_NATIVE_D3D12_UPSCALELIBRARIESD3D12_H_
++#define SRC_DAWN_NATIVE_D3D12_UPSCALELIBRARIESD3D12_H_
++
++#include <string>
++
++#include "dawn/native/D3D12Backend.h"
++#include "src/dawn/native/d3d12/d3d12_platform.h"
++
++namespace dawn::native::d3d12 {
++
++// The libraries of the GPU vendors, loaded by PreloadUpscaleLibraries. The ones that are missing,
++// or that this build cannot use, are null. They are unloaded with the last reference.
++class UpscaleLibraries {
++  public:
++    ~UpscaleLibraries();
++
++    std::wstring installDir;
++    std::wstring dataDir;
++    // NVIDIA's DLSS Super Resolution and Ray Reconstruction, see UpscaleNGXD3D12.h.
++    HMODULE dlss = nullptr;
++    HMODULE dlssd = nullptr;
++    // AMD's FidelityFX upscaler, see UpscaleFSRD3D12.h.
++    HMODULE fsr = nullptr;
++};
++
++// Null if there is none, or if the host has dropped it. Can be called on any thread.
++UpscalePreload GetUpscaleLibraries();
++
++}  // namespace dawn::native::d3d12
++
++#endif  // SRC_DAWN_NATIVE_D3D12_UPSCALELIBRARIESD3D12_H_
+diff --git a/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp b/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
+index 6efbc768467ccd0aa1da25aaeb88026f5a7ff811..0598498f7b13898859c41289fbce593067d5e1a2 100644
+--- a/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
++++ b/src/dawn/native/d3d12/UpscaleNGXD3D12.cpp
+@@ -29,7 +29,6 @@
+ 
+ #include <algorithm>
+ #include <array>
+-#include <atomic>
+ #include <ios>
+ #include <mutex>
+ #include <string>
+@@ -45,6 +44,7 @@
+ #include "src/dawn/native/d3d12/DeviceD3D12.h"
+ #include "src/dawn/native/d3d12/PhysicalDeviceD3D12.h"
+ #include "src/dawn/native/d3d12/QueueD3D12.h"
++#include "src/dawn/native/d3d12/UpscaleLibrariesD3D12.h"
+ #include "src/utils/log.h"
+ 
+ #if defined(DAWN_UPSCALE_NGX)
+@@ -57,39 +57,6 @@ namespace dawn::native::d3d12 {
+ 
+ #if defined(DAWN_UPSCALE_NGX)
+ 
+-class UpscaleLibraries {
+-  public:
+-    static UpscalePreload Load(const wchar_t* installDir, const wchar_t* dataDir) {
+-        auto libraries = std::make_shared<UpscaleLibraries>();
+-        libraries->installDir = installDir;
+-        libraries->dataDir = dataDir != nullptr ? dataDir : installDir;
+-        // These flags only accept an absolute path.
+-        constexpr DWORD kFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+-        libraries->upscale = LoadLibraryExW((libraries->installDir + L"\\nvngx_dlss.dll").c_str(),
+-                                            nullptr, kFlags);
+-        libraries->denoise = LoadLibraryExW((libraries->installDir + L"\\nvngx_dlssd.dll").c_str(),
+-                                            nullptr, kFlags);
+-        if (libraries->upscale == nullptr && libraries->denoise == nullptr) {
+-            return nullptr;
+-        }
+-        return libraries;
+-    }
+-
+-    ~UpscaleLibraries() {
+-        if (denoise != nullptr) {
+-            FreeLibrary(denoise);
+-        }
+-        if (upscale != nullptr) {
+-            FreeLibrary(upscale);
+-        }
+-    }
+-
+-    std::wstring installDir;
+-    std::wstring dataDir;
+-    HMODULE upscale = nullptr;
+-    HMODULE denoise = nullptr;
+-};
+-
+ namespace {
+ 
+ constexpr char kProjectId[] = "7f0c2c52-3b1e-4a54-9d5c-0d1f5a7d9e10";
+@@ -117,10 +84,11 @@ struct GlobalState {
+     // NGX is not thread safe, not even for different devices. Protects all calls to it and the
+     // members below. Always the last mutex to be taken.
+     std::mutex mutex;
+-    std::weak_ptr<UpscaleLibraries> libraries;
+     // By the LUID of the adapter. NGX is only asked once, because it takes a second and because it no
+     // longer answers after it was shut down for some device.
+     absl::flat_hash_map<uint64_t, NGXSupport> support;
++    // What the answers above are about.
++    std::weak_ptr<UpscaleLibraries> supportLibraries;
+     // ID3D12Devices are singletons for each adapter, and NGX has one state for each of them.
+     absl::flat_hash_map<ID3D12Device*, std::weak_ptr<NGXRuntime>> runtimes;
+ };
+@@ -162,8 +130,8 @@ class NGXRuntime {
+         int denoise = 0;
+         mCapabilities->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &upscale);
+         mCapabilities->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &denoise);
+-        mSupport.upscale = upscale != 0 && mLibraries->upscale != nullptr;
+-        mSupport.denoise = denoise != 0 && mLibraries->denoise != nullptr;
++        mSupport.upscale = upscale != 0 && mLibraries->dlss != nullptr;
++        mSupport.denoise = denoise != 0 && mLibraries->dlssd != nullptr;
+     }
+ 
+     ~NGXRuntime() {
+@@ -279,8 +247,8 @@ std::vector<QualityMode> GetQualityModes(NVSDK_NGX_Parameter* capabilities,
+     return modes;
+ }
+ 
+-// An NGX feature as a COM object, for Device::ReferenceUntilUnused.
+-class NGXFeature final : public IUnknown {
++// An NGX feature.
++class NGXFeature final : public UpscaleObject {
+   public:
+     // `list` receives the commands that initialize the feature. Must be called without the mutex.
+     static ComPtr<NGXFeature> Create(std::shared_ptr<NGXRuntime> runtime,
+@@ -302,30 +270,11 @@ class NGXFeature final : public IUnknown {
+     NVSDK_NGX_Handle* GetHandle() const { return mHandle; }
+     NVSDK_NGX_Parameter* GetParameters() const { return mParameters; }
+ 
+-    // IUnknown
+-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
+-        if (riid != __uuidof(IUnknown)) {
+-            *object = nullptr;
+-            return E_NOINTERFACE;
+-        }
+-        AddRef();
+-        *object = static_cast<IUnknown*>(this);
+-        return S_OK;
+-    }
+-    ULONG STDMETHODCALLTYPE AddRef() override { return ++mRefCount; }
+-    ULONG STDMETHODCALLTYPE Release() override {
+-        const ULONG count = --mRefCount;
+-        if (count == 0) {
+-            delete this;
+-        }
+-        return count;
+-    }
+-
+   private:
+     NGXFeature(std::shared_ptr<NGXRuntime> runtime, const SizeRange& range)
+         : mRuntime(std::move(runtime)), mRange(range) {}
+ 
+-    ~NGXFeature() {
++    ~NGXFeature() override {
+         // mRuntime is released after the lock, its destructor takes the mutex as well.
+         std::lock_guard<std::mutex> lock(GetGlobalState().mutex);
+         if (mHandle != nullptr) {
+@@ -395,7 +344,6 @@ class NGXFeature final : public IUnknown {
+         return true;
+     }
+ 
+-    std::atomic<ULONG> mRefCount = 1;
+     std::shared_ptr<NGXRuntime> mRuntime;
+     SizeRange mRange;
+     NVSDK_NGX_Handle* mHandle = nullptr;
+@@ -428,9 +376,9 @@ class NGXUpscaleEngine final : public UpscaleEngine {
+     // Only the deprecated ones didn't.
+     bool HandlesReactiveMask() const override { return false; }
+ 
+-    bool Record(CommandRecordingContext* commandContext,
+-                const UpscaleCmd& cmd,
+-                const UpscaleResources& resources) override {
++    ResultOrError<bool> Record(CommandRecordingContext* commandContext,
++                               const UpscaleCmd& cmd,
++                               const UpscaleResources& resources) override {
+         mFramesSinceCreation = std::min(mFramesSinceCreation + 1, kMinFramesBetweenFeatures);
+         if (mFailed) {
+             return false;
+@@ -570,27 +518,20 @@ class NGXUpscaleEngine final : public UpscaleEngine {
+ 
+ }  // namespace
+ 
+-UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir, const wchar_t* dataDir) {
+-    UpscalePreload libraries = UpscaleLibraries::Load(installDir, dataDir);
+-    if (libraries != nullptr) {
+-        GlobalState& state = GetGlobalState();
+-        std::lock_guard<std::mutex> lock(state.mutex);
+-        state.libraries = libraries;
+-        state.support.clear();
+-    }
+-    return libraries;
+-}
+-
+ NGXSupport GetNGXSupport(IDXGIAdapter* adapter) {
+     GlobalState& state = GetGlobalState();
+     std::lock_guard<std::mutex> lock(state.mutex);
+-    UpscalePreload libraries = state.libraries.lock();
+-    if (libraries == nullptr) {
++    UpscalePreload libraries = GetUpscaleLibraries();
++    if (libraries == nullptr || (libraries->dlss == nullptr && libraries->dlssd == nullptr)) {
+         return {};
+     }
++    if (state.supportLibraries.lock() != libraries) {
++        state.supportLibraries = libraries;
++        state.support.clear();
++    }
+ 
+     DXGI_ADAPTER_DESC adapterDesc = {};
+-    if (FAILED(adapter->GetDesc(&adapterDesc))) {
++    if (FAILED(adapter->GetDesc(&adapterDesc)) || !gpu_info::IsNvidia(adapterDesc.VendorId)) {
+         return {};
+     }
+     const uint64_t luid = (static_cast<uint64_t>(adapterDesc.AdapterLuid.HighPart) << 32) |
+@@ -622,8 +563,8 @@ NGXSupport GetNGXSupport(IDXGIAdapter* adapter) {
+                requirement.FeatureSupported == NVSDK_NGX_FeatureSupportResult_Supported;
+     };
+     NGXSupport support;
+-    support.upscale = isSupported(libraries->upscale, NVSDK_NGX_Feature_SuperSampling);
+-    support.denoise = isSupported(libraries->denoise, NVSDK_NGX_Feature_RayReconstruction);
++    support.upscale = isSupported(libraries->dlss, NVSDK_NGX_Feature_SuperSampling);
++    support.denoise = isSupported(libraries->dlssd, NVSDK_NGX_Feature_RayReconstruction);
+     state.support[luid] = support;
+     return support;
+ }
+@@ -637,7 +578,7 @@ std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime(ComPtr<ID3D12Device> d3d12Devic
+             return runtime;
+         }
+     }
+-    UpscalePreload libraries = state.libraries.lock();
++    UpscalePreload libraries = GetUpscaleLibraries();
+     if (libraries == nullptr) {
+         return nullptr;
+     }
+@@ -670,13 +611,8 @@ std::unique_ptr<UpscaleEngine> CreateNGXUpscaleEngine(Device* device,
+ 
+ #else  // defined(DAWN_UPSCALE_NGX)
+ 
+-class UpscaleLibraries {};
+ class NGXRuntime {};
+ 
+-UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir, const wchar_t* dataDir) {
+-    return nullptr;
+-}
+-
+ NGXSupport GetNGXSupport(IDXGIAdapter* adapter) {
+     return {};
+ }
+diff --git a/src/dawn/native/d3d12/UpscalerD3D12.cpp b/src/dawn/native/d3d12/UpscalerD3D12.cpp
+index e6fb71a78f5511141db536f54ca0f2b53293c6d9..f10bcdb06503415ba0980cb0ad578aea89077b9a 100644
+--- a/src/dawn/native/d3d12/UpscalerD3D12.cpp
++++ b/src/dawn/native/d3d12/UpscalerD3D12.cpp
+@@ -41,6 +41,7 @@
+ #include "src/dawn/native/d3d12/CommandRecordingContext.h"
+ #include "src/dawn/native/d3d12/DeviceD3D12.h"
+ #include "src/dawn/native/d3d12/TextureD3D12.h"
++#include "src/dawn/native/d3d12/UpscaleFSRD3D12.h"
+ #include "src/dawn/native/d3d12/UpscaleNGXD3D12.h"
+ #include "src/dawn/native/utils/NativeHelpers.h"
+ 
+@@ -48,15 +49,19 @@ namespace dawn::native::d3d12 {
+ 
+ namespace {
+ 
+-// Tries the engines in order of preference. The place to add other ones (FSR, XeSS).
++// Tries the engines in order of preference: DLSS on NVIDIA's RTX GPUs, FSR on all others and for what
++// DLSS cannot do.
+ std::unique_ptr<UpscaleEngine> CreateEngine(Device* device, const UpscalerDescriptor& descriptor) {
+     if (device->IsToggleEnabled(Toggle::D3D12DisableVendorUpscalers)) {
+         return nullptr;
+     }
++    if (device->IsToggleEnabled(Toggle::D3D12DisableDLSS)) {
++        return CreateFSRUpscaleEngine(device, descriptor);
++    }
+     if (std::unique_ptr<UpscaleEngine> engine = CreateNGXUpscaleEngine(device, descriptor)) {
+         return engine;
+     }
+-    return nullptr;
++    return CreateFSRUpscaleEngine(device, descriptor);
+ }
+ 
+ // The built-in filter: bilinear, or with `denoise` a 3x3 filter that preserves depth edges.
+@@ -220,6 +225,28 @@ bool IsTypelessColor(const Texture* texture) {
+ 
+ }  // namespace
+ 
++HRESULT UpscaleObject::QueryInterface(REFIID riid, void** object) {
++    if (riid != __uuidof(IUnknown)) {
++        *object = nullptr;
++        return E_NOINTERFACE;
++    }
++    AddRef();
++    *object = static_cast<IUnknown*>(this);
++    return S_OK;
++}
++
++ULONG UpscaleObject::AddRef() {
++    return ++mRefCount;
++}
++
++ULONG UpscaleObject::Release() {
++    const ULONG count = --mRefCount;
++    if (count == 0) {
++        delete this;
++    }
++    return count;
++}
++
+ UpscaleFilterDispatch::UpscaleFilterDispatch() = default;
+ UpscaleFilterDispatch::UpscaleFilterDispatch(UpscaleFilterDispatch&&) = default;
+ UpscaleFilterDispatch& UpscaleFilterDispatch::operator=(UpscaleFilterDispatch&&) = default;
+@@ -360,7 +387,9 @@ ResultOrError<bool> Upscaler::RecordWithEngine(CommandRecordingContext* commandC
+         *slots[i].resource = used[i]->GetD3D12Resource();
+     }
+ 
+-    if (!mEngine->Record(commandContext, cmd, resources)) {
++    bool done;
++    DAWN_TRY_ASSIGN(done, mEngine->Record(commandContext, cmd, resources));
++    if (!done) {
+         return false;
+     }
+ 
+diff --git a/src/dawn/native/d3d12/UpscalerD3D12.h b/src/dawn/native/d3d12/UpscalerD3D12.h
+index 0200b5c112c80f822f7a0273d9e3c26807ad9be9..bc87534fb488ac79838ed931fd4e704a7d969bb0 100644
+--- a/src/dawn/native/d3d12/UpscalerD3D12.h
++++ b/src/dawn/native/d3d12/UpscalerD3D12.h
+@@ -29,6 +29,7 @@
+ #define SRC_DAWN_NATIVE_D3D12_UPSCALERD3D12_H_
+ 
+ #include <array>
++#include <atomic>
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
+@@ -78,9 +79,25 @@ class UpscaleEngine {
+     // state that they are in. Returns false when the engine cannot do this frame, and then the
+     // built-in filter is used. An engine keeps objects used by the GPU alive with
+     // Device::ReferenceUntilUnused, also when it is deleted.
+-    virtual bool Record(CommandRecordingContext* commandContext,
+-                        const UpscaleCmd& cmd,
+-                        const UpscaleResources& resources) = 0;
++    virtual ResultOrError<bool> Record(CommandRecordingContext* commandContext,
++                                       const UpscaleCmd& cmd,
++                                       const UpscaleResources& resources) = 0;
++};
++
++// Something of a vendor's library that the GPU uses, as a COM object for
++// Device::ReferenceUntilUnused. Starts with one reference.
++class UpscaleObject : public IUnknown {
++  public:
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) final;
++    ULONG STDMETHODCALLTYPE AddRef() final;
++    ULONG STDMETHODCALLTYPE Release() final;
++
++  protected:
++    UpscaleObject() = default;
++    virtual ~UpscaleObject() = default;
++
++  private:
++    std::atomic<ULONG> mRefCount = 1;
+ };
+ 
+ // The dispatch of the built-in filter, recorded by the CommandBuffer with its own binding tracker.
+diff --git a/src/dawn/tests/DawnTest.cpp b/src/dawn/tests/DawnTest.cpp
+index 753c2f522a4a9fbca00654a12b91af6df975e6a7..f284f57fab9ba509b4134d957dd82cbcc9d167cb 100644
+--- a/src/dawn/tests/DawnTest.cpp
++++ b/src/dawn/tests/DawnTest.cpp
+@@ -369,7 +369,7 @@ DawnTestEnvironment::DawnTestEnvironment(int argc, char** argv) {
+     ParseArgs(argc, argv);
+ 
+ #if defined(DAWN_ENABLE_BACKEND_D3D12)
+-    // The folder with the upscalers of NVIDIA. Without it wgpu::Upscaler uses a built-in filter.
++    // The folder with the upscalers of NVIDIA and AMD. Without it wgpu::Upscaler uses a built-in filter.
+     if (std::string dir = GetEnvironmentVar("DAWN_UPSCALE_LIBRARY_DIR").first; !dir.empty()) {
+         mUpscaleLibraries =
+             native::d3d12::PreloadUpscaleLibraries(std::wstring(dir.begin(), dir.end()).c_str());
+diff --git a/src/dawn/tests/end2end/UpscaleTests.cpp b/src/dawn/tests/end2end/UpscaleTests.cpp
+index f22d4d95fa854c0fff4b033a13749d6d5c318ef6..97ec811a617132bb0a21c2f89a2c484db33ea099 100644
+--- a/src/dawn/tests/end2end/UpscaleTests.cpp
++++ b/src/dawn/tests/end2end/UpscaleTests.cpp
+@@ -37,6 +37,7 @@
+ #include "src/dawn/tests/DawnTest.h"
+ #include "src/dawn/utils/ComboRenderPipelineDescriptor.h"
+ #include "src/dawn/utils/WGPUHelpers.h"
++#include "src/utils/log.h"
+ 
+ namespace dawn {
+ namespace {
+@@ -321,7 +322,11 @@ TEST_P(UpscaleTests, Kind) {
+         } else {
+             EXPECT_NE(kind, wgpu::UpscalerKind::Undefined);
+         }
+-        RecordProperty(denoise ? "denoise" : "upscale", static_cast<int>(kind));
++        // Everything else in this file also passes with the built-in filter, so tell what was tested.
++        dawn::InfoLog() << (denoise ? "denoise" : "upscale") << " kind: "
++                        << (kind == wgpu::UpscalerKind::Learned    ? "learned"
++                            : kind == wgpu::UpscalerKind::Temporal ? "temporal"
++                                                                   : "spatial");
+ 
+         // It stays the same after the upscaler is destroyed.
+         upscaler.Destroy();
+@@ -1484,6 +1489,13 @@ TEST_P(UpscaleTests, CreateAndDrop) {
+         });
+         ExpectUniform(Read(inputs.output), {0.25f, 0.5f, 0.75f}, GetFlatTolerance(denoise),
+                       "many at the same time");
++
++        // An engine has a limit of live upscalers, and dropped ones count until the GPU is done.
++        // Without this wait the first one of the next round can get the built-in filter.
++        first = nullptr;
++        upscalers.clear();
++        Submit([](auto) {});
++        WaitForAllOperations();
+     }
+ }
+ 
+@@ -1556,6 +1568,9 @@ TEST_P(UpscaleTests, DeviceLossWithWorkInFlight) {
+ DAWN_INSTANTIATE_TEST(UpscaleTests,
+                       D3D12Backend(),
+                       D3D12Backend({"d3d12_always_use_typeless_formats_for_castable_texture"}),
++                      D3D12Backend({"d3d12_disable_dlss"}),
++                      D3D12Backend({"d3d12_disable_dlss",
++                                    "d3d12_always_use_typeless_formats_for_castable_texture"}),
+                       D3D12Backend({"d3d12_disable_vendor_upscalers"}),
+                       MetalBackend());
+ 

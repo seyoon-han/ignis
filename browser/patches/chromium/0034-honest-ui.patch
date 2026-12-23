@@ -1,0 +1,952 @@
+diff --git a/build/config/chrome_build.gni b/build/config/chrome_build.gni
+index 0c427b4a15..9213a7822b 100644
+--- a/build/config/chrome_build.gni
++++ b/build/config/chrome_build.gni
+@@ -156,4 +156,13 @@ if (is_ignis_branded) {
+                 "//chrome/app/settings_chromium_strings.grdp",
+                 "//components/components_chromium_strings.grd",
+               ])
++
++  # The one switch for Safe Browsing. SAFE_BROWSING_URL_PREFIX in BRANDING
++  # empty: there is no server, and the browser shows no setting and no claim of
++  # it (the C++ side asks IGNIS_SAFE_BROWSING_V4_URL_PREFIX of ignis_brand.h).
++  ignis_no_safe_browsing =
++      filter_include(read_file(branding_file_path, "list lines"),
++                     [ "SAFE_BROWSING_URL_PREFIX=" ]) != []
++} else {
++  ignis_no_safe_browsing = false
+ }
+diff --git a/chrome/app/theme/default_100_percent/ignis/favicon_ntp.png b/chrome/app/theme/default_100_percent/ignis/favicon_ntp.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..c74f23fe835a52f9b13704ab542281e50071f600
+GIT binary patch
+literal 379
+zcmV->0fhdEP)<h;3K|Lk000e1NJLTq000mG000mO1^@s6AM^iV0003(Nkl<Zc-muN
+zpe1;n>&ObkVq_ceGTSZ{i2KPl;CZ^$$>-_Tf1amVd62C6X|fsL(-iZ+K>QzwKLYvs
+zL~DK=Z{+tl!B_`~|0CfCKyg8WnjgmK**%QW{{^Hgfb@SfJOi)h`{7!Q_an3~-H+7%
+z55tdBjsGL@f83AI!tIK?q3RYu{2zwzM{EE8vLyWfgE-y)NaEf&4Y(bsoOC--<v$2N
+zOf~rbeSPfzpIZ|Cf1DNY|8@{W9Ejs_8gSE3Aq<HBgYf6Yp<vB0{4m4dKUB^UrvcZ!
+zWyP+0$$Y=zFaQ6?=6DnXo|aks2g*IY;VsLCHz2RNOH^ESllcE`iZ@*I_jNJ<Z-puS
+zz3MI*NH7|&xQa1cb`j0E;wJv$LAL(?$HgZ9Z-yw`2a5TTloBsF3NZt*J`n2yF%!*l
+ZECBq`)7(PO-a7yQ002ovPDHLkV1fi`x_STr
+
+literal 0
+HcmV?d00001
+
+diff --git a/chrome/app/theme/default_200_percent/ignis/favicon_ntp.png b/chrome/app/theme/default_200_percent/ignis/favicon_ntp.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc4c8dbd2e4854b89aff8c5698ddbe26ce69f34f
+GIT binary patch
+literal 706
+zcmV;z0zLhSP)<h;3K|Lk000e1NJLTq001BW001Be1^@s6b9#F80007sNkl<Zc-rmP
+zT}V@590qVn1gVS2kExhcOrmUQSed42^DA?hbE!GMwN;jNkvEk$l~52w6kZesR@9Bv
+zg;94=cw61M&9tRXo0}gXrc0+#PtTUCIkpoV=R)v>ADqMcfB8QLUe0??K)~u)$z%MS
+zTtXH9Ex_2>jN8;T)|j!z@6AWg9N0is0-g4IfRTpO#*v0J{FZ8^oqi2qIl2EG;jff_
+zlK7>$S+g(LtVy<+Pb6azP4aurtzGs2!^e{n30`yz*YEZHrZm;=UPn^Lb=@8nLBMsN
+z2l!f(*g`iJuImT_eo(H@nh#a&l97$96iYRPe=yS0_rqXCd?0-wEa;=lF84w%EIEKt
+zEo(5A%ivXIJOt)VTpuX9`M|Nbpn<YD6TzFYmMj>n;~`KZ7agF#bXx&I$kc-(Ox#fj
+z)m#-Fps#pqE5Vb&`UDJA?ttxOHEgeHV7ZtEFSRd32l%3jeM@lHuilQCXKE_P-0ND0
+z*^Vj<Y7*d~zEgAngHrmDut<><lXs8&Y3yqHaWM=kw|b@YjpzWM3%7I<Tv?jaJT`YS
+zH6_7qO`GTdJq4TY5uAGId%IdNz(lJ8u50L&=m4J-F)D(Sp)^*oxt;ZCDO}df_b6f_
+z#RtgW7}R|@dWc}xtK96^@j?Nn9vy|Vp4yiDCe-IemFN#e{Uq2;-Y*mkFmfdw3$^3j
+zc~Ox*IgE6<5jP2ThB7H;o|k)m`iClXE28anv-;c!xzA2RU5+F`mmPjdn;kw+=uyUC
+z^x8p8KPhp9u{Sn1r$C<<3C>$|*^=~S`4ZA*hRL*<q3vCnp>qT`-#C9un-vza?4M*^
+o@{skEPfc{5awvH9S8YX(U+qc-g*opM%>V!Z07*qoM6N<$g1ym6+5i9m
+
+literal 0
+HcmV?d00001
+
+diff --git a/chrome/app/theme/ignis/make_icons.py b/chrome/app/theme/ignis/make_icons.py
+index 538d2aef15..7cc144a43d 100644
+--- a/chrome/app/theme/ignis/make_icons.py
++++ b/chrome/app/theme/ignis/make_icons.py
+@@ -18,6 +18,7 @@ make mac/Assets.car (macOS with Xcode only).
+ """
+ 
+ import os
++import re
+ import struct
+ import subprocess
+ import sys
+@@ -63,24 +64,48 @@ def path(start, curves):
+   return pts
+ 
+ 
++# The two flames: a start point and cubic curves.
++FLAME_OUTER = ((520, 96), [
++  ((560, 250), (760, 330), (790, 560)),
++  ((812, 740), (690, 900), (512, 912)),
++  ((330, 900), (214, 760), (232, 592)),
++  ((246, 470), (320, 410), (356, 330)),
++  ((372, 392), (404, 430), (440, 446)),
++  ((420, 300), (470, 180), (520, 96)),
++])
++FLAME_INNER = ((532, 470), [
++  ((566, 560), (660, 610), (668, 724)),
++  ((672, 804), (610, 862), (524, 862)),
++  ((440, 862), (376, 804), (380, 724)),
++  ((384, 650), (440, 620), (468, 560)),
++  ((492, 604), (512, 590), (532, 470)),
++])
++
++
+ def flame_paths():
+   """(outer flame, inner flame) as polygons on a 1024 grid, y down."""
+-  outer = path((520, 96), [
+-      ((560, 250), (760, 330), (790, 560)),
+-      ((812, 740), (690, 900), (512, 912)),
+-      ((330, 900), (214, 760), (232, 592)),
+-      ((246, 470), (320, 410), (356, 330)),
+-      ((372, 392), (404, 430), (440, 446)),
+-      ((420, 300), (470, 180), (520, 96)),
+-  ])
+-  inner = path((532, 470), [
+-      ((566, 560), (660, 610), (668, 724)),
+-      ((672, 804), (610, 862), (524, 862)),
+-      ((440, 862), (376, 804), (380, 724)),
+-      ((384, 650), (440, 620), (468, 560)),
+-      ((492, 604), (512, 590), (532, 470)),
+-  ])
+-  return outer, inner
++  return path(*FLAME_OUTER), path(*FLAME_INNER)
++
++
++def flame_d():
++  """The flame as one SVG path on the 1024 grid; the inner flame is a hole."""
++  return ''.join('M%d %d%sZ' % (start + (''.join('C%d %d %d %d %d %d' % (a + b + c) for a, b, c in curves),))
++                 for start, curves in (FLAME_OUTER, FLAME_INNER))
++
++
++def vector_icon_text():
++  """The one-colour icon that stands where Chrome has its ring (kChromeProductIcon)."""
++  num = lambda point: ', '.join('%.2f' % (v * 24 / 1024) for v in point)
++  lines = ['// Written by chrome/app/theme/ignis/make_icons.py.', '', 'CANVAS_DIMENSIONS, 24,']
++  for start, curves in (FLAME_OUTER, FLAME_INNER):
++    lines.append('MOVE_TO, %s,' % num(start))
++    lines += ['CUBIC_TO, %s, %s, %s,' % (num(a), num(b), num(c)) for a, b, c in curves]
++    lines.append('CLOSE,')
++  return '\n'.join(lines).rstrip(',') + '\n'
++
++
++# Web pages of the browser whose own icon sets hold the product icon.
++ICON_SETS = ('ui/webui/resources/cr_elements/icons.html.ts', 'chrome/browser/resources/settings/icons.html.ts')
+ 
+ 
+ def squircle(cx, cy, half, n=5.0, steps=160):
+@@ -365,6 +390,15 @@ def main():
+     os.rmdir(out)
+ 
+   # pictures of the product inside the browser (about page, tray, new tab page)
++  # where Chromium has Chrome's ring: the vector icon and the web pages' icon sets
++  src = os.path.normpath(os.path.join(t, '..', '..', '..'))
++  for name in ('chrome_product', 'product_chrome_refresh_old', 'product_old'):
++    write(os.path.join(src, 'components', 'vector_icons', 'ignis', name + '.icon'), vector_icon_text().encode())
++  for name in ICON_SETS:
++    with open(os.path.join(src, name), encoding='utf-8') as f:
++      text = f.read()
++    write(os.path.join(src, name), re.sub(r'(data-ignis-flame><path[^>]*? d=")[^"]*', lambda m: m.group(1) + flame_d(), text).encode())
++
+   base = os.path.join(t, 'ignis')
+   for s in (16, 24, 48, 64, 128, 256):
+     write(os.path.join(base, 'product_logo_%d.png' % s), png_bytes(glyph_sizes.get(s) or downscale(glyph, s)))
+@@ -376,7 +410,7 @@ def main():
+   for scale, mult in (('default_100_percent', 1), ('default_200_percent', 2)):
+     d = os.path.join(t, scale, 'ignis')
+     for name, px in (('product_logo_16.png', 16), ('product_logo_32.png', 32), ('favicon_password_manager.png', 16),
+-                     ('webstore_icon.png', 128), ('webstore_icon_16.png', 16), ('webstore_icon_32.png', 32)):
++                     ('webstore_icon.png', 128), ('webstore_icon_16.png', 16), ('webstore_icon_32.png', 32), ('favicon_ntp.png', 16)):
+       s = px * mult
+       write(os.path.join(d, name), png_bytes(downscale(glyph, s) if s != 1024 else glyph))
+     for name in ('product_logo_name_22.png', 'product_logo_name_22_white.png'):
+diff --git a/chrome/app/theme/theme_resources.grd b/chrome/app/theme/theme_resources.grd
+index 31f8965ce7..87787b7aac 100644
+--- a/chrome/app/theme/theme_resources.grd
++++ b/chrome/app/theme/theme_resources.grd
+@@ -119,7 +119,12 @@
+         <structure type="chrome_scaled_image" name="IDR_NOTIFICATION_EASYUNLOCK_ENABLED" file="cros/notification_easyunlock_enabled.png" />
+       </if>
+       <if expr="enable_webui_ntp">
+-        <structure type="chrome_scaled_image" name="IDR_NTP_FAVICON" file="common/favicon_ntp.png" />
++        <if expr="not _is_ignis_branded">
++          <structure type="chrome_scaled_image" name="IDR_NTP_FAVICON" file="common/favicon_ntp.png" />
++        </if>
++        <if expr="_is_ignis_branded">
++          <structure type="chrome_scaled_image" name="IDR_NTP_FAVICON" file="ignis/favicon_ntp.png" />
++        </if>
+       </if>
+       <if expr="not is_android">
+         <if expr="_google_chrome">
+diff --git a/chrome/app/vector_icons/BUILD.gn b/chrome/app/vector_icons/BUILD.gn
+index edbe5e5bed..907ba54dde 100644
+--- a/chrome/app/vector_icons/BUILD.gn
++++ b/chrome/app/vector_icons/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/chrome_build.gni")
+ import("//components/vector_icons/vector_icons.gni")
+ import("//device/vr/buildflags/buildflags.gni")
+ import("//ui/webui/webui_features.gni")
+@@ -76,7 +77,6 @@ aggregate_vector_icons("chrome_vector_icons") {
+     "chevron_right_chrome_refresh_old.icon",
+     "chevron_right_old.icon",
+     "chrome_minimize.icon",
+-    "chrome_product.icon",
+     "chromium_minimize_old.icon",
+     "circle_circle_filled.icon",
+     "circle_filled.icon",
+@@ -412,6 +412,13 @@ aggregate_vector_icons("chrome_vector_icons") {
+     # go/keep-sorted end
+   ]
+ 
++  # Chrome's ring; Ignis has its flame under the same name.
++  if (is_ignis_branded) {
++    sources += [ "//components/vector_icons/ignis/chrome_product.icon" ]
++  } else {
++    sources += [ "chrome_product.icon" ]
++  }
++
+   if (is_mac) {
+     sources += [
+       "add_circle_filled.icon",
+diff --git a/chrome/browser/ignis/BUILD.gn b/chrome/browser/ignis/BUILD.gn
+index 82c725aca7..b35ea32069 100644
+--- a/chrome/browser/ignis/BUILD.gn
++++ b/chrome/browser/ignis/BUILD.gn
+@@ -12,8 +12,12 @@ source_set("product_defaults") {
+   public_deps = [ "//base" ]
+   deps = [
+     "//chrome/browser:browser_features",
++    "//chrome/browser/ui:ui_features",
+     "//components/autofill/core/common",
++    "//components/contextual_tasks/public:feature_list",
++    "//components/lens:features",
+     "//components/network_time",
++    "//components/password_manager/core/common",
+     "//components/performance_manager",
+     "//components/pref_registry",
+     "//components/prefs",
+diff --git a/chrome/browser/ignis/product_defaults.cc b/chrome/browser/ignis/product_defaults.cc
+index 126c643f2a..f62a5866a1 100644
+--- a/chrome/browser/ignis/product_defaults.cc
++++ b/chrome/browser/ignis/product_defaults.cc
+@@ -9,7 +9,11 @@
+ #include "base/values.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_features.h"
++#include "chrome/browser/ui/ui_features.h"
+ #include "components/autofill/core/common/autofill_debug_features.h"
++#include "components/contextual_tasks/public/features.h"
++#include "components/lens/lens_features.h"
++#include "components/password_manager/core/common/password_manager_pref_names.h"
+ #include "components/network_time/network_time_tracker.h"
+ #include "components/performance_manager/public/user_tuning/prefs.h"
+ #include "components/pref_registry/pref_registry_syncable.h"
+@@ -113,6 +117,19 @@ void AppendFeatureOverrides(
+       std::cref(switches::kSkipListAccountsWithoutGaiaCookies),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE);
+ 
++  // Lens sends the picture of the page to Google with an API key; Ignis has
++  // none, so it could only fail.
++  overrides.emplace_back(std::cref(lens::features::kLensOverlay),
++                         base::FeatureList::OVERRIDE_DISABLE_FEATURE);
++
++  // No sync, so the side panel has no tabs of other devices to show.
++  overrides.emplace_back(std::cref(features::kTabsFromOtherDevicesSidePanel),
++                         base::FeatureList::OVERRIDE_DISABLE_FEATURE);
++
++  // The side panel of Google's AI search, which Lens opens; neither works here.
++  overrides.emplace_back(std::cref(contextual_tasks::kContextualTasksSidePanel),
++                         base::FeatureList::OVERRIDE_DISABLE_FEATURE);
++
+   // Protections that are off in the source. Chrome gets them switched on by a
+   // server of Google, which Ignis never asks. A build without these lines ran
+   // its network process on Windows without a sandbox.
+@@ -149,6 +166,11 @@ void AppendFeatureOverrides(
+ }
+ 
+ void OverrideProfilePrefDefaults(user_prefs::PrefRegistrySyncable* registry) {
++  // The check of saved passwords against leaks is a Google service. Off, so
++  // that nothing about a password is sent and nothing claims it was checked.
++  registry->SetDefaultPrefValue(
++      password_manager::prefs::kPasswordLeakDetectionEnabled,
++      base::Value(false));
+   // A plain default search engine that is not Google's: no Google search page
+   // on the new-tab page, no Google logo and one-box, no Google suggest request
+   // with a client id (see the list above).
+diff --git a/chrome/browser/resources/history/app.html.ts b/chrome/browser/resources/history/app.html.ts
+index dd4a495ac5..c859466e64 100644
+--- a/chrome/browser/resources/history/app.html.ts
++++ b/chrome/browser/resources/history/app.html.ts
+@@ -131,6 +131,9 @@ export function getHtml(this: HistoryAppElement) {
+       </cr-drawer>
+     `}">
+ </cr-lazy-render-lit>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>history-sync-promo, history-cross-device-signin-promo { display: none !important; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+   // clang-format on
+ }
+diff --git a/chrome/browser/resources/history/side_bar.html.ts b/chrome/browser/resources/history/side_bar.html.ts
+index f2384bffe5..bbb033c85e 100644
+--- a/chrome/browser/resources/history/side_bar.html.ts
++++ b/chrome/browser/resources/history/side_bar.html.ts
+@@ -52,6 +52,9 @@ export function getHtml(this: HistorySideBarElement) {
+     --></div>
+   </div>
+ </div>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#syncedTabs { display: none !important; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+   // clang-format on
+ }
+diff --git a/chrome/browser/resources/history/synced_device_manager.html.ts b/chrome/browser/resources/history/synced_device_manager.html.ts
+index f3a2d0a5a4..ef45959604 100644
+--- a/chrome/browser/resources/history/synced_device_manager.html.ts
++++ b/chrome/browser/resources/history/synced_device_manager.html.ts
+@@ -160,6 +160,9 @@ ${this.shouldShowHistorySyncOptIn_() ? html`
+       </cr-action-menu>
+     `}">
+ </cr-lazy-render-lit>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#signInGuide, #history-sync-optin { display: none !important; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+   // clang-format on
+ }
+diff --git a/chrome/browser/resources/password_manager/checkup_section.html b/chrome/browser/resources/password_manager/checkup_section.html
+index cfb8297b28..b951aed540 100644
+--- a/chrome/browser/resources/password_manager/checkup_section.html
++++ b/chrome/browser/resources/password_manager/checkup_section.html
+@@ -1,3 +1,6 @@
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#compromisedRow { display: none !important; }</style>
++<!-- </if> -->
+ <h2 class="page-title">$i18n{checkupTitle}</h2>
+ <div id="checkupContent" class="card">
+   <div id="illustartion" role="presentation">
+diff --git a/chrome/browser/resources/settings/a11y_page/live_caption.html.ts b/chrome/browser/resources/settings/a11y_page/live_caption.html.ts
+index f0c2e8c705..cc56fdb660 100644
+--- a/chrome/browser/resources/settings/a11y_page/live_caption.html.ts
++++ b/chrome/browser/resources/settings/a11y_page/live_caption.html.ts
+@@ -157,5 +157,8 @@ ${this.showAddLanguagesDialog_ ? html`
+     `}">
+ </cr-lazy-render-lit>
+ </if>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>settings-live-translate { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/autofill_page/autofill_page.html.ts b/chrome/browser/resources/settings/autofill_page/autofill_page.html.ts
+index d53009dd34..afd2b75547 100644
+--- a/chrome/browser/resources/settings/autofill_page/autofill_page.html.ts
++++ b/chrome/browser/resources/settings/autofill_page/autofill_page.html.ts
+@@ -83,5 +83,8 @@ export function getHtml(this: SettingsAutofillPageElement) {
+     </cr-link-row>
+   </div>
+ </settings-section>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#googleWalletButton, #googleAccountButton, settings-section:has(> collapsible-autofill-settings-card) { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/autofill_page/autofill_page_v2.html.ts b/chrome/browser/resources/settings/autofill_page/autofill_page_v2.html.ts
+index 4a904493a8..0e142686f6 100644
+--- a/chrome/browser/resources/settings/autofill_page/autofill_page_v2.html.ts
++++ b/chrome/browser/resources/settings/autofill_page/autofill_page_v2.html.ts
+@@ -70,5 +70,8 @@ export function getHtml(this: SettingsAutofillPageV2Element) {
+       start-icon="settings20:google" external>
+   </cr-link-row>
+ </settings-section>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#googleWalletButton, #googleAccountButton, settings-section:has(> collapsible-autofill-settings-card) { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/autofill_page/payments/payments_page.html.ts b/chrome/browser/resources/settings/autofill_page/payments/payments_page.html.ts
+index 99df10543a..8550a65373 100644
+--- a/chrome/browser/resources/settings/autofill_page/payments/payments_page.html.ts
++++ b/chrome/browser/resources/settings/autofill_page/payments/payments_page.html.ts
+@@ -241,5 +241,8 @@ export function getHtml(this: SettingsPaymentsPageElement) {
+   </div>
+ 
+ </settings-subpage>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#cardBenefitsToggle, #manageLink { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/clear_browsing_data_dialog/clear_browsing_data_dialog.html.ts b/chrome/browser/resources/settings/clear_browsing_data_dialog/clear_browsing_data_dialog.html.ts
+index 114dfb31df..208ff1a07e 100644
+--- a/chrome/browser/resources/settings/clear_browsing_data_dialog/clear_browsing_data_dialog.html.ts
++++ b/chrome/browser/resources/settings/clear_browsing_data_dialog/clear_browsing_data_dialog.html.ts
+@@ -91,5 +91,8 @@ ${this.showOtherGoogleDataDialog_ ? html`
+       @cancel="${this.onOtherGoogleDataDialogCancel_}">
+   </settings-other-google-data-dialog>
+ ` : ''}
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#manageOtherGoogleDataRow { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/icons.html.ts b/chrome/browser/resources/settings/icons.html.ts
+index b8bed977db..aa6d454e51 100644
+--- a/chrome/browser/resources/settings/icons.html.ts
++++ b/chrome/browser/resources/settings/icons.html.ts
+@@ -32,7 +32,12 @@ NOTE: Chrome OS icons go in ./chromeos/os_icons.html.
+       <g id="broken-image"><path d="M4.5 17c-.402 0-.754-.148-1.05-.45-.302-.296-.45-.648-.45-1.05v-11c0-.414.148-.766.45-1.059A1.45 1.45 0 0 1 4.5 3h11c.414 0 .766.148 1.059.441.293.293.441.645.441 1.059v11c0 .402-.148.754-.441 1.05-.293.302-.645.45-1.059.45Zm1-6.313 2.484-2.484a.716.716 0 0 1 .52-.223c.195 0 .371.075.516.227l2.48 2.48 2.484-2.484a.716.716 0 0 1 .52-.223c.195 0 .371.075.516.227l.48.48V4.5h-11v5.188Zm-1 4.813h11v-4.688l-1-1-2.484 2.485a.716.716 0 0 1-.52.223.691.691 0 0 1-.516-.227L8.5 9.813l-2.484 2.484a.716.716 0 0 1-.52.223.691.691 0 0 1-.516-.227l-.48-.48Zm0 0v-5 1.313V4.5Zm0 0"></path></g>
+       <g id="button-auto"><path d="M10 10Zm-6.5 4c-.414 0-.766-.148-1.059-.441A1.443 1.443 0 0 1 2 12.5v-5c0-.414.148-.766.441-1.059A1.443 1.443 0 0 1 3.5 6h6.25c.21 0 .39.07.535.215.145.14.215.32.215.531 0 .211-.07.39-.215.535a.73.73 0 0 1-.535.219H3.5v5h13v-2.25c0-.21.07-.39.215-.535a.713.713 0 0 1 .531-.215c.211 0 .39.07.535.215a.73.73 0 0 1 .219.535v2.25c0 .414-.148.766-.441 1.059A1.443 1.443 0 0 1 16.5 14Zm12-6c-.082 0-.14-.043-.168-.125a4.242 4.242 0 0 0-1.156-2.05 4.325 4.325 0 0 0-2.059-1.165C12.04 4.637 12 4.582 12 4.5c0-.098.043-.152.125-.168a4.242 4.242 0 0 0 2.05-1.156 4.325 4.325 0 0 0 1.165-2.059c.023-.078.078-.117.16-.117.098 0 .152.043.168.125a4.414 4.414 0 0 0 1.168 2.043c.574.574 1.254.96 2.047 1.168.078.012.117.066.117.164 0 .082-.043.14-.125.168a4.242 4.242 0 0 0-2.05 1.156 4.286 4.286 0 0 0-1.16 2.059c-.013.078-.067.117-.165.117Zm0 0"></path></g>
+       <g id="checklist"><path d="m4.813 13.375 3.019-3.02a.729.729 0 0 1 1.063 0 .752.752 0 0 1 0 1.082l-3.54 3.543a.7.7 0 0 1-.52.227.72.72 0 0 1-.522-.227L2.52 13.187a.718.718 0 0 1-.227-.519.72.72 0 0 1 .227-.523.73.73 0 0 1 .53-.227c.204 0 .384.078.54.234Zm.019-6.5 3-3a.76.76 0 0 1 .531-.238.688.688 0 0 1 .532.218.752.752 0 0 1 0 1.082L5.355 8.48a.7.7 0 0 1-.52.227.72.72 0 0 1-.522-.227L2.52 6.687a.702.702 0 0 1-.22-.53.773.773 0 0 1 .243-.532.729.729 0 0 1 1.062 0ZM11.75 14c-.21 0-.39-.07-.535-.215a.713.713 0 0 1-.215-.531c0-.211.07-.39.215-.535a.73.73 0 0 1 .535-.219h5.5c.21 0 .39.07.535.215.145.14.215.32.215.531 0 .211-.07.39-.215.535a.73.73 0 0 1-.535.219Zm0-6.5c-.21 0-.39-.07-.535-.215A.713.713 0 0 1 11 6.754c0-.211.07-.39.215-.535A.73.73 0 0 1 11.75 6h5.5c.21 0 .39.07.535.215.145.14.215.32.215.531 0 .211-.07.39-.215.535a.73.73 0 0 1-.535.219Zm0 0"></path></g>
++<!-- <if expr="not _is_ignis_branded"> -->
+       <g id="chrome-product"><path d="M7.875 12.145c.582.585 1.293.875 2.125.875.832 0 1.543-.29 2.125-.875.582-.582.875-1.29.875-2.125 0-.832-.293-1.54-.875-2.125A2.898 2.898 0 0 0 10 7.02c-.832 0-1.543.293-2.125.875A2.904 2.904 0 0 0 7 10.02c0 .835.293 1.543.875 2.125ZM10 14.52c.152 0 .309-.004.469-.008.16-.008.316-.032.469-.075l-2.043 3.5c-2-.222-3.649-1.09-4.946-2.605C2.65 13.82 2 12.047 2 10.02c0-.598.066-1.184.2-1.758a7.92 7.92 0 0 1 .593-1.7l3.332 5.708c.39.71.93 1.261 1.625 1.656a4.446 4.446 0 0 0 2.25.594Zm0-9c-.984 0-1.863.293-2.637.875a4.597 4.597 0 0 0-1.613 2.25l-2.043-3.54a7.443 7.443 0 0 1 2.762-2.28A7.998 7.998 0 0 1 10 2.02c1.32 0 2.563.312 3.73.937a8.133 8.133 0 0 1 2.875 2.563Zm7.418 1.5c.207.488.355.98.445 1.48.09.5.137 1.008.137 1.52 0 2.152-.695 3.964-2.082 5.43-1.39 1.464-3.16 2.316-5.313 2.55l3.27-5.73c.195-.348.348-.707.457-1.082a4.238 4.238 0 0 0-.145-2.77 4.897 4.897 0 0 0-.855-1.398Zm0 0"></path></g>
++<!-- </if> -->
++<!-- <if expr="_is_ignis_branded"> -->
++      <g id="chrome-product" viewBox="0 0 1024 1024" data-ignis-flame><path fill-rule="evenodd" d="M520 96C560 250 760 330 790 560C812 740 690 900 512 912C330 900 214 760 232 592C246 470 320 410 356 330C372 392 404 430 440 446C420 300 470 180 520 96ZM532 470C566 560 660 610 668 724C672 804 610 862 524 862C440 862 376 804 380 724C384 650 440 620 468 560C492 604 512 590 532 470Z"></path></g>
++<!-- </if> -->
+       <g id="credit-card"><path d="M18 5.5v9c0 .402-.148.754-.441 1.05-.293.302-.645.45-1.059.45h-13c-.402 0-.754-.148-1.05-.45-.302-.296-.45-.648-.45-1.05v-9c0-.402.148-.754.45-1.05.296-.302.648-.45 1.05-.45h13c.414 0 .766.148 1.059.45.293.296.441.648.441 1.05ZM3.5 7h13V5.5h-13Zm0 3v4.5h13V10Zm0 4.5v-9Zm0 0"></path></g>
+       <g id="dashboard"><path d="M11 6.25V3.73c0-.207.07-.382.21-.52a.698.698 0 0 1 .52-.21h4.532a.718.718 0 0 1 .738.73v2.52c0 .21-.07.39-.21.535a.687.687 0 0 1-.52.215h-4.532a.707.707 0 0 1-.531-.215A.753.753 0 0 1 11 6.25Zm-8 4.02V3.73c0-.207.07-.382.215-.52A.742.742 0 0 1 3.754 3H8.27c.195 0 .367.07.511.21A.69.69 0 0 1 9 3.73v6.54a.704.704 0 0 1-.219.511.704.704 0 0 1-.511.219H3.754a.733.733 0 0 1-.54-.219A.7.7 0 0 1 3 10.27Zm8 5.98v-6.5c0-.21.07-.39.21-.535A.687.687 0 0 1 11.73 9h4.532c.215 0 .39.07.531.215A.753.753 0 0 1 17 9.75v6.5c0 .21-.07.39-.21.535a.687.687 0 0 1-.52.215h-4.532a.707.707 0 0 1-.531-.215.753.753 0 0 1-.207-.535Zm-8 0v-2.543c0-.207.07-.379.215-.52a.756.756 0 0 1 .539-.207H8.27c.195 0 .367.07.511.207.145.141.219.313.219.52v2.543a.73.73 0 0 1-.219.535.7.7 0 0 1-.511.215H3.754a.73.73 0 0 1-.54-.215A.727.727 0 0 1 3 16.25ZM4.5 9.5h3v-5h-3Zm8 6h3v-5h-3Zm0-9.98h3V4.5h-3Zm-8 9.98h3v-1.02h-3Zm3-6Zm5-3.98Zm0 4.98Zm-5 3.98Zm0 0"></path></g>
+       <g id="bar-chart"><path d="M13.754 16c-.211 0-.39-.07-.535-.215A.73.73 0 0 1 13 15.25v-4.5c0-.21.07-.39.215-.535A.721.721 0 0 1 13.75 10h1.496c.211 0 .39.07.535.215a.73.73 0 0 1 .219.535v4.5c0 .21-.07.39-.215.535a.721.721 0 0 1-.535.215Zm-4.5 0c-.211 0-.39-.07-.535-.215a.73.73 0 0 1-.219-.535V4.758a.73.73 0 0 1 .215-.54A.725.725 0 0 1 9.25 4h1.496c.211 0 .39.07.535.215a.73.73 0 0 1 .219.535v10.492a.73.73 0 0 1-.215.54.725.725 0 0 1-.535.218Zm-4.5 0c-.211 0-.39-.07-.535-.215A.73.73 0 0 1 4 15.25V8.746c0-.207.07-.383.215-.527A.725.725 0 0 1 4.75 8h1.496c.211 0 .39.07.535.215A.73.73 0 0 1 7 8.75v6.504c0 .207-.07.383-.215.527A.725.725 0 0 1 6.25 16Zm0 0"></path></g>
+@@ -268,7 +273,12 @@ NOTE: Chrome OS icons go in ./chromeos/os_icons.html.
+       <g id="broken-image"><path fill-rule="evenodd" clip-rule="evenodd" d="M15.8333 2.5H4.16667C3.25 2.5 2.5 3.25 2.5 4.16667V15.8333C2.5 16.75 3.25 17.5 4.16667 17.5H15.8333C16.75 17.5 17.5 16.75 17.5 15.8333V4.16667C17.5 3.25 16.75 2.5 15.8333 2.5ZM15.8333 4.16667V9.29167L14 7L11.3333 10.3333L8.66667 7L6 10.3333L4.16667 8.04167V4.16667H15.8333ZM4.16667 10.7083V15.8333H15.8417V11.9583L14.0083 9.66667L11.3333 13L8.66667 9.66667L6 13L4.16667 10.7083Z"></path></g>
+       <g id="button-auto" viewBox="0 -960 960 960"><path d="M480-480ZM160-280q-33 0-56.5-23.5T80-360v-240q0-33 23.5-56.5T160-680h320v80H160v240h640v-120h80v120q0 33-23.5 56.5T800-280H160Zm580-280q-6 0-8-6-16-61-60.5-105.5T566-732q-6-2-6-8 0-7 6-8 61-16 105.5-60.5T732-914q2-6 8-6 7 0 8 6 17 61 61 105.5T914-748q6 1 6 8 0 6-6 8-61 16-105.5 60.5T748-566q-1 6-8 6Z"></path></g>
+       <g id="checklist"><path d="M4.833 15.5 2 12.667l1.062-1.063 1.75 1.771 3.542-3.542 1.084 1.063Zm0-6.5L2 6.167l1.062-1.063 1.771 1.771 3.521-3.542 1.084 1.063ZM11 14v-1.5h7V14Zm0-6.5V6h7v1.5Z"></path></g>
++<!-- <if expr="not _is_ignis_branded"> -->
+       <g id="chrome-product"><path d="M6.875 10.0208C6.875 10.8958 7.17361 11.6389 7.77083 12.25C8.38194 12.8472 9.125 13.1458 10 13.1458C10.875 13.1458 11.6111 12.8472 12.2083 12.25C12.8194 11.6389 13.125 10.8958 13.125 10.0208C13.125 9.14583 12.8194 8.40972 12.2083 7.8125C11.6111 7.20139 10.875 6.89583 10 6.89583C9.125 6.89583 8.38194 7.20139 7.77083 7.8125C7.17361 8.40972 6.875 9.14583 6.875 10.0208ZM10 14.7083C10.1528 14.7083 10.3125 14.7083 10.4792 14.7083C10.6458 14.6944 10.8125 14.6667 10.9792 14.625L8.85417 18.25C6.78472 18.0139 5.06944 17.1111 3.70833 15.5417C2.36111 13.9722 1.6875 12.1319 1.6875 10.0208C1.6875 9.40972 1.75694 8.80556 1.89583 8.20833C2.03472 7.61111 2.24306 7.02083 2.52083 6.4375L5.97917 12.3542C6.38194 13.0903 6.94444 13.6667 7.66667 14.0833C8.38889 14.5 9.16667 14.7083 10 14.7083ZM10 5.33333C8.97222 5.33333 8.05556 5.63889 7.25 6.25C6.44444 6.84722 5.88889 7.625 5.58333 8.58333L3.45833 4.91667C4.22222 3.90278 5.17361 3.11805 6.3125 2.5625C7.46528 1.99305 8.69444 1.70833 10 1.70833C11.375 1.70833 12.6667 2.03472 13.875 2.6875C15.0833 3.32639 16.0694 4.20833 16.8333 5.33333H10ZM17.6875 6.89583C17.9097 7.40972 18.0694 7.93056 18.1667 8.45833C18.2639 8.97222 18.3125 9.49306 18.3125 10.0208C18.3125 12.2569 17.5903 14.1389 16.1458 15.6667C14.7014 17.1806 12.8681 18.0556 10.6458 18.2917L14.0208 12.3542C14.2292 11.9931 14.3889 11.6181 14.5 11.2292C14.625 10.8403 14.6875 10.4375 14.6875 10.0208C14.6875 9.4375 14.5764 8.88194 14.3542 8.35417C14.1458 7.8125 13.8542 7.32639 13.4792 6.89583H17.6875Z"></path></g>
++<!-- </if> -->
++<!-- <if expr="_is_ignis_branded"> -->
++      <g id="chrome-product" viewBox="0 0 1024 1024" data-ignis-flame><path fill-rule="evenodd" d="M520 96C560 250 760 330 790 560C812 740 690 900 512 912C330 900 214 760 232 592C246 470 320 410 356 330C372 392 404 430 440 446C420 300 470 180 520 96ZM532 470C566 560 660 610 668 724C672 804 610 862 524 862C440 862 376 804 380 724C384 650 440 620 468 560C492 604 512 590 532 470Z"></path></g>
++<!-- </if> -->
+       <g id="credit-card"><path d="M16.4,4 L3.6,4 C2.716,4 2.008,4.7271875 2.008,5.625 L2,15.375 C2,16.2728125 2.716,17 3.6,17 L16.4,17 C17.284,17 18,16.2728125 18,15.375 L18,5.625 C18,4.7271875 17.284,4 16.4,4 Z M16.5,15 L3.5,15 L3.5,10 L16.5,10 L16.5,15 Z M16.5,7 L3.5,7 L3.5,5.5 L16.5,5.5 L16.5,7 Z"></path></g>
+       <g id="dashboard"><path d="M3 10.5V4.5C3 4.08333 3.14583 3.72917 3.4375 3.4375C3.74306 3.14583 4.09722 3 4.5 3H9.25V10.5H3ZM10.75 3H15.5C15.9167 3 16.2708 3.14583 16.5625 3.4375C16.8542 3.72917 17 4.08333 17 4.5V8H10.75V3ZM10.75 17V9.5H17V15.5C17 15.9028 16.8542 16.2569 16.5625 16.5625C16.2708 16.8542 15.9167 17 15.5 17H10.75ZM3 12H9.25V17H4.5C4.09722 17 3.74306 16.8542 3.4375 16.5625C3.14583 16.2569 3 15.9028 3 15.5V12ZM4.5 9H7.75V4.5H4.5V9ZM12.25 6.5H15.5V4.5H12.25V6.5ZM12.25 11V15.5H15.5V11H12.25ZM4.5 13.5V15.5H7.75V13.5H4.5Z"></path></g>
+       <g id="bar-chart"><path d="M0 0h20v20H0z" fill="none" fill-rule="evenodd"></path><path d="M6.5 7v9H4V7h2.5zm5-3v12H9V4h2.5zm5 7v5H14v-5h2.5z"></path></g>
+diff --git a/chrome/browser/resources/settings/languages_page/languages_page.html.ts b/chrome/browser/resources/settings/languages_page/languages_page.html.ts
+index 74fa2376ad..bd7f40a85e 100644
+--- a/chrome/browser/resources/settings/languages_page/languages_page.html.ts
++++ b/chrome/browser/resources/settings/languages_page/languages_page.html.ts
+@@ -125,5 +125,8 @@ export function getHtml(this: SettingsLanguagesPageElement) {
+     </relaunch-confirmation-dialog>
+   ` : ''}
+ </settings-section>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>.target-info { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/languages_page/languages_page_index.html.ts b/chrome/browser/resources/settings/languages_page/languages_page_index.html.ts
+index a0875b63fc..cd3c4e05d3 100644
+--- a/chrome/browser/resources/settings/languages_page/languages_page_index.html.ts
++++ b/chrome/browser/resources/settings/languages_page/languages_page_index.html.ts
+@@ -26,5 +26,8 @@ export function getHtml(this: SettingsLanguagesPageIndexElement) {
+   </settings-edit-dictionary-page>
+ </if>
+ </cr-view-manager>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>settings-translate-page { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/people_page/people_page.html.ts b/chrome/browser/resources/settings/people_page/people_page.html.ts
+index 62ecdd2164..f8922cfe5e 100644
+--- a/chrome/browser/resources/settings/people_page/people_page.html.ts
++++ b/chrome/browser/resources/settings/people_page/people_page.html.ts
+@@ -140,5 +140,8 @@ ${this.showImportDataDialog_ ? html`
+ <cr-toast duration="3000" id="toast">
+   <span>$i18n{syncSettingsSavedToast}</span>
+ </cr-toast>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#toast { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/privacy_page/personalization_options.html.ts b/chrome/browser/resources/settings/privacy_page/personalization_options.html.ts
+index 21fac0e4ef..b1dcd9b619 100644
+--- a/chrome/browser/resources/settings/privacy_page/personalization_options.html.ts
++++ b/chrome/browser/resources/settings/privacy_page/personalization_options.html.ts
+@@ -167,5 +167,8 @@ ${this.shouldShowRelaunchDialog ? html`
+   <div>$i18n{chromeSigninChoiceToast}</div>
+ </cr-toast>
+ </if>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#signinAllowedToggle, #chromeSigninUserChoiceSetting, #urlCollectionToggle { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/privacy_page/security/security_page.html.ts b/chrome/browser/resources/settings/privacy_page/security/security_page.html.ts
+index cf9a23f5e9..a7d918f287 100644
+--- a/chrome/browser/resources/settings/privacy_page/security/security_page.html.ts
++++ b/chrome/browser/resources/settings/privacy_page/security/security_page.html.ts
+@@ -230,5 +230,11 @@ export function getHtml(this: SettingsSecurityPageElement) {
+     </settings-simple-confirmation-dialog>
+   ` : ''}
+ </settings-subpage>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#passwordsLeakToggle, #safeBrowsingEnhanced, #advancedProtectionProgramLink { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
++<!-- <if expr="_ignis_no_safe_browsing"> -->
++<style>#safeBrowsingSection { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/safety_hub/safety_hub_page.html.ts b/chrome/browser/resources/settings/safety_hub/safety_hub_page.html.ts
+index 03440d7ab2..7bc1d66624 100644
+--- a/chrome/browser/resources/settings/safety_hub/safety_hub_page.html.ts
++++ b/chrome/browser/resources/settings/safety_hub/safety_hub_page.html.ts
+@@ -67,5 +67,11 @@ export function getHtml(this: SettingsSafetyHubPageElement) {
+   ` : ''}
+ </if>
+ </settings-subpage>
++<!-- <if expr="_is_ignis_branded"> -->
++<style>#passwords { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
++<!-- <if expr="_ignis_no_safe_browsing"> -->
++<style>#safeBrowsing, #userEducationModule { display: none !important; --ignis-gone: 1; }</style>
++<!-- </if> -->
+ <!--_html_template_end_-->`;
+ }
+diff --git a/chrome/browser/resources/settings/search_settings.ts b/chrome/browser/resources/settings/search_settings.ts
+index dc64aa8f40..5f6c6762b3 100644
+--- a/chrome/browser/resources/settings/search_settings.ts
++++ b/chrome/browser/resources/settings/search_settings.ts
+@@ -92,6 +92,12 @@ function findAndHighlightMatches(request: SearchRequest, root: Node): number {
+           element.hasAttribute('hidden') || element.style.display === 'none') {
+         return;
+       }
++      // <if expr="_is_ignis_branded">
++      // What an Ignis page hides with a style rule is no search result.
++      if (getComputedStyle(element).getPropertyValue('--ignis-gone')) {
++        return;
++      }
++      // </if>
+     }
+ 
+     if (node.nodeType === Node.TEXT_NODE) {
+diff --git a/chrome/browser/safe_browsing/safe_browsing_service.cc b/chrome/browser/safe_browsing/safe_browsing_service.cc
+index 3b50f849c3..c50898454c 100644
+--- a/chrome/browser/safe_browsing/safe_browsing_service.cc
++++ b/chrome/browser/safe_browsing/safe_browsing_service.cc
+@@ -22,6 +22,7 @@
+ #include "base/threading/thread_restrictions.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
++#include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/download/download_item_warning_data.h"
+@@ -231,12 +232,16 @@ base::FilePath SafeBrowsingServiceImpl::GetBaseFilename() {
+ 
+ // static
+ bool SafeBrowsingServiceImpl::IsUserEligibleForESBPromo(Profile* profile) {
++#if BUILDFLAG(IGNIS_BRANDING)
++  return false;  // Ignis: enhanced protection is not offered.
++#else
+   if (IsSafeBrowsingPolicyManaged(*profile->GetPrefs()) ||
+       profile->IsOffTheRecord()) {
+     return false;
+   }
+   return GetSafeBrowsingState(*profile->GetPrefs()) ==
+          SafeBrowsingState::STANDARD_PROTECTION;
++#endif
+ }
+ 
+ SafeBrowsingServiceImpl::ProfileState::ProfileState() = default;
+diff --git a/chrome/browser/ui/tabs/remote_tabs_menu_util.cc b/chrome/browser/ui/tabs/remote_tabs_menu_util.cc
+index 0517fad91c..1ddffeec15 100644
+--- a/chrome/browser/ui/tabs/remote_tabs_menu_util.cc
++++ b/chrome/browser/ui/tabs/remote_tabs_menu_util.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/metrics/user_metrics.h"
++#include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/favicon/favicon_utils.h"
+@@ -60,6 +61,9 @@ void OnRemoteTabFaviconAvailable(
+ }  // namespace
+ 
+ bool ShouldShowTabsFromOtherDevices(Profile* profile) {
++#if BUILDFLAG(IGNIS_BRANDING)
++  return false;  // Ignis: no sync, so there are no other devices.
++#else
+ #if !BUILDFLAG(IS_CHROMEOS)
+   if (syncer::IsReplaceSyncPromosWithSignInPromosEnabled()) {
+     syncer::SyncService* sync_service =
+@@ -96,6 +100,7 @@ bool ShouldShowTabsFromOtherDevices(Profile* profile) {
+   }
+ #endif  // !BUILDFLAG(IS_CHROMEOS)
+   return true;
++#endif
+ }
+ 
+ ui::ImageModel GetDeviceFormFactorIcon(
+diff --git a/chrome/browser/ui/toolbar/app_menu_model.cc b/chrome/browser/ui/toolbar/app_menu_model.cc
+index 8a1d52f8b1..cf08f91495 100644
+--- a/chrome/browser/ui/toolbar/app_menu_model.cc
++++ b/chrome/browser/ui/toolbar/app_menu_model.cc
+@@ -2440,8 +2440,11 @@ void AppMenuModel::Build() {
+     }
+   }
+ 
++#if !BUILDFLAG(IGNIS_BRANDING)
++  // Translate needs a Google API key; Ignis has none.
+   AddItemWithStringIdAndVectorIcon(this, IDC_SHOW_TRANSLATE, IDS_SHOW_TRANSLATE,
+                                    vector_icons::kGTranslateIcon);
++#endif
+ 
+   CreateFindAndEditSubMenu();
+ 
+diff --git a/chrome/browser/ui/views/profiles/profile_menu_view.cc b/chrome/browser/ui/views/profiles/profile_menu_view.cc
+index cea9a0572a..bc3a138396 100644
+--- a/chrome/browser/ui/views/profiles/profile_menu_view.cc
++++ b/chrome/browser/ui/views/profiles/profile_menu_view.cc
+@@ -1196,7 +1196,9 @@ void ProfileMenuView::BuildFeatureButtons() {
+    !identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSync))
+       ? MaybeBuildChromeAccountSettingsButton()
+       : MaybeBuildChromeAccountSettingsButtonWithSync();
++#if !BUILDFLAG(IGNIS_BRANDING)  // no Google services
+   MaybeBuildGoogleServicesSettingsButton();
++#endif
+   MaybeBuildCloseBrowsersButton();
+   MaybeBuildSignoutButton();
+ }
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index f7eca2dda7..f8b2b34fef 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -4640,6 +4640,18 @@ void AddLocalizedStrings(content::WebUIDataSource* html_source,
+   policy_indicator::AddLocalizedStrings(html_source);
+   AddSecurityKeysStrings(html_source);
+ 
++#if BUILDFLAG(IGNIS_BRANDING)
++  // No Google account and no Google service: the section is the profile, the
++  // page of "Google services" has one switch that works, and the line about
++  // security must not name Safe Browsing.
++  html_source->AddLocalizedString("peoplePageTitle",
++                                  IDS_OVERFLOW_MENU_ITEM_TEXT_PROFILE);
++  html_source->AddLocalizedString("googleServicesPageTitle",
++                                  IDS_SETTINGS_SUGGEST_PREF);
++  html_source->AddString("securityPageDescription", "");
++  html_source->AddString("yourSavedInfoRelatedServicesTitle", "");
++#endif
++
+   html_source->UseStringsJs();
+ }
+ 
+diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
+index 8b71e2d226..4f5669febc 100644
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -695,6 +695,13 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
+   html_source->AddBoolean("showAiPageAiFeatureSection",
+                           show_ai_features_section);
+ 
++#if BUILDFLAG(IGNIS_BRANDING)
++  // Every AI feature of the page needs Google's servers or an account. The
++  // privacy guide walks a person through Safe Browsing and history sync.
++  html_source->AddBoolean("showAiPage", false);
++  html_source->AddBoolean("showPrivacyGuide", false);
++#endif
++
+   html_source->AddBoolean("replaceSyncPromosWithSignInPromos",
+                           syncer::IsReplaceSyncPromosWithSignInPromosEnabled());
+ 
+diff --git a/components/omnibox/browser/BUILD.gn b/components/omnibox/browser/BUILD.gn
+index b5ed1478db..52c7fd513b 100644
+--- a/components/omnibox/browser/BUILD.gn
++++ b/components/omnibox/browser/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/chrome_build.gni")
+ import("//build/buildflag_header.gni")
+ import("//build/config/features.gni")
+ import("//build/config/ui.gni")
+@@ -50,7 +51,6 @@ aggregate_vector_icons("omnibox_vector_icons") {
+     "bookmark_old.icon",
+     "calculator_chrome_refresh_old.icon",
+     "calculator_old.icon",
+-    "chrome_product.icon",
+     "clear_old.icon",
+     "conversion_path.icon",
+     "dino_cr2023_old.icon",
+@@ -88,8 +88,6 @@ aggregate_vector_icons("omnibox_vector_icons") {
+     "page_chrome_refresh_old.icon",
+     "page_info_custom.icon",
+     "price_tracking_disabled_old.icon",
+-    "product_chrome_refresh_old.icon",
+-    "product_old.icon",
+     "prompt_suggestion.icon",
+     "public.icon",
+     "reply_rotated180_custom.icon",
+@@ -119,6 +117,21 @@ aggregate_vector_icons("omnibox_vector_icons") {
+     "wb_sunny_filled.icon",
+   ]
+ 
++  # Chrome's ring; Ignis has its flame under the same names.
++  if (is_ignis_branded) {
++    sources += [
++      "//components/vector_icons/ignis/chrome_product.icon",
++      "//components/vector_icons/ignis/product_chrome_refresh_old.icon",
++      "//components/vector_icons/ignis/product_old.icon",
++    ]
++  } else {
++    sources += [
++      "chrome_product.icon",
++      "product_chrome_refresh_old.icon",
++      "product_old.icon",
++    ]
++  }
++
+   if (is_mac) {
+     sources += [
+       "ios_share.icon",
+diff --git a/components/security_interstitials/content/ssl_blocking_page_base.cc b/components/security_interstitials/content/ssl_blocking_page_base.cc
+index 917f8c6a85..c86ff90f6c 100644
+--- a/components/security_interstitials/content/ssl_blocking_page_base.cc
++++ b/components/security_interstitials/content/ssl_blocking_page_base.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "components/security_interstitials/content/ssl_blocking_page_base.h"
+ 
++#include "build/branding_buildflags.h"
+ #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
+ #include "components/security_interstitials/content/security_interstitial_controller_client.h"
+ #include "components/security_interstitials/core/controller_client.h"
+@@ -34,8 +35,10 @@ SSLBlockingPageBase::SSLBlockingPageBase(
+           web_contents,
+           request_url,
+           std::move(controller_client)),
++      // Ignis: enhanced protection asks Google about each page; never offered.
+       can_show_enhanced_protection_message_(
+-          can_show_enhanced_protection_message) {}
++          can_show_enhanced_protection_message &&
++          !BUILDFLAG(IGNIS_BRANDING)) {}
+ 
+ SSLBlockingPageBase::~SSLBlockingPageBase() = default;
+ 
+diff --git a/components/security_interstitials/core/BUILD.gn b/components/security_interstitials/core/BUILD.gn
+index 097b6d31be..db1061d548 100644
+--- a/components/security_interstitials/core/BUILD.gn
++++ b/components/security_interstitials/core/BUILD.gn
+@@ -54,6 +54,7 @@ static_library("core") {
+   }
+ 
+   deps = [
++    "//build:branding_buildflags",
+     "//base",
+     "//base:i18n",
+     "//components/content_settings/core/browser",
+diff --git a/components/security_interstitials/core/base_safe_browsing_error_ui.h b/components/security_interstitials/core/base_safe_browsing_error_ui.h
+index 6b33d30759..ef117afd73 100644
+--- a/components/security_interstitials/core/base_safe_browsing_error_ui.h
++++ b/components/security_interstitials/core/base_safe_browsing_error_ui.h
+@@ -10,6 +10,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/time/time.h"
+ #include "base/values.h"
++#include "build/branding_buildflags.h"
+ #include "components/security_interstitials/core/controller_client.h"
+ #include "url/gurl.h"
+ 
+@@ -187,8 +188,12 @@ class BaseSafeBrowsingErrorUI {
+   // policy, OR
+   // - if enhanced protection is on
+   bool CanShowEnhancedProtectionMessage() {
++#if BUILDFLAG(IGNIS_BRANDING)
++    return false;  // Ignis: enhanced protection needs Google's servers.
++#else
+     return !is_off_the_record() && is_enhanced_protection_message_enabled() &&
+            !is_safe_browsing_managed() && !is_enhanced_protection_enabled();
++#endif
+   }
+ 
+   SBInterstitialReason interstitial_reason() const {
+diff --git a/components/vector_icons/ignis/chrome_product.icon b/components/vector_icons/ignis/chrome_product.icon
+new file mode 100644
+index 0000000000..16df27d35d
+--- /dev/null
++++ b/components/vector_icons/ignis/chrome_product.icon
+@@ -0,0 +1,18 @@
++// Written by chrome/app/theme/ignis/make_icons.py.
++
++CANVAS_DIMENSIONS, 24,
++MOVE_TO, 12.19, 2.25,
++CUBIC_TO, 13.12, 5.86, 17.81, 7.73, 18.52, 13.12,
++CUBIC_TO, 19.03, 17.34, 16.17, 21.09, 12.00, 21.38,
++CUBIC_TO, 7.73, 21.09, 5.02, 17.81, 5.44, 13.88,
++CUBIC_TO, 5.77, 11.02, 7.50, 9.61, 8.34, 7.73,
++CUBIC_TO, 8.72, 9.19, 9.47, 10.08, 10.31, 10.45,
++CUBIC_TO, 9.84, 7.03, 11.02, 4.22, 12.19, 2.25,
++CLOSE,
++MOVE_TO, 12.47, 11.02,
++CUBIC_TO, 13.27, 13.12, 15.47, 14.30, 15.66, 16.97,
++CUBIC_TO, 15.75, 18.84, 14.30, 20.20, 12.28, 20.20,
++CUBIC_TO, 10.31, 20.20, 8.81, 18.84, 8.91, 16.97,
++CUBIC_TO, 9.00, 15.23, 10.31, 14.53, 10.97, 13.12,
++CUBIC_TO, 11.53, 14.16, 12.00, 13.83, 12.47, 11.02,
++CLOSE
+diff --git a/components/vector_icons/ignis/product_chrome_refresh_old.icon b/components/vector_icons/ignis/product_chrome_refresh_old.icon
+new file mode 100644
+index 0000000000..16df27d35d
+--- /dev/null
++++ b/components/vector_icons/ignis/product_chrome_refresh_old.icon
+@@ -0,0 +1,18 @@
++// Written by chrome/app/theme/ignis/make_icons.py.
++
++CANVAS_DIMENSIONS, 24,
++MOVE_TO, 12.19, 2.25,
++CUBIC_TO, 13.12, 5.86, 17.81, 7.73, 18.52, 13.12,
++CUBIC_TO, 19.03, 17.34, 16.17, 21.09, 12.00, 21.38,
++CUBIC_TO, 7.73, 21.09, 5.02, 17.81, 5.44, 13.88,
++CUBIC_TO, 5.77, 11.02, 7.50, 9.61, 8.34, 7.73,
++CUBIC_TO, 8.72, 9.19, 9.47, 10.08, 10.31, 10.45,
++CUBIC_TO, 9.84, 7.03, 11.02, 4.22, 12.19, 2.25,
++CLOSE,
++MOVE_TO, 12.47, 11.02,
++CUBIC_TO, 13.27, 13.12, 15.47, 14.30, 15.66, 16.97,
++CUBIC_TO, 15.75, 18.84, 14.30, 20.20, 12.28, 20.20,
++CUBIC_TO, 10.31, 20.20, 8.81, 18.84, 8.91, 16.97,
++CUBIC_TO, 9.00, 15.23, 10.31, 14.53, 10.97, 13.12,
++CUBIC_TO, 11.53, 14.16, 12.00, 13.83, 12.47, 11.02,
++CLOSE
+diff --git a/components/vector_icons/ignis/product_old.icon b/components/vector_icons/ignis/product_old.icon
+new file mode 100644
+index 0000000000..16df27d35d
+--- /dev/null
++++ b/components/vector_icons/ignis/product_old.icon
+@@ -0,0 +1,18 @@
++// Written by chrome/app/theme/ignis/make_icons.py.
++
++CANVAS_DIMENSIONS, 24,
++MOVE_TO, 12.19, 2.25,
++CUBIC_TO, 13.12, 5.86, 17.81, 7.73, 18.52, 13.12,
++CUBIC_TO, 19.03, 17.34, 16.17, 21.09, 12.00, 21.38,
++CUBIC_TO, 7.73, 21.09, 5.02, 17.81, 5.44, 13.88,
++CUBIC_TO, 5.77, 11.02, 7.50, 9.61, 8.34, 7.73,
++CUBIC_TO, 8.72, 9.19, 9.47, 10.08, 10.31, 10.45,
++CUBIC_TO, 9.84, 7.03, 11.02, 4.22, 12.19, 2.25,
++CLOSE,
++MOVE_TO, 12.47, 11.02,
++CUBIC_TO, 13.27, 13.12, 15.47, 14.30, 15.66, 16.97,
++CUBIC_TO, 15.75, 18.84, 14.30, 20.20, 12.28, 20.20,
++CUBIC_TO, 10.31, 20.20, 8.81, 18.84, 8.91, 16.97,
++CUBIC_TO, 9.00, 15.23, 10.31, 14.53, 10.97, 13.12,
++CUBIC_TO, 11.53, 14.16, 12.00, 13.83, 12.47, 11.02,
++CLOSE
+diff --git a/tools/grit/grit_args.gni b/tools/grit/grit_args.gni
+index cd2b6b9337..bc3cd81af7 100644
+--- a/tools/grit/grit_args.gni
++++ b/tools/grit/grit_args.gni
+@@ -23,6 +23,8 @@ _grit_defines = [
+   "SHARED_INTERMEDIATE_DIR=" + shared_intermediate_dir,
+   "_google_chrome=${is_chrome_branded}",
+   "_is_chrome_for_testing_branded=${is_chrome_for_testing_branded}",
++  "_is_ignis_branded=${is_ignis_branded}",
++  "_ignis_no_safe_browsing=${ignis_no_safe_browsing}",
+ 
+   # This is related to Chrome OS.
+   "reven=${is_reven}",
+diff --git a/ui/message_center/BUILD.gn b/ui/message_center/BUILD.gn
+index 2aff2d0ce4..94cddfeed1 100644
+--- a/ui/message_center/BUILD.gn
++++ b/ui/message_center/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/chrome_build.gni")
+ import("//build/config/ui.gni")
+ import("//components/vector_icons/vector_icons.gni")
+ import("//testing/test.gni")
+@@ -11,7 +12,6 @@ aggregate_vector_icons("message_center_vector_icons") {
+   icon_directory = "vector_icons"
+ 
+   sources = [
+-    "chrome_product.icon",
+     "close.icon",
+     "keyboard_arrow_down.icon",
+     "keyboard_arrow_up.icon",
+@@ -26,6 +26,13 @@ aggregate_vector_icons("message_center_vector_icons") {
+     "send_filled.icon",
+     "settings_filled.icon",
+   ]
++
++  # Chrome's ring; Ignis has its flame under the same name.
++  if (is_ignis_branded) {
++    sources += [ "//components/vector_icons/ignis/chrome_product.icon" ]
++  } else {
++    sources += [ "chrome_product.icon" ]
++  }
+ }
+ 
+ # TODO(msw|mukai|dewittj): Move ash-specific files: crbug.com/585175
+diff --git a/ui/webui/resources/cr_elements/cr_drawer/cr_drawer.html.ts b/ui/webui/resources/cr_elements/cr_drawer/cr_drawer.html.ts
+index 735615a4ba..1b32cd2411 100644
+--- a/ui/webui/resources/cr_elements/cr_drawer/cr_drawer.html.ts
++++ b/ui/webui/resources/cr_elements/cr_drawer/cr_drawer.html.ts
+@@ -14,8 +14,10 @@ export function getHtml(this: CrDrawerElement) {
+     <div class="drawer-header">
+       <slot name="header-icon">
+         <picture>
++<!-- <if expr="not _is_ignis_branded"> -->
+           <source media="(prefers-color-scheme: dark)"
+               srcset="//resources/images/chrome_logo_dark.svg">
++<!-- </if> -->
+           <img id="product-logo"
+               srcset="chrome://theme/current-channel-logo@1x 1x,
+                       chrome://theme/current-channel-logo@2x 2x"
+diff --git a/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar.html.ts b/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar.html.ts
+index b2004a0e69..a6a7c0b350 100644
+--- a/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar.html.ts
++++ b/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar.html.ts
+@@ -19,8 +19,10 @@ export function getHtml(this: CrToolbarElement) {
+     ` : ''}
+     <slot name="product-logo">
+       <picture>
++<!-- <if expr="not _is_ignis_branded"> -->
+         <source media="(prefers-color-scheme: dark)"
+             srcset="//resources/images/chrome_logo_dark.svg">
++<!-- </if> -->
+         <img id="product-logo"
+             srcset="chrome://theme/current-channel-logo@1x 1x,
+                     chrome://theme/current-channel-logo@2x 2x"
+diff --git a/ui/webui/resources/cr_elements/icons.html.ts b/ui/webui/resources/cr_elements/icons.html.ts
+index e9d68653d5..18dce4b3da 100644
+--- a/ui/webui/resources/cr_elements/icons.html.ts
++++ b/ui/webui/resources/cr_elements/icons.html.ts
+@@ -91,9 +91,14 @@ if (document.documentElement.hasAttribute('webui-rounded-icons')) {
+       <g id="chevron-right">
+         <path d="m13.05 12-4.1-4.102a.87.87 0 0 1-.274-.636.87.87 0 0 1 .273-.637.879.879 0 0 1 1.277 0l4.75 4.75a.84.84 0 0 1 .188.29c.04.105.063.218.063.335 0 .117-.024.23-.063.336a.84.84 0 0 1-.187.289l-4.75 4.75a.822.822 0 0 1-.625.262.902.902 0 0 1-.625-.285.883.883 0 0 1-.278-.641.88.88 0 0 1 .278-.637Zm0 0"></path>
+       </g>
++<!-- <if expr="not _is_ignis_branded"> -->
+       <g id="chrome-product">
+         <path d="M9.45 14.574c.698.7 1.55 1.051 2.55 1.051 1 0 1.852-.352 2.55-1.05.7-.7 1.052-1.552 1.052-2.552s-.352-1.847-1.051-2.546C13.85 8.773 13 8.426 12 8.426c-1 0-1.852.347-2.55 1.05-.7.7-1.052 1.547-1.052 2.547 0 1 .352 1.852 1.051 2.551ZM12 17.426c.184 0 .371-.004.563-.012.19-.012.378-.039.562-.09l-2.45 4.2c-2.402-.266-4.378-1.31-5.937-3.126-1.558-1.816-2.34-3.941-2.34-6.375 0-.714.082-1.418.239-2.109.16-.691.398-1.371.715-2.039l4 6.852A4.988 4.988 0 0 0 9.3 16.71a5.346 5.346 0 0 0 2.699.715Zm0-10.801a5.114 5.114 0 0 0-3.164 1.05 5.499 5.499 0 0 0-1.938 2.7L4.45 6.125a8.93 8.93 0 0 1 3.313-2.738A9.61 9.61 0 0 1 12 2.426c1.582 0 3.074.375 4.477 1.125a9.739 9.739 0 0 1 3.449 3.074Zm8.898 1.8c.25.583.43 1.177.54 1.774.109.602.164 1.211.164 1.824 0 2.586-.836 4.754-2.5 6.516-1.668 1.758-3.793 2.777-6.375 3.063l3.921-6.875c.235-.418.418-.852.551-1.301a5.058 5.058 0 0 0-.176-3.324A5.943 5.943 0 0 0 16 8.426Zm0 0"></path>
+       </g>
++<!-- </if> -->
++<!-- <if expr="_is_ignis_branded"> -->
++      <g id="chrome-product" viewBox="0 0 1024 1024" data-ignis-flame><path fill-rule="evenodd" d="M520 96C560 250 760 330 790 560C812 740 690 900 512 912C330 900 214 760 232 592C246 470 320 410 356 330C372 392 404 430 440 446C420 300 470 180 520 96ZM532 470C566 560 660 610 668 724C672 804 610 862 524 862C440 862 376 804 380 724C384 650 440 620 468 560C492 604 512 590 532 470Z"></path></g>
++<!-- </if> -->
+       <g id="close">
+         <path d="m12 13.273-4.102 4.102a.816.816 0 0 1-.625.262.91.91 0 0 1-.625-.285.879.879 0 0 1 0-1.278L10.727 12 6.625 7.898a.83.83 0 0 1-.262-.636.914.914 0 0 1 .285-.637.879.879 0 0 1 1.278 0L12 10.727l4.102-4.102a.87.87 0 0 1 .636-.273.87.87 0 0 1 .637.273.87.87 0 0 1 .273.637.87.87 0 0 1-.273.636L13.273 12l4.102 4.102c.184.183.273.39.273.625 0 .23-.09.441-.273.625a.87.87 0 0 1-.637.273.87.87 0 0 1-.636-.273Zm0 0"></path>
+       </g>
+@@ -309,10 +314,15 @@ if (document.documentElement.hasAttribute('webui-rounded-icons')) {
+       <g id="chevron-right">
+         <path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"></path>
+       </g>
++<!-- <if expr="not _is_ignis_branded"> -->
+       <g id="chrome-product" viewBox="0 -960 960 960">
+         <path d="M336-479q0 60 42 102t102 42q60 0 102-42t42-102q0-60-42-102t-102-42q-60 0-102 42t-42 102Zm144 216q11 0 22.5-.5T525-267L427-99q-144-16-237.5-125T96-479q0-43 9.5-84.5T134-645l160 274q28 51 78 79.5T480-263Zm0-432q-71 0-126.5 42T276-545l-98-170q53-71 132.5-109.5T480-863q95 0 179 45t138 123H480Zm356 72q15 35 21.5 71t6.5 73q0 155-100 260.5T509-96l157-275q14-25 22-52t8-56q0-40-15-77t-41-67h196Z">
+         </path>
+       </g>
++<!-- </if> -->
++<!-- <if expr="_is_ignis_branded"> -->
++      <g id="chrome-product" viewBox="0 0 1024 1024" data-ignis-flame><path fill-rule="evenodd" d="M520 96C560 250 760 330 790 560C812 740 690 900 512 912C330 900 214 760 232 592C246 470 320 410 356 330C372 392 404 430 440 446C420 300 470 180 520 96ZM532 470C566 560 660 610 668 724C672 804 610 862 524 862C440 862 376 804 380 724C384 650 440 620 468 560C492 604 512 590 532 470Z"></path></g>
++<!-- </if> -->
+       <g id="close">
+         <path
+           d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z">

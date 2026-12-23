@@ -1,0 +1,357 @@
+diff --git a/chrome/browser/chrome_browser_main_posix.cc b/chrome/browser/chrome_browser_main_posix.cc
+index 3be09bcacb4e833f36c6a17426c12910067801ad..e0b8b81480af4ddf9a5f1d02b63b63af3a5da4cd 100644
+--- a/chrome/browser/chrome_browser_main_posix.cc
++++ b/chrome/browser/chrome_browser_main_posix.cc
+@@ -25,6 +25,7 @@
+ #include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/sessions/session_restore.h"
+ #include "chrome/browser/shutdown_signal_handlers_posix.h"
++#include "chrome/browser/ui/ignis/standalone_launch.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/common/result_codes.h"
+@@ -113,7 +114,12 @@ void ExitHandler::ExitWhenPossibleOnUIThread(int signal) {
+         // `kill` can't be reliably told apart from a logout or shutdown, and
+         // a graceful Exit() during a real session end risks losing data when
+         // SIGKILL follows. SessionEnding() saves state promptly in both cases.
+-        chrome::SessionEnding();
++        //
++        // Ignis: the saves of a stand-alone game come first, because
++        // SessionEnding() waits for the settings only. A normal browser goes
++        // on at once.
++        ignis::FlushStandaloneAppStorage(
++            base::BindOnce(&chrome::SessionEnding));
+         break;
+       default:
+         NOTREACHED();
+diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
+index 2e705948b1e4d07dfccf98e2932c51eefbd1eec7..1fe3b1647dc2afe19e9a2c618f5bd26088846b40 100644
+--- a/chrome/browser/ui/ignis/BUILD.gn
++++ b/chrome/browser/ui/ignis/BUILD.gn
+@@ -16,14 +16,18 @@ source_set("ignis") {
+   if (is_win) {
+     sources += [ "store_file_rights_win.cc" ]
+   }
+-  public_deps = [ "//components/webapps/common" ]
+-  deps = [
++  public_deps = [
+     "//base",
++    "//components/webapps/common",
++  ]
++  deps = [
+     "//chrome/browser:browser_process",
+     "//chrome/browser:primitives",
+     "//chrome/browser/ignis:sealed_app",
+     "//chrome/browser/ignis:start_report",
+     "//chrome/browser/profiles:profile",
++    "//chrome/browser/profiles:profile_manager",
++    "//chrome/browser/profiles/keep_alive",
+     "//chrome/browser/ui:simple_message_box_headers",
+     "//chrome/browser/ui/browser_window",
+     "//chrome/browser/web_applications",
+@@ -39,6 +43,9 @@ source_set("ignis") {
+     "//ui/views",
+     "//url",
+   ]
++  if (is_mac) {
++    deps += [ "//chrome/browser:app_controller_mac" ]
++  }
+ }
+ 
+ # Linked into unit_tests through //chrome/test:unit_tests.
+diff --git a/chrome/browser/ui/ignis/standalone_launch.cc b/chrome/browser/ui/ignis/standalone_launch.cc
+index b056ac310f88bf1d69b254e11ee35925a95ca698..637af16a6e00cae14fa45a8ddf870db53217d106 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.cc
++++ b/chrome/browser/ui/ignis/standalone_launch.cc
+@@ -10,25 +10,35 @@
+ #include <string>
+ #include <utility>
+ #include <variant>
++#include <vector>
+ 
++#include "base/barrier_closure.h"
++#include "base/callback_list.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+-#include "base/callback_list.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/location.h"
+ #include "base/logging.h"
+ #include "base/memory/ref_counted.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
++#include "base/time/time.h"
+ #include "base/types/expected.h"
+ #include "build/build_config.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/ignis/sealed_app.h"
+ #include "chrome/browser/ignis/start_report.h"
+ #include "chrome/browser/platform_util.h"
++#include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
++#include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ #include "chrome/browser/ui/ignis/game_staging.h"
+@@ -58,11 +68,18 @@
+ #include "components/webapps/isolated_web_apps/reading/response_reader_registry_factory.h"
+ #include "components/webapps/isolated_web_apps/types/source.h"
+ #include "components/webapps/isolated_web_apps/types/storage_location.h"
++#include "content/public/browser/dom_storage_context.h"
+ #include "content/public/browser/storage_partition.h"
++#include "content/public/browser/storage_usage_info.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "services/network/public/mojom/cookie_manager.mojom.h"
+ #include "ui/base/base_window.h"
+ #include "url/gurl.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/app_controller_mac.h"
++#endif
++
+ namespace ignis {
+ 
+ namespace {
+@@ -78,6 +95,10 @@ constexpr uint64_t kShowProgressFrom = 256 << 20;
+ constexpr base::FilePath::CharType kDamagedMark[] =
+     FILE_PATH_LITERAL("Ignis Damaged Copy");
+ 
++// The longest that an end waits for the disk. macOS and Windows end a program
++// that takes much longer.
++constexpr base::TimeDelta kLongestFlush = base::Seconds(3);
++
+ constexpr char16_t kDamagedStoreCopyText[] =
+     u"This game cannot start because the files that the store installed are "
+     u"damaged. Let the store check the game's files, or install it again.";
+@@ -86,29 +107,71 @@ constexpr char16_t kDamagedStoreCopyText[] =
+ // of the browser ends: an end that takes long on a busy computer, or one that
+ // is forced, then loses no save.
+ // - localStorage: written in batches; StoragePartition::Flush() writes it.
+-// - Cookies: the network service writes them in batches too; flushed here, and
+-//   the browser stays until that is done.
++// - Cookies: the network service writes them in batches too; flushed here.
+ // - IndexedDB, the Cache API and the file system of the origin write every
+ //   finished transaction or write at once. That survives the end of the
+ //   process (not a power cut, which no flush here would help either).
+ // Nothing can save what is not finished when the window closes: an IndexedDB
+ // transaction that is still open, a file of the origin that was opened for
+ // writing and not closed, and whatever the page has only in its memory.
+-void FlushGameStorage(Profile* profile) {
+-  auto keep_alive =
+-      base::MakeRefCounted<base::RefCountedData<ScopedKeepAlive>>(
+-          std::in_place, KeepAliveOrigin::ISOLATED_WEB_APP_INSTALL,
+-          KeepAliveRestartOption::DISABLED);
++//
++// The browser waits for the database's own answer: a flush that was only asked
++// for is lost if the process ends first, which happens on a busy computer.
++void FlushGameStorage(Profile* profile, base::OnceClosure done) {
++  std::vector<content::StoragePartition*> partitions;
+   profile->ForEachLoadedStoragePartition(
+       [&](content::StoragePartition* partition) {
+-        partition->Flush();
+-        partition->GetCookieManagerForBrowserProcess()->FlushCookieStore(
+-            base::BindOnce(
+-                [](scoped_refptr<base::RefCountedData<ScopedKeepAlive>>) {},
+-                keep_alive));
++        partitions.push_back(partition);
+       });
++  // `done` runs once, for the last answer or for the timer: the process often
++  // lives on after both. It runs as a task of its own, because it may end the
++  // life of the profile whose storage has just answered.
++  auto once = base::MakeRefCounted<base::RefCountedData<base::OnceClosure>>(
++      base::BindPostTaskToCurrentDefault(std::move(done)));
++  const base::RepeatingClosure finish = base::BindRepeating(
++      [](scoped_refptr<base::RefCountedData<base::OnceClosure>> once) {
++        if (once->data) {
++          std::move(once->data).Run();
++        }
++      },
++      std::move(once));
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE, finish, kLongestFlush);
++  const base::RepeatingClosure one =
++      base::BarrierClosure(2 * partitions.size(), finish);
++  for (content::StoragePartition* partition : partitions) {
++    partition->Flush();
++    // The database does its work in order, so this answer comes after the
++    // writes that Flush() has started. The number in it is not used.
++    partition->GetDOMStorageContext()->GetLocalStorageUsage(
++        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++            base::BindOnce(
++                [](base::OnceClosure one,
++                   const std::vector<content::StorageUsageInfo>&) {
++                  std::move(one).Run();
++                },
++                one),
++            std::vector<content::StorageUsageInfo>()));
++    partition->GetCookieManagerForBrowserProcess()->FlushCookieStore(
++        mojo::WrapCallbackWithDefaultInvokeIfNotRun(base::OnceClosure(one)));
++  }
+ }
+ 
++// Keeps the browser and the profile of a game whose window has closed.
++class OpenUntilWritten {
++ public:
++  explicit OpenUntilWritten(Profile* profile)
++      : browser_(KeepAliveOrigin::ISOLATED_WEB_APP_INSTALL,
++                 KeepAliveRestartOption::DISABLED),
++        profile_(profile, ProfileKeepAliveOrigin::kIsolatedWebAppInstall) {}
++  OpenUntilWritten(const OpenUntilWritten&) = delete;
++  OpenUntilWritten& operator=(const OpenUntilWritten&) = delete;
++
++ private:
++  const ScopedKeepAlive browser_;
++  const ScopedProfileKeepAlive profile_;
++};
++
+ // Owns itself. Lives from the start of the process until the window is open.
+ class StandaloneLauncher {
+  public:
+@@ -442,7 +505,10 @@ class StandaloneLauncher {
+       *on_close = browser->RegisterBrowserDidClose(base::BindRepeating(
+           [](base::WeakPtr<Profile> profile, BrowserWindowInterface*) {
+             if (profile) {
+-              FlushGameStorage(profile.get());
++              FlushGameStorage(
++                  profile.get(),
++                  base::DoNothingWithBoundArgs(
++                      std::make_unique<OpenUntilWritten>(profile.get())));
+             }
+           },
+           profile_));
+@@ -481,16 +547,40 @@ class StandaloneLauncher {
+ 
+ }  // namespace
+ 
++void FlushStandaloneAppStorage(base::OnceClosure done) {
++  // The browser process object goes before the last window of a session end.
++  ProfileManager* const profiles = IsStandaloneApp() && g_browser_process
++                                       ? g_browser_process->profile_manager()
++                                       : nullptr;
++  if (!profiles) {
++    std::move(done).Run();
++    return;
++  }
++  const std::vector<Profile*> loaded = profiles->GetLoadedProfiles();
++  const base::RepeatingClosure one =
++      base::BarrierClosure(loaded.size(), std::move(done));
++  for (Profile* profile : loaded) {
++    FlushGameStorage(profile, one);
++  }
++}
++
+ bool MaybeLaunchStandaloneApp(Profile* profile) {
+   if (!IsStandaloneApp()) {
+     return false;
+   }
+   // Valid since the start filter; an id that is not one ends the process here.
+-  (new StandaloneLauncher(
+-       profile,
+-       web_app::IsolatedWebAppUrlInfo::CreateFromHost(GetStandaloneAppId())
+-           .value()))
+-      ->Start();
++  auto* const launcher = new StandaloneLauncher(
++      profile,
++      web_app::IsolatedWebAppUrlInfo::CreateFromHost(GetStandaloneAppId())
++          .value());
++#if BUILDFLAG(IS_MAC)
++  // Chromium for the Mac stays in the Dock when its last window is closed. A
++  // game ends there, also when it closes its window itself, and after a message
++  // that it cannot start. From here on only what every platform counts keeps
++  // the process: first the launcher, then the window, then the saves.
++  app_controller_mac::AllowApplicationToTerminate();
++#endif
++  launcher->Start();
+   return true;
+ }
+ 
+diff --git a/chrome/browser/ui/ignis/standalone_launch.h b/chrome/browser/ui/ignis/standalone_launch.h
+index 017810a2d40c72615fdb8d87ef0ad7fcd4631089..204fc3b6b78c91ad4e9ce5ef16d28fbf8fced2d8 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.h
++++ b/chrome/browser/ui/ignis/standalone_launch.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_IGNIS_STANDALONE_LAUNCH_H_
+ #define CHROME_BROWSER_UI_IGNIS_STANDALONE_LAUNCH_H_
+ 
++#include "base/functional/callback_forward.h"
+ #include "components/webapps/common/web_app_id.h"
+ 
+ class GURL;
+@@ -40,6 +41,11 @@ void ShowDamagedGameMessage(const webapps::AppId& app_id);
+ // Then shows the message.
+ void OnGameDamaged(Profile* profile, const webapps::AppId& app_id);
+ 
++// Before the session of the computer ends: writes what a stand-alone game has
++// stored to the disk, then runs `done`, after 3 seconds at the latest. In a
++// normal browser it runs `done` at once.
++void FlushStandaloneAppStorage(base::OnceClosure done);
++
+ }  // namespace ignis
+ 
+ #endif  // CHROME_BROWSER_UI_IGNIS_STANDALONE_LAUNCH_H_
+diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
+index 70eb3d5ac8ebd51ad55ac97076afc61a8798c748..1fc1bdf1be4fb867cfa864a26b259b4c3296b15e 100644
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -1305,6 +1305,7 @@ if (is_win) {
+       "//chrome/browser/profiles:profile_util",
+       "//chrome/browser/themes",
+       "//chrome/browser/ui:ui_features",
++      "//chrome/browser/ui/ignis",
+       "//chrome/browser/ui/views/frame:browser_view_header",
+       "//chrome/browser/ui/views/tabs:tab_strip",
+       "//chrome/browser/win",
+diff --git a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
+index 234e7a390abf8ea6129503181a9f682767e87c6e..5e9d7adb09e9464751d01076a84041ef7d25c2c0 100644
+--- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
++++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
+@@ -11,6 +11,7 @@
+ 
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/ref_counted_delete_on_sequence.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/process/process_handle.h"
+@@ -24,6 +25,7 @@
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
++#include "chrome/browser/ui/ignis/standalone_launch.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view_win.h"
+@@ -418,6 +420,14 @@ bool BrowserDesktopWindowTreeHostWin::PreHandleMSG(UINT message,
+                                                    LPARAM l_param,
+                                                    LRESULT* result) {
+   switch (message) {
++    case WM_QUERYENDSESSION:
++      // Ignis: Windows asks every program before it ends the session. A
++      // stand-alone game starts to write its saves now. Nothing waits for them
++      // at WM_ENDSESSION: SessionEnding() blocks this thread until the settings
++      // are written, meanwhile the storage thread goes on, then the process
++      // ends. A nested loop there can hang (crbug.com/40341017).
++      ignis::FlushStandaloneAppStorage(base::DoNothing());
++      break;
+     case WM_ENDSESSION:
+       chrome::SessionEnding();
+       return true;
+diff --git a/components/ignis/lockdown/app_switches.h b/components/ignis/lockdown/app_switches.h
+index e3129934a8b0fbf378d3c5c9e0f54c29ffd118b4..4c589e2839eeb3753c19e477d780b67c3c089020 100644
+--- a/components/ignis/lockdown/app_switches.h
++++ b/components/ignis/lockdown/app_switches.h
+@@ -54,6 +54,7 @@ inline constexpr const char* kForcedSwitches[] = {
+     "disable-sync",
+     "no-first-run",
+     "no-default-browser-check",
++    "enable-aggressive-domstorage-flushing",
+ };
+ 
+ // What the browser process of 159 puts on a child command line when its own

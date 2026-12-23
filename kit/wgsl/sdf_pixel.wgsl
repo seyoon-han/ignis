@@ -1,0 +1,22 @@
+// One light sample and one bounce ray per pixel through the field; same outputs as path.wgsl.
+@group(1) @binding(8) var gA: texture_2d<u32>;
+@group(1) @binding(9) var gB: texture_2d<u32>;
+@group(1) @binding(10) var outD: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(11) var outS: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(12) var outL: texture_storage_2d<rgba16float, write>;
+fn sky(P: vec3f, D: vec3f, pdf: f32) -> vec3f { return envL(D, 3.0) * (pdf / (pdf + skyPdf(P, D))); }
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= F.res.xy)) { return; } rngInit(id.xy, F.res.z, F.res.w); let res = vec2f(F.res.xy); let O = F.cam.pos.xyz; let D = camRay(F.cam, vec2f(id.xy) + 0.5 + F.jitter.xy, res); let a = textureLoad(gA, id.xy, 0); let b = textureLoad(gB, id.xy, 0); let glass = ((a.y >> 16u) & 1u) == 1u; let t = bitcast<f32>(a.w);
+  var cD = vec3f(0.0); var cS = vec3f(0.0); var hitD = 0.0; var hitS = 0.0; var L1 = vec3f(0.0); var vis = 0.0; var alb0D = vec3f(1.0); var alb0S = vec3f(1.0);
+  if (glass) { let gN = octDec(b.x); let gt = bitcast<f32>(b.y); let P = O + D * gt; let fr = dielF(abs(dot(gN, D)), 1.0 / 1.5); let R = reflect(D, gN); let h = sdRay(P, gN, R); cS = fr * select(h.L, envL(R, 0.0), h.t < 0.0); hitS = select(h.t, 100.0, h.t < 0.0); if (t > 9e8) { cD = envL(D, 0.0) * (1.0 - fr); } }
+  if (t < 9e8) { let N = octDec(b.w); let Ns = octDec(a.x); let Ng = select(octDec(b.x), Ns, glass); var P = O + D * t; if (((a.y >> 20u) & 1u) == 1u) { P += Ng * max(bitcast<f32>(F.lodv.y), t * bitcast<f32>(F.lodv.z)); } let q = vec3f(vec3u(a.z, a.z >> 11u, a.z >> 22u) & vec3u(2047u, 2047u, 1023u)) / vec3f(2047.0, 2047.0, 1023.0); let rough = max(f32(a.y & 255u) / 255.0, 0.02); let V = -D; let L = lobes(q * q, rough, f32((a.y >> 8u) & 255u) / 255.0, max(dot(N, V), 1e-4)); alb0D = max(L.dA, vec3f(1e-3)); alb0S = max(L.sA, vec3f(1e-3)); var dT = vec3f(0.0); var sT = vec3f(0.0);
+    if ((F.opt2.x & F_NOSUN) == 0u) { let u = rnd2(); let ct = 1.0 - u.x * (1.0 - F.sun.w); let st = sqrt(max(0.0, 1.0 - ct * ct)); let w = basis(F.sun.xyz) * vec3f(st * cos(2.0 * PI * u.y), st * sin(2.0 * PI * u.y), ct); if ((SD.n.w & SF_SUNRAY) != 0u) { vis = shadow(P, Ng, w, 1e9); } else { vis = sdVis(P, Ng, w, 1e9); } if (glass) { let e = evalB(L, N, V, w); dT += (e.d + e.s) * F.sunE.xyz * vis; } }
+    { let p = pickLight(P, N, Ns, V, L, u32(F.opt3.z), u32(F.opt3.w), select(0.0, 3.0, rough > 0.3), false); if (p.W > 0.0) { var v = 0.0; if (p.dist < 1e3 && (SD.n.w & SF_LAMPRAY) != 0u) { v = shadow(P, Ng, p.w, p.dist); } else { v = sdVis(P, Ng, p.w, p.dist); } if (v > 0.0) { let e = evalB2(L, N, Ns, V, p.w); let c = e.d * p.Li * (p.W * v); dT += c; sT += e.s * p.Li * (p.W * v); L1 += p.w * lum(c / alb0D); } } }
+    let B = basis(N); var W: vec3f; let isS = rnd() < L.pS; if (isS) { let Vl = V * B; W = B * reflect(-Vl, sampleVndf(Vl, max(L.a, 1e-3), rnd2())); } else { let u = rnd2(); let r = sqrt(u.x); W = basis(Ns) * vec3f(r * cos(2.0 * PI * u.y), r * sin(2.0 * PI * u.y), sqrt(1.0 - u.x)); }
+    if (dot(W, Ng) > 0.0) { let e = evalB2(L, N, Ns, V, W); let pd = (1.0 - L.pS) * max(dot(Ns, W), 0.0) * INV_PI; if (e.pdf > 0.0) { let h = sdRay(P, Ng, W); let Li = select(h.L, sky(P, W, e.pdf), h.t < 0.0); let hd = select(h.t, 100.0, h.t < 0.0); if (isS) { sT += e.s / max(e.pdf - pd, 1e-6) * Li; hitS = select(hitS, hd, !glass); hitS = max(hitS, 0.0); } else { let c = e.d / pd * Li; dT += c; L1 += W * lum(c / alb0D); hitD = hd; } } }
+    if ((SD.n.w & SF_CACHE) != 0u) { dT = cache(P + Ng * cellAt(P)); sT = vec3f(0.0); vis = 0.0; }
+    if (glass) { let fr = dielF(abs(dot(octDec(b.x), D)), 1.0 / 1.5); alb0D = max(L.dA + L.sA, vec3f(1e-3)); cD = (dT + sT) * (1.0 - fr); alb0S = vec3f(1.0); } else { cD = dT; cS = sT; } }
+  let m = F.opt.z; if (m > 0.0) { let l1 = lum(cD); if (l1 > m) { cD *= m / l1; } let l2 = lum(cS); if (l2 > m) { cS *= m / l2; } }
+  if (glass && t < 9e8 && ((a.y >> 17u) & 1u) == 1u) { cD += select(mats[b.z & 0xffffu].emissive * insts[b.z >> 16u].lo.w, e5dec(b.z), ((a.y >> 21u) & 1u) == 1u) * (1.0 - dielF(abs(dot(octDec(b.x), D)), 1.0 / 1.5)); } // a lamp seen through its glass (compose adds the others)
+  if (any(cD != cD)) { cD = vec3f(0.0); } if (any(cS != cS)) { cS = vec3f(0.0); }
+  textureStore(outD, id.xy, vec4f(min(cD / alb0D, vec3f(6e4)), hitD)); textureStore(outS, id.xy, vec4f(min(cS / alb0S, vec3f(6e4)), hitS)); textureStore(outL, id.xy, vec4f(clamp(L1, vec3f(-6e4), vec3f(6e4)), vis)); }

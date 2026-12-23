@@ -1,0 +1,2691 @@
+diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
+index c239ac2b6b9e5622f2576c7b09f5cc66a947dced..2e705948b1e4d07dfccf98e2932c51eefbd1eec7 100644
+--- a/chrome/browser/ui/ignis/BUILD.gn
++++ b/chrome/browser/ui/ignis/BUILD.gn
+@@ -10,7 +10,12 @@ source_set("ignis") {
+     "install_progress.h",
+     "standalone_launch.cc",
+     "standalone_launch.h",
++    "store_file_rights.cc",
++    "store_file_rights.h",
+   ]
++  if (is_win) {
++    sources += [ "store_file_rights_win.cc" ]
++  }
+   public_deps = [ "//components/webapps/common" ]
+   deps = [
+     "//base",
+@@ -28,6 +33,7 @@ source_set("ignis") {
+     "//components/web_package/ignis:bundle_block_table",
+     "//components/webapps/isolated_web_apps",
+     "//content/public/browser",
++    "//services/network/public/mojom",
+     "//ui/base",
+     "//ui/gfx",
+     "//ui/views",
+@@ -35,6 +41,17 @@ source_set("ignis") {
+   ]
+ }
+ 
++# Linked into unit_tests through //chrome/test:unit_tests.
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "store_file_rights_unittest.cc" ]
++  deps = [
++    ":ignis",
++    "//base",
++    "//testing/gtest",
++  ]
++}
++
+ # The window in which the browser asks the person (Ignis.ask).
+ source_set("ask_ui") {
+   sources = [
+diff --git a/chrome/browser/ui/ignis/app_lockdown_browsertest.cc b/chrome/browser/ui/ignis/app_lockdown_browsertest.cc
+index 515d99f473911f22e2db149b4d0c5c62b38bc22a..6daf72a241ff6233473b87add61dcd602a5c8e76 100644
+--- a/chrome/browser/ui/ignis/app_lockdown_browsertest.cc
++++ b/chrome/browser/ui/ignis/app_lockdown_browsertest.cc
+@@ -207,9 +207,15 @@ IN_PROC_BROWSER_TEST_F(IgnisAppLockdownBrowserTest, DamagedGameEnds) {
+   ASSERT_FALSE(found.empty());
+   base::File file(bundle, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
+ #if BUILDFLAG(IS_WIN)
+-  // Nobody can write to the file while the game runs.
++  // Nobody can write to the file while the game runs. Another file can take its
++  // name (BundleGuard::HoldOpen()), but the game keeps the one that it has.
+   EXPECT_FALSE(file.IsValid());
+-  EXPECT_FALSE(base::ReplaceFile(game->path(), bundle, nullptr));
++  std::vector<uint8_t> damaged = *bytes;
++  damaged[found.begin() - bytes->begin() + kText.size() - 1] = '9';
++  const base::FilePath other = bundle.InsertBeforeExtensionASCII("-other");
++  ASSERT_TRUE(base::WriteFile(other, damaged));
++  ASSERT_TRUE(base::ReplaceFile(other, bundle, nullptr));
++  EXPECT_EQ(damaged, base::ReadFileToBytes(bundle));
+   EXPECT_EQ(kText, content::EvalJs(frame, kFetch));
+ #else
+   ASSERT_TRUE(
+diff --git a/chrome/browser/ui/ignis/big_games_browsertest.cc b/chrome/browser/ui/ignis/big_games_browsertest.cc
+index 90c6f4133dc9a6301c20b9abcbff0ba88f980fa9..01c39e925df7564125aae813057932b8d6399215 100644
+--- a/chrome/browser/ui/ignis/big_games_browsertest.cc
++++ b/chrome/browser/ui/ignis/big_games_browsertest.cc
+@@ -2,11 +2,11 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-// Stand-alone games whose package carries a signed block table (patch 0015):
+-// they start without a pass over the package, a changed byte is found when it
+-// is read, and the next start repairs. A test whose name starts with PRE_ runs
+-// in its own browser before the test of the same name, on the same profile:
+-// that is a real new start.
++// Stand-alone games whose package carries a signed block table (patches 0015,
++// 0019): they start without a pass over the package, a changed byte is found
++// when it is read, and the next start repairs without a second copy. A test
++// whose name starts with PRE_ runs in its own browser before the test of the
++// same name, on the same profile: that is a real new start.
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -19,6 +19,7 @@
+ #include "base/files/file_enumerator.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
++#include "base/logging.h"
+ #include "base/test/metrics/histogram_tester.h"
+ #include "base/test/run_until.h"
+ #include "base/test/scoped_command_line.h"
+@@ -28,6 +29,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ #include "chrome/browser/ui/ignis/standalone_launch.h"
++#include "chrome/browser/ui/ignis/test_message_reader.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/browser/ui/web_applications/test/isolated_web_app_test_utils.h"
+@@ -35,6 +37,7 @@
+ #include "chrome/browser/web_applications/isolated_web_apps/test/isolated_web_app_builder.h"
+ #include "components/ignis/lockdown/app_switches.h"
+ #include "components/ignis/lockdown/browser_start.h"
++#include "components/ignis/lockdown/start_filter.h"
+ #include "components/web_package/ignis/signed_bundle_with_table.h"
+ #include "components/web_package/test_support/signed_web_bundles/ed25519_key_pair.h"
+ #include "components/webapps/isolated_web_apps/key_distribution/ignis/trust_list.h"
+@@ -44,9 +47,6 @@
+ #include "content/public/test/browser_test_utils.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "ui/base/base_window.h"
+-#include "ui/views/test/widget_test.h"
+-#include "ui/views/widget/widget.h"
+-#include "ui/views/widget/widget_delegate.h"
+ 
+ namespace ignis {
+ 
+@@ -131,16 +131,6 @@ class IgnisBigGamesBrowserTest
+     return found;
+   }
+ 
+-  views::Widget* FindMessage() {
+-    for (views::Widget* widget : views::test::WidgetTest::GetAllWidgets()) {
+-      if (widget->IsVisible() && widget->widget_delegate() &&
+-          widget->widget_delegate()->AsDialogDelegate()) {
+-        return widget;
+-      }
+-    }
+-    return nullptr;
+-  }
+-
+   // Starts the game the way its launcher does. Returns the page of its window,
+   // or null if the start ended with a message, which is then closed.
+   content::RenderFrameHost* Start(const ScopedBundledIsolatedWebApp& game) {
+@@ -152,25 +142,17 @@ class IgnisBigGamesBrowserTest
+     const webapps::AppId app_id = InfoOf(game).app_id();
+     EXPECT_TRUE(MaybeLaunchStandaloneApp(profile()));
+     EXPECT_TRUE(base::test::RunUntil(
+-        [&] { return FindGameWindow(app_id) || FindMessage(); }));
++        [&] { return FindGameWindow(app_id) || messages_.HasMessage(); }));
+     if (BrowserWindowInterface* window = FindGameWindow(app_id)) {
+       content::WebContents* contents =
+           window->GetTabStripModel()->GetActiveWebContents();
+       EXPECT_TRUE(content::WaitForLoadStop(contents));
+       return contents->GetPrimaryMainFrame();
+     }
+-    CloseMessage();
++    messages_.Close();
+     return nullptr;
+   }
+ 
+-  void CloseMessage() {
+-    views::Widget* message = FindMessage();
+-    ASSERT_TRUE(message);
+-    views::test::WidgetDestroyedWaiter read(message);
+-    message->Close();
+-    read.Wait();
+-  }
+-
+   void CloseGame(const ScopedBundledIsolatedWebApp& game) {
+     const webapps::AppId app_id = InfoOf(game).app_id();
+     FindGameWindow(app_id)->GetWindow()->Close();
+@@ -189,7 +171,8 @@ class IgnisBigGamesBrowserTest
+     std::vector<base::FilePath> copies;
+     base::FileEnumerator files(profile()->GetPath().AppendASCII("iwa"),
+                                /*recursive=*/true, base::FileEnumerator::FILES,
+-                               FILE_PATH_LITERAL("*.swbn"));
++                               FILE_PATH_LITERAL("*.swbn"),
++                               base::FileEnumerator::FolderSearchPolicy::ALL);
+     for (base::FilePath file = files.Next(); !file.empty(); file = files.Next()) {
+       copies.push_back(file);
+     }
+@@ -212,13 +195,33 @@ class IgnisBigGamesBrowserTest
+     ASSERT_TRUE(base::WriteFile(copies[0], *bytes));
+   }
+ 
+-  bool HasDamagedMark() {
++  // A start with a copy that an earlier run found damaged.
++  void RepairOnce() {
++    const auto game = BuildGame(Format::kWithTable);
++    DamageInstalledCopy();
++    {
++      base::ScopedAllowBlockingForTesting allow_blocking;
++      ASSERT_TRUE(base::WriteFile(
++          profile()->GetPath().Append(FILE_PATH_LITERAL("Ignis Damaged Copy")),
++          std::string_view()));
++    }
++    content::RenderFrameHost* frame = Start(*game);
++    ASSERT_TRUE(frame);
++    EXPECT_EQ(ReadEnd(frame), kEnd);
++    EXPECT_EQ(content::EvalJs(
++                  frame, "fetch('/filler.js').then(r => r.text()).then(() => 1)"),
++              1);
++    EXPECT_FALSE(IsDamageRemembered());
++  }
++
++  bool IsDamageRemembered() {
+     base::ScopedAllowBlockingForTesting allow_blocking;
+     return base::PathExists(
+         profile()->GetPath().Append(FILE_PATH_LITERAL("Ignis Damaged Copy")));
+   }
+ 
+   const BrowserStart clean_;
++  TestMessageReader messages_;
+   std::optional<base::test::ScopedCommandLine> command_line_;
+ };
+ 
+@@ -286,19 +289,45 @@ IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
+       content::WebContents::FromRenderFrameHost(frame));
+   content::ExecuteScriptAsync(frame, "fetch('/filler.js')");
+   closed.Wait();
+-  ASSERT_TRUE(base::test::RunUntil([&] { return !!FindMessage(); }));
+-  CloseMessage();
+-  EXPECT_TRUE(base::test::RunUntil([&] { return HasDamagedMark(); }));
++  ASSERT_TRUE(base::test::RunUntil([&] { return messages_.HasMessage(); }));
++  messages_.Close();
++  EXPECT_TRUE(base::test::RunUntil([&] { return IsDamageRemembered(); }));
+ }
+ 
++// The repair links or clones the store's package again and reads it whole
++// once; no pass of the stock way, no second copy.
+ IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, DamageFoundInPlayIsRepaired) {
+   const auto game = BuildGame(Format::kWithTable);
++  base::HistogramTester histograms;
+   content::RenderFrameHost* frame = Start(*game);
+   ASSERT_TRUE(frame);
+   EXPECT_EQ(ReadEnd(frame), kEnd);
+-  // The damaged copy is deleted, and so is the mark.
+-  EXPECT_TRUE(base::test::RunUntil(
+-      [&] { return InstalledCopies().size() == 1u && !HasDamagedMark(); }));
++  histograms.ExpectTotalCount(kFullPass, 0);
++  // The damaged copy is deleted and the damage forgotten.
++  EXPECT_FALSE(IsDamageRemembered());
++  EXPECT_TRUE(
++      base::test::RunUntil([&] { return InstalledCopies().size() == 1u; }));
++}
++
++// A repair that was interrupted, or that did not last, is done again as often
++// as it takes: no number of them keeps a good package from starting.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
++                       PRE_PRE_PRE_EveryDamageIsRepaired) {
++  const auto game = BuildGame(Format::kWithTable);
++  ASSERT_TRUE(Start(*game));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
++                       PRE_PRE_EveryDamageIsRepaired) {
++  RepairOnce();
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, PRE_EveryDamageIsRepaired) {
++  RepairOnce();
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, EveryDamageIsRepaired) {
++  RepairOnce();
+ }
+ 
+ // Another validly signed package of the same game and version in place of the
+@@ -360,16 +389,120 @@ IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, BrokenTablesAreRefused) {
+   }
+ }
+ 
+-// The limit of the proof: the key holder can sign a table with a SHA-512 that
+-// is not the one of the content. Ignis serves what the table describes; a
+-// stock browser refuses the package.
+-IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, TheTableCountsNotTheHash) {
+-  const auto game =
+-      BuildGame(Format::kWithTable, "Big Game",
+-                {.signed_sha512 = std::array<uint8_t, 64>{}});
++// What a game stores in IndexedDB is there at the next start.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
++                       PRE_IndexedDbSurvivesANormalClose) {
++  const auto game = BuildGame(Format::kWithTable);
+   content::RenderFrameHost* frame = Start(*game);
+   ASSERT_TRUE(frame);
+-  EXPECT_EQ(ReadEnd(frame), kEnd);
++  ASSERT_TRUE(content::ExecJs(frame, R"(
++    new Promise((done, fail) => {
++      const open = indexedDB.open('saves', 1);
++      open.onerror = () => fail(open.error);
++      open.onupgradeneeded = () => open.result.createObjectStore('s');
++      open.onsuccess = () => {
++        const t = open.result.transaction('s', 'readwrite');
++        t.objectStore('s').put('seven', 'level');
++        t.oncomplete = done;
++        t.onerror = fail;
++      };
++    }))"));
++  CloseGame(*game);
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest,
++                       IndexedDbSurvivesANormalClose) {
++  const auto game = BuildGame(Format::kWithTable);
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  EXPECT_EQ(content::EvalJs(frame, R"(
++    new Promise((done, fail) => {
++      const open = indexedDB.open('saves', 1);
++      open.onerror = () => fail(open.error);
++      open.onsuccess = () => {
++        const get = open.result.transaction('s').objectStore('s').get('level');
++        get.onsuccess = () => done(get.result);
++      };
++    }))"),
++            "seven");
++}
++
++// Every kind of store works, and on Windows none has a file with a longer path
++// than the name of the profile folder of a stand-alone game leaves room for.
++IN_PROC_BROWSER_TEST_F(IgnisBigGamesBrowserTest, EveryStoreFitsTheProfile) {
++  const auto game = BuildGame(Format::kWithTable);
++  content::RenderFrameHost* frame = Start(*game);
++  ASSERT_TRUE(frame);
++  EXPECT_EQ(content::EvalJs(frame, R"(
++    (async () => {
++      const big = new Blob([new Uint8Array(300000)]);
++      const said = [];
++      const look = async (name, store) => {
++        try {
++          said.push(name + ' ' + await store());
++        } catch (e) {
++          said.push(name + ' ' + e);
++        }
++      };
++      await look('cache', async () => {
++        const cache = await caches.open('levels');
++        await cache.put('https://a.test/1', new Response(big));
++        const found = await cache.match('https://a.test/1');
++        // Written anew while the first one is open.
++        await cache.put('https://a.test/1', new Response(big));
++        return (await found.blob()).size;
++      });
++      await look('file', async () => {
++        const root = await navigator.storage.getDirectory();
++        const file = await root.getFileHandle('save', {create: true});
++        const out = await file.createWritable();
++        await out.write(big);
++        await out.close();
++        return (await file.getFile()).size;
++      });
++      await look('database', () => new Promise((done, fail) => {
++        const open = indexedDB.open('saves', 1);
++        open.onerror = () => fail(open.error);
++        open.onupgradeneeded = () => open.result.createObjectStore('s');
++        open.onsuccess = () => {
++          const t = open.result.transaction('s', 'readwrite');
++          t.objectStore('s').put(big, 'level');
++          t.onerror = t.onabort = () => fail(t.error);
++          t.oncomplete = () => {
++            const get =
++                open.result.transaction('s').objectStore('s').get('level');
++            get.onsuccess = () => get.result.arrayBuffer().then(
++                bytes => done(bytes.byteLength), fail);
++          };
++        };
++      }));
++      return said.join(', ');
++    })())"),
++            "cache 300000, file 300000, database 300000");
++
++  CloseGame(*game);
++#if BUILDFLAG(IS_WIN)
++  base::ScopedAllowBlockingForTesting allow_blocking;
++  const base::FilePath folder = profile()->GetPath().DirName();
++  base::FilePath longest;
++  base::FileEnumerator files(folder, /*recursive=*/true,
++                             base::FileEnumerator::FILES);
++  for (base::FilePath file = files.Next(); !file.empty(); file = files.Next()) {
++    // base::ReplaceFile() makes a backup, <guid>.tmp, beside the file that it
++    // replaces, and does without one where the path is too long.
++    if (file.MatchesFinalExtension(FILE_PATH_LITERAL(".tmp"))) {
++      continue;
++    }
++    if (file.value().size() > longest.value().size()) {
++      longest = file;
++    }
++  }
++  EXPECT_LE(longest.value().size() - folder.value().size(), kLongestProfileFile)
++      << longest;
++  LOG(INFO) << "Longest file, "
++            << longest.value().size() - folder.value().size() << ": "
++            << longest;
++#endif
+ }
+ 
+ // A save that the game made just before a normal close is there at the next
+diff --git a/chrome/browser/ui/ignis/game_staging.cc b/chrome/browser/ui/ignis/game_staging.cc
+index 0caa66ba249efc79aa54ded93c38b46dd0b3c27c..76bf69f51774eeb0236364d4344cfcb0ff49eda2 100644
+--- a/chrome/browser/ui/ignis/game_staging.cc
++++ b/chrome/browser/ui/ignis/game_staging.cc
+@@ -26,6 +26,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "build/build_config.h"
++#include "chrome/browser/ui/ignis/store_file_rights.h"
+ #include "components/web_package/ignis/signed_block_table.h"
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_integrity_block.h"
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_signature_verifier.h"
+@@ -47,31 +48,52 @@ constexpr base::FilePath::CharType kStagingDir[] =
+     FILE_PATH_LITERAL("Ignis Staging");
+ constexpr base::FilePath::CharType kStagedFile[] =
+     FILE_PATH_LITERAL("game.swbn");
++// When a link that cannot be moved is in the way (Windows).
++constexpr const base::FilePath::CharType* kStagedOthers[] = {
++    FILE_PATH_LITERAL("game-copy.swbn"), FILE_PATH_LITERAL("game-copy-2.swbn")};
+ // Pieces of a copy without a table.
+ constexpr uint64_t kChunk = 8 << 20;
+ constexpr int kMaxThreads = 8;
++// Windows: while the package is read here, another account's start may move or
++// delete its own link to the same file.
++constexpr uint32_t kReadShared = base::File::FLAG_OPEN | base::File::FLAG_READ |
++                                 base::File::FLAG_WIN_SHARE_DELETE;
+ 
+ using Failure = std::pair<StagingError, std::string>;
+ using Result = base::expected<StagedPackage, Failure>;
+ 
+ // The file system gives the package a second name without a second copy.
+-bool ShareWithoutCopy(const base::FilePath& from, const base::FilePath& to) {
+-#if BUILDFLAG(IS_WIN)
+-  return ::CreateHardLinkW(to.value().c_str(), from.value().c_str(),
+-                           nullptr) != 0;
+-#elif BUILDFLAG(IS_MAC)
++bool ShareWithoutCopy(const base::FilePath& from,
++                      const base::FilePath& to,
++                      const base::FilePath& profile_dir) {
++#if BUILDFLAG(IS_MAC)
++  // A clone has its own rights and its own blocks once one side is written.
+   return clonefile(from.value().c_str(), to.value().c_str(), 0) == 0;
++#else
++  // A link is the store's file: whoever may write that may change the game.
++  if (!MayLinkToStoreFile(from, profile_dir)) {
++    return false;
++  }
++#if BUILDFLAG(IS_WIN)
++  if (!::CreateHardLinkW(to.value().c_str(), from.value().c_str(), nullptr)) {
++    PLOG(WARNING) << "Stand-alone game: no hard link to the package";
++    return false;
++  }
++  return true;
+ #else
+   return link(from.value().c_str(), to.value().c_str()) == 0;
+ #endif
++#endif
+ }
+ 
+-// Copies a package on several threads. With a table, every group is checked
+-// before it is written; the integrity block, which the signature covers and
+-// the install checks again, is copied as it is.
+-class PackageCopy : public base::RefCountedThreadSafe<PackageCopy> {
++// Reads a package on several threads and, with a table, checks every group
++// before it goes on; copies it to `to` unless that is empty. The integrity
++// block, which the signature covers and the install checks again, is copied as
++// it is. The SHA-512 that the signature names is not computed: the table that
++// it signs covers every byte, and one thread would need a minute for 100 GB.
++class PackagePass : public base::RefCountedThreadSafe<PackagePass> {
+  public:
+-  PackageCopy(base::FilePath from,
++  PackagePass(base::FilePath from,
+               base::FilePath to,
+               uint64_t length,
+               uint64_t content_start,
+@@ -93,13 +115,13 @@ class PackageCopy : public base::RefCountedThreadSafe<PackageCopy> {
+     const int threads =
+         std::clamp(base::SysInfo::NumberOfProcessors(), 1, kMaxThreads);
+     const base::RepeatingClosure all_done = base::BarrierClosure(
+-        threads, base::BindOnce(&PackageCopy::Finish, this, std::move(finished)));
++        threads, base::BindOnce(&PackagePass::Finish, this, std::move(finished)));
+     for (int i = 0; i < threads; ++i) {
+       base::ThreadPool::PostTask(
+           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
+           base::BindOnce(
+-              [](scoped_refptr<PackageCopy> copy, base::OnceClosure done) {
+-                copy->Work();
++              [](scoped_refptr<PackagePass> pass, base::OnceClosure done) {
++                pass->Work();
+                 std::move(done).Run();
+               },
+               base::WrapRefCounted(this), all_done));
+@@ -107,8 +129,10 @@ class PackageCopy : public base::RefCountedThreadSafe<PackageCopy> {
+   }
+ 
+  private:
+-  friend class base::RefCountedThreadSafe<PackageCopy>;
+-  ~PackageCopy() = default;
++  friend class base::RefCountedThreadSafe<PackagePass>;
++  ~PackagePass() = default;
++
++  bool copies() const { return !to_.empty(); }
+ 
+   size_t PieceCount() const {
+     return table_ ? table_->group_count()
+@@ -144,19 +168,14 @@ class PackageCopy : public base::RefCountedThreadSafe<PackageCopy> {
+     return true;
+   }
+ 
+-  bool WritePiece(base::File& to, uint64_t at, base::span<const uint8_t> bytes) {
+-    if (!to.WriteAndCheck(static_cast<int64_t>(at), bytes)) {
+-      return false;
+-    }
+-    done_.fetch_add(bytes.size(), std::memory_order_relaxed);
+-    return true;
+-  }
+-
+   void Work() {
+     base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
+-    base::File from(from_, base::File::FLAG_OPEN | base::File::FLAG_READ);
+-    base::File to(to_, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
+-    if (!from.IsValid() || !to.IsValid()) {
++    base::File from(from_, kReadShared);
++    base::File to;
++    if (copies()) {
++      to = base::File(to_, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
++    }
++    if (!from.IsValid() || (copies() && !to.IsValid())) {
+       failed_ = true;
+       return;
+     }
+@@ -180,24 +199,25 @@ class PackageCopy : public base::RefCountedThreadSafe<PackageCopy> {
+         failed_ = true;
+         return;
+       }
+-      if (!WritePiece(to, at, buffer)) {
++      if (copies() && !to.WriteAndCheck(static_cast<int64_t>(at), buffer)) {
+         failed_ = true;
+         return;
+       }
++      done_.fetch_add(size, std::memory_order_relaxed);
+     }
+   }
+ 
+   void Finish(base::OnceCallback<void(bool)> finished) {
+-    if (!failed_ && table_) {
++    if (!failed_ && table_ && copies()) {
+       // The integrity block, unchecked here like in the package.
+       base::ScopedBlockingCall blocking(FROM_HERE,
+                                         base::BlockingType::MAY_BLOCK);
+-      base::File from(from_, base::File::FLAG_OPEN | base::File::FLAG_READ);
++      base::File from(from_, kReadShared);
+       base::File to(to_, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
+       std::vector<uint8_t> buffer;
+       failed_ = !from.IsValid() || !to.IsValid() ||
+                 !ReadPiece(from, 0, content_start_, buffer) ||
+-                !WritePiece(to, 0, buffer);
++                !to.WriteAndCheck(0, buffer);
+     }
+     std::move(finished).Run(!failed_);
+   }
+@@ -213,6 +233,21 @@ class PackageCopy : public base::RefCountedThreadSafe<PackageCopy> {
+   std::atomic<bool> damaged_ = false;
+ };
+ 
++// The first name in the staging folder that nothing has. A link to the store's
++// file may be in the way: neither moved nor deleted while somebody holds the
++// file, and a copy written to its name would write the store's file.
++std::optional<base::FilePath> FreeName(const base::FilePath& dir) {
++  if (!base::PathExists(dir.Append(kStagedFile))) {
++    return dir.Append(kStagedFile);
++  }
++  for (const base::FilePath::CharType* name : kStagedOthers) {
++    if (!base::PathExists(dir.Append(name))) {
++      return dir.Append(name);
++    }
++  }
++  return std::nullopt;
++}
++
+ // What the threads of the pool find out before a copy.
+ struct Prepared {
+   base::FilePath target;
+@@ -222,8 +257,7 @@ struct Prepared {
+ };
+ 
+ base::expected<Prepared, Failure> Prepare(const base::FilePath& package,
+-                                          const base::FilePath& profile_dir,
+-                                          bool check_every_byte) {
++                                          const base::FilePath& profile_dir) {
+   base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
+   const base::FilePath dir = profile_dir.Append(kStagingDir);
+   if (!base::DeletePathRecursively(dir)) {
+@@ -234,17 +268,33 @@ base::expected<Prepared, Failure> Prepare(const base::FilePath& package,
+     return base::unexpected(
+         Failure(StagingError::kCannotWrite, base::File::ErrorToString(error)));
+   }
++  const Failure no_name(StagingError::kCannotWrite,
++                        "The staging folder is held by another program.");
+   Prepared prepared;
+-  prepared.target = dir.Append(kStagedFile);
+-  if (!check_every_byte && ShareWithoutCopy(package, prepared.target)) {
++  std::optional<base::FilePath> name = FreeName(dir);
++  if (!name) {
++    return base::unexpected(no_name);
++  }
++  prepared.target = *name;
++  if (ShareWithoutCopy(package, prepared.target, profile_dir)) {
++    if (LinkCanBeMoved(prepared.target)) {
+ #if BUILDFLAG(IS_MAC)
+-    prepared.shared = StagedPackage::Way::kClone;
++      prepared.shared = StagedPackage::Way::kClone;
+ #else
+-    prepared.shared = StagedPackage::Way::kLink;
++      prepared.shared = StagedPackage::Way::kLink;
+ #endif
+-    return prepared;
++    } else {
++      // Somebody opened the store's file meanwhile without sharing delete.
++      // The link stays where it is; the copy takes a name of its own.
++      LOG(WARNING) << "Stand-alone game: the link cannot be moved; copying";
++      name = FreeName(dir);
++      if (!name) {
++        return base::unexpected(no_name);
++      }
++      prepared.target = *name;
++    }
+   }
+-  base::File from(package, base::File::FLAG_OPEN | base::File::FLAG_READ);
++  base::File from(package, kReadShared);
+   if (!from.IsValid()) {
+     return base::unexpected(
+         Failure(StagingError::kPackageDamaged,
+@@ -256,8 +306,12 @@ base::expected<Prepared, Failure> Prepare(const base::FilePath& package,
+                                     "The package cannot be read."));
+   }
+   prepared.length = static_cast<uint64_t>(length);
++  if (prepared.shared) {
++    return prepared;
++  }
++  // A new file only: never through a name that leads to the store's file.
+   base::File to(prepared.target,
+-                base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_WRITE);
++                base::File::FLAG_CREATE | base::File::FLAG_WRITE);
+   if (!to.IsValid() || !to.SetLength(length)) {
+     return base::unexpected(Failure(StagingError::kCannotWrite,
+                                     "There is not enough room on the disk."));
+@@ -316,7 +370,7 @@ class Stager {
+     content_start_ = claim->size_in_bytes();
+     base::ThreadPool::PostTaskAndReplyWithResult(
+         FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
+-        base::BindOnce(&Prepare, package_, profile_dir_, check_every_byte_),
++        base::BindOnce(&Prepare, package_, profile_dir_),
+         base::BindOnce(&Stager::OnPrepared, weak_factory_.GetWeakPtr()));
+   }
+ 
+@@ -326,10 +380,6 @@ class Stager {
+       return;
+     }
+     target_ = prepared->target;
+-    if (prepared->shared) {
+-      Finish(StagedPackage{target_, *prepared->shared});
+-      return;
+-    }
+     if (table_ &&
+         prepared->length != content_start_ + table_->content_length()) {
+       Finish(base::unexpected(
+@@ -338,20 +388,34 @@ class Stager {
+                   "names.")));
+       return;
+     }
+-    way_ = table_ ? StagedPackage::Way::kCheckedCopy : StagedPackage::Way::kCopy;
+-    copy_ = base::MakeRefCounted<PackageCopy>(package_, target_, prepared->length,
+-                                             content_start_, table_);
++    if (prepared->shared && (!check_every_byte_ || !table_)) {
++      // Without a table the install reads all of it anyway.
++      Finish(StagedPackage{target_, *prepared->shared});
++      return;
++    }
++    if (prepared->shared) {
++      // A repair: the link or clone is read whole once, instead of a copy.
++      way_ = *prepared->shared;
++      copy_ = base::MakeRefCounted<PackagePass>(target_, base::FilePath(),
++                                               prepared->length,
++                                               content_start_, table_);
++    } else {
++      way_ =
++          table_ ? StagedPackage::Way::kCheckedCopy : StagedPackage::Way::kCopy;
++      copy_ = base::MakeRefCounted<PackagePass>(
++          package_, target_, prepared->length, content_start_, table_);
++    }
+     timer_.Start(FROM_HERE, base::Milliseconds(100),
+                  base::BindRepeating(&Stager::ReportProgress,
+                                      base::Unretained(this)));
+     ReportProgress();
+     copy_->Run(base::BindPostTaskToCurrentDefault(
+-        base::BindOnce(&Stager::OnCopied, weak_factory_.GetWeakPtr())));
++        base::BindOnce(&Stager::OnPassed, weak_factory_.GetWeakPtr())));
+   }
+ 
+   void ReportProgress() { progress_.Run(copy_->done(), copy_->length()); }
+ 
+-  void OnCopied(bool ok) {
++  void OnPassed(bool ok) {
+     timer_.Stop();
+     if (!ok) {
+       const bool damaged = copy_->damaged();
+@@ -385,7 +449,7 @@ class Stager {
+   uint64_t content_start_ = 0;
+   base::FilePath target_;
+   StagedPackage::Way way_ = StagedPackage::Way::kCopy;
+-  scoped_refptr<PackageCopy> copy_;
++  scoped_refptr<PackagePass> copy_;
+   base::RepeatingTimer timer_;
+   base::WeakPtrFactory<Stager> weak_factory_{this};
+ };
+diff --git a/chrome/browser/ui/ignis/game_staging.h b/chrome/browser/ui/ignis/game_staging.h
+index 7d87c7f89fa28503932a75e82a56269af496c9f0..655187db9a9fb458b46ad8472705bb339f3d4c9f 100644
+--- a/chrome/browser/ui/ignis/game_staging.h
++++ b/chrome/browser/ui/ignis/game_staging.h
+@@ -12,10 +12,19 @@
+ // - Windows (NTFS): a hard link. It is the store's file under a second name; a
+ //   store that writes in place changes the installed game too, which the block
+ //   checks then notice. Stores normally write a new file and rename it, which
+-//   leaves the link to the old one until the next start updates the game.
++//   leaves the link to the old one until the next start updates the game. A
++//   link shares the file's rights: it is made only if no other account than
++//   this user, the administrators, SYSTEM and TrustedInstaller can write the
++//   file (store_file_rights.h). Many stores let all users write their folder;
++//   then the game is copied.
+ // - Otherwise (another volume, FAT, no right to link): a copy on several
+ //   threads. With a signed block table every group is checked while it is
+ //   copied, so the copy is the one pass over the package.
++//
++// A repair (`check_every_byte`) links or clones again too, and then reads all
++// of it once, checking every group, before the game uses it. It copies only
++// where no link or clone can be made. A store's package that is damaged itself
++// cannot be repaired here: the store has to check its files.
+ 
+ #ifndef CHROME_BROWSER_UI_IGNIS_GAME_STAGING_H_
+ #define CHROME_BROWSER_UI_IGNIS_GAME_STAGING_H_
+@@ -47,15 +56,16 @@ enum class StagingError {
+   kCannotWrite,
+ };
+ 
+-// `done` and `total` bytes, while a copy runs. Not called for a clone or link.
++// `done` and `total` bytes, while a copy or a check runs. Not called for a clone
++// or link alone.
+ using StagingProgress = base::RepeatingCallback<void(uint64_t, uint64_t)>;
+ using StagingCallback = base::OnceCallback<void(
+     base::expected<StagedPackage, std::pair<StagingError, std::string>>)>;
+ 
+ // Brings `package` below `profile_dir`. `checked` is the integrity block that
+ // the caller has verified for it: the package must still have it. With
+-// `check_every_byte`, never a clone or link: the copy then reads all of it.
+-// Owns itself until `callback` has run.
++// `check_every_byte` (a repair), a clone or link is read whole before it is
++// used. Owns itself until `callback` has run.
+ void StagePackage(const base::FilePath& package,
+                   const base::FilePath& profile_dir,
+                   const web_app::IntegrityBlockData& checked,
+diff --git a/chrome/browser/ui/ignis/standalone_launch.cc b/chrome/browser/ui/ignis/standalone_launch.cc
+index 7ab0b391946b550d5377a7b0392b74dfcb7af69c..b056ac310f88bf1d69b254e11ee35925a95ca698 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.cc
++++ b/chrome/browser/ui/ignis/standalone_launch.cc
+@@ -12,12 +12,13 @@
+ #include <variant>
+ 
+ #include "base/files/file_path.h"
+-#include "base/functional/bind.h"
+ #include "base/files/file_util.h"
++#include "base/functional/bind.h"
+ #include "base/callback_list.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/location.h"
+ #include "base/logging.h"
++#include "base/memory/ref_counted.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -58,6 +59,7 @@
+ #include "components/webapps/isolated_web_apps/types/source.h"
+ #include "components/webapps/isolated_web_apps/types/storage_location.h"
+ #include "content/public/browser/storage_partition.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
+ #include "ui/base/base_window.h"
+ #include "url/gurl.h"
+ 
+@@ -76,6 +78,37 @@ constexpr uint64_t kShowProgressFrom = 256 << 20;
+ constexpr base::FilePath::CharType kDamagedMark[] =
+     FILE_PATH_LITERAL("Ignis Damaged Copy");
+ 
++constexpr char16_t kDamagedStoreCopyText[] =
++    u"This game cannot start because the files that the store installed are "
++    u"damaged. Let the store check the game's files, or install it again.";
++
++// What a game stores goes to the disk when its window closes, before the rest
++// of the browser ends: an end that takes long on a busy computer, or one that
++// is forced, then loses no save.
++// - localStorage: written in batches; StoragePartition::Flush() writes it.
++// - Cookies: the network service writes them in batches too; flushed here, and
++//   the browser stays until that is done.
++// - IndexedDB, the Cache API and the file system of the origin write every
++//   finished transaction or write at once. That survives the end of the
++//   process (not a power cut, which no flush here would help either).
++// Nothing can save what is not finished when the window closes: an IndexedDB
++// transaction that is still open, a file of the origin that was opened for
++// writing and not closed, and whatever the page has only in its memory.
++void FlushGameStorage(Profile* profile) {
++  auto keep_alive =
++      base::MakeRefCounted<base::RefCountedData<ScopedKeepAlive>>(
++          std::in_place, KeepAliveOrigin::ISOLATED_WEB_APP_INSTALL,
++          KeepAliveRestartOption::DISABLED);
++  profile->ForEachLoadedStoragePartition(
++      [&](content::StoragePartition* partition) {
++        partition->Flush();
++        partition->GetCookieManagerForBrowserProcess()->FlushCookieStore(
++            base::BindOnce(
++                [](scoped_refptr<base::RefCountedData<ScopedKeepAlive>>) {},
++                keep_alive));
++      });
++}
++
+ // Owns itself. Lives from the start of the process until the window is open.
+ class StandaloneLauncher {
+  public:
+@@ -283,8 +316,8 @@ class StandaloneLauncher {
+       Fail("the profile is gone");
+       return;
+     }
+-    // A repair reads every byte: a hard link to a damaged package would be
+-    // damaged as well.
++    // A repair links or clones again and reads every byte once: a hard link to
++    // a damaged package would be damaged as well.
+     StagePackage(
+         source_.path(), profile_->GetPath(), *package_integrity_block_data_,
+         /*check_every_byte=*/copy_is_damaged_,
+@@ -309,7 +342,7 @@ class StandaloneLauncher {
+     if (!staged.has_value()) {
+       const auto& [error, text] = staged.error();
+       if (error == StagingError::kPackageDamaged) {
+-        Fail("the package is damaged: " + text);
++        Fail("the package is damaged: " + text, kDamagedStoreCopyText);
+       } else {
+         Fail("the package could not be copied: " + text,
+              u"This game cannot start because it could not be copied to this "
+@@ -370,7 +403,17 @@ class StandaloneLauncher {
+       Fail(result.error().message);
+       return;
+     }
+-    Launch();
++    if (!copy_is_damaged_ || !profile_) {
++      Launch();
++      return;
++    }
++    // The damaged copy is gone. Forgotten before the game reads the new one: a
++    // damage that those reads find has to stay remembered.
++    base::ThreadPool::PostTaskAndReply(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(base::IgnoreResult(&base::DeleteFile),
++                       profile_->GetPath().Append(kDamagedMark)),
++        base::BindOnce(&StandaloneLauncher::Launch, GetWeak()));
+   }
+ 
+   void Launch() {
+@@ -395,23 +438,11 @@ class StandaloneLauncher {
+       // start left behind.
+       provider()->scheduler().CleanupOrphanedIsolatedApps(base::DoNothing());
+       RemoveStagedPackages(profile_->GetPath());
+-      if (copy_is_damaged_) {
+-        base::ThreadPool::PostTask(
+-            FROM_HERE, {base::MayBlock()},
+-            base::BindOnce(base::IgnoreResult(&base::DeleteFile),
+-                           profile_->GetPath().Append(kDamagedMark)));
+-      }
+-      // What the game stored goes to the disk as soon as its window closes,
+-      // before the rest of the browser ends: an end that takes long on a busy
+-      // computer, or one that is forced, then loses no save.
+       static base::NoDestructor<base::CallbackListSubscription> on_close;
+       *on_close = browser->RegisterBrowserDidClose(base::BindRepeating(
+           [](base::WeakPtr<Profile> profile, BrowserWindowInterface*) {
+             if (profile) {
+-              profile->ForEachLoadedStoragePartition(
+-                  [](content::StoragePartition* partition) {
+-                    partition->Flush();
+-                  });
++              FlushGameStorage(profile.get());
+             }
+           },
+           profile_));
+diff --git a/chrome/browser/ui/ignis/store_file_rights.cc b/chrome/browser/ui/ignis/store_file_rights.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a845a7dec24f1c8442f64ef6c9e386386cb072c8
+--- /dev/null
++++ b/chrome/browser/ui/ignis/store_file_rights.cc
+@@ -0,0 +1,90 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/store_file_rights.h"
++
++#include <algorithm>
++#include <array>
++
++#include "build/build_config.h"
++
++#if !BUILDFLAG(IS_WIN)
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "base/files/file_path.h"
++#include "base/logging.h"
++#endif
++
++namespace ignis {
++
++namespace {
++
++// BUILTIN\Administrators, SYSTEM, NT SERVICE\TrustedInstaller.
++constexpr std::array<std::string_view, 3> kTrustedSids = {
++    "S-1-5-32-544",
++    "S-1-5-18",
++    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
++};
++
++bool IsTrusted(std::string_view sid, std::string_view user_sid) {
++  return (!user_sid.empty() && sid == user_sid) ||
++         std::ranges::find(kTrustedSids, sid) != kTrustedSids.end();
++}
++
++}  // namespace
++
++bool OnlyTrustedMayWrite(std::string_view owner_sid,
++                         const std::optional<std::vector<AceSummary>>& dacl,
++                         std::string_view user_sid) {
++  if (!dacl || !IsTrusted(owner_sid, user_sid)) {
++    return false;
++  }
++  return std::ranges::none_of(*dacl, [&](const AceSummary& ace) {
++    return ace.allow && !ace.inherit_only && (ace.mask & kWriteRights) &&
++           !IsTrusted(ace.sid, user_sid);
++  });
++}
++
++#if !BUILDFLAG(IS_WIN)
++
++namespace {
++
++// No link, no folder, nothing that the group or others may write, and owned
++// by us or root.
++bool OnlyWeMayWrite(const base::FilePath& path, bool is_folder) {
++  struct stat info = {};
++  if (lstat(path.value().c_str(), &info) != 0) {
++    LOG(WARNING) << "Stand-alone game: cannot read the rights of " << path;
++    return false;
++  }
++  if (is_folder ? !S_ISDIR(info.st_mode) : !S_ISREG(info.st_mode)) {
++    LOG(WARNING) << "Stand-alone game: not a plain file or folder: " << path;
++    return false;
++  }
++  if ((info.st_mode & (S_IWGRP | S_IWOTH)) ||
++      (info.st_uid != geteuid() && info.st_uid != 0)) {
++    LOG(WARNING) << "Stand-alone game: other accounts may write " << path
++                 << "; the game is copied instead of linked";
++    return false;
++  }
++  return true;
++}
++
++}  // namespace
++
++bool MayLinkToStoreFile(const base::FilePath& package,
++                        const base::FilePath& profile_dir) {
++  // A hard link fails across file systems by itself.
++  return OnlyWeMayWrite(package, /*is_folder=*/false) &&
++         OnlyWeMayWrite(package.DirName(), /*is_folder=*/true);
++}
++
++bool LinkCanBeMoved(const base::FilePath& link) {
++  return true;
++}
++
++#endif  // !BUILDFLAG(IS_WIN)
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/store_file_rights.h b/chrome/browser/ui/ignis/store_file_rights.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..70a1d7cd689047cfb6b05ec43fefaff155566bf9
+--- /dev/null
++++ b/chrome/browser/ui/ignis/store_file_rights.h
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Whether the installed copy of a stand-alone game may be a hard link to the
++// package of the store (game_staging.h). A hard link is the store's file under
++// a second name: whoever may write the store's file may write the installed
++// game, and whoever holds it open decides whether our name can be moved. So a
++// link is made only where nobody else can do either.
++
++#ifndef CHROME_BROWSER_UI_IGNIS_STORE_FILE_RIGHTS_H_
++#define CHROME_BROWSER_UI_IGNIS_STORE_FILE_RIGHTS_H_
++
++#include <stdint.h>
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace base {
++class FilePath;
++}
++
++namespace ignis {
++
++// Whether the installed game below `profile_dir` may be a hard link to the
++// store's file `package`. Blocking. Logs the reason for a "no"; the caller then
++// copies, checking every group.
++// - Windows: only if both lie on the same NTFS volume, neither the file nor its
++//   folder lets an account other than this user, the administrators, SYSTEM and
++//   TrustedInstaller write it (its data, its DACL or its owner), and nobody
++//   holds the file open without sharing delete (the move of our link into the
++//   app's folder would fail).
++// - Other POSIX systems: only if neither the file nor its folder can be written
++//   by the group or others and both belong to this user or root. (macOS clones
++//   instead and never asks.)
++bool MayLinkToStoreFile(const base::FilePath& package,
++                        const base::FilePath& profile_dir);
++
++// After the link was made: whether it can be moved, that is opened for delete.
++// Somebody who opened the store's file between MayLinkToStoreFile() and the
++// link without sharing delete makes this false; the link then cannot be
++// deleted either until that one closes the file. Always true but on Windows.
++bool LinkCanBeMoved(const base::FilePath& link);
++
++// The portable part, for tests. Access rights as in the Windows SDK.
++inline constexpr uint32_t kFileWriteData = 0x0002;
++inline constexpr uint32_t kFileAppendData = 0x0004;
++inline constexpr uint32_t kWriteDac = 0x00040000;
++inline constexpr uint32_t kWriteOwner = 0x00080000;
++inline constexpr uint32_t kGenericAll = 0x10000000;
++inline constexpr uint32_t kGenericWrite = 0x40000000;
++// What can change the bytes a reader sees, or give somebody that right.
++inline constexpr uint32_t kWriteRights = kFileWriteData | kFileAppendData |
++                                         kWriteDac | kWriteOwner | kGenericAll |
++                                         kGenericWrite;
++
++// One entry of a DACL, with its SID as a string ("S-1-5-18").
++struct AceSummary {
++  std::string sid;
++  uint32_t mask = 0;
++  // An allow entry. Deny entries only take rights away.
++  bool allow = false;
++  // Applies only to what is created inside a folder, not to the object.
++  bool inherit_only = false;
++};
++
++// True if nobody but `user_sid`, the administrators, SYSTEM and TrustedInstaller
++// can write an object with this owner and this DACL. No value for `dacl` is a
++// NULL DACL, which lets everybody do everything. An owner may always change
++// the DACL, so another owner means no as well.
++bool OnlyTrustedMayWrite(std::string_view owner_sid,
++                         const std::optional<std::vector<AceSummary>>& dacl,
++                         std::string_view user_sid);
++
++}  // namespace ignis
++
++#endif  // CHROME_BROWSER_UI_IGNIS_STORE_FILE_RIGHTS_H_
+diff --git a/chrome/browser/ui/ignis/store_file_rights_unittest.cc b/chrome/browser/ui/ignis/store_file_rights_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..77cb7a0f569e0f3852b680c7d7ffdc00542d61f4
+--- /dev/null
++++ b/chrome/browser/ui/ignis/store_file_rights_unittest.cc
+@@ -0,0 +1,166 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/store_file_rights.h"
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace ignis {
++namespace {
++
++constexpr char kUser[] = "S-1-5-21-1111111111-2222222222-3333333333-1001";
++constexpr char kOtherUser[] = "S-1-5-21-1111111111-2222222222-3333333333-1002";
++constexpr char kAdministrators[] = "S-1-5-32-544";
++constexpr char kSystem[] = "S-1-5-18";
++constexpr char kTrustedInstaller[] =
++    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
++constexpr char kUsers[] = "S-1-5-32-545";
++constexpr char kAuthenticatedUsers[] = "S-1-5-11";
++constexpr char kEveryone[] = "S-1-1-0";
++constexpr char kCreatorOwner[] = "S-1-3-0";
++constexpr char kOwnerRights[] = "S-1-3-4";
++
++// FILE_GENERIC_READ | FILE_EXECUTE: "Read & execute".
++constexpr uint32_t kReadExecute = 0x001200A9;
++// FILE_ALL_ACCESS: "Full control".
++constexpr uint32_t kFullControl = 0x001F01FF;
++// FILE_GENERIC_WRITE without data: attributes and extended attributes only.
++constexpr uint32_t kWriteAttributes = 0x0100 | 0x0010;
++constexpr uint32_t kDelete = 0x00010000;
++
++AceSummary Allow(const char* sid, uint32_t mask, bool inherit_only = false) {
++  AceSummary ace;
++  ace.sid = sid;
++  ace.mask = mask;
++  ace.allow = true;
++  ace.inherit_only = inherit_only;
++  return ace;
++}
++
++AceSummary Deny(const char* sid, uint32_t mask) {
++  AceSummary ace = Allow(sid, mask);
++  ace.allow = false;
++  return ace;
++}
++
++// The rights of a file in C:\Program Files: TrustedInstaller owns it, everybody
++// may read it.
++std::vector<AceSummary> ProgramFiles() {
++  return {Allow(kTrustedInstaller, kFullControl),
++          Allow(kAdministrators, kReadExecute), Allow(kSystem, kReadExecute),
++          Allow(kUsers, kReadExecute)};
++}
++
++TEST(IgnisStoreFileRightsTest, ReadOnlyForOthersMayBeLinked) {
++  EXPECT_TRUE(OnlyTrustedMayWrite(kTrustedInstaller, ProgramFiles(), kUser));
++}
++
++TEST(IgnisStoreFileRightsTest, OwnFileMayBeLinked) {
++  // A library in the player's own folder.
++  EXPECT_TRUE(OnlyTrustedMayWrite(
++      kUser,
++      std::vector<AceSummary>{Allow(kUser, kFullControl),
++                              Allow(kSystem, kFullControl),
++                              Allow(kAdministrators, kFullControl)},
++      kUser));
++}
++
++// A Steam library: "Users" and "Authenticated Users" have full control.
++TEST(IgnisStoreFileRightsTest, WritableByUsersIsCopied) {
++  std::vector<AceSummary> dacl = ProgramFiles();
++  dacl.push_back(Allow(kUsers, kFullControl));
++  EXPECT_FALSE(OnlyTrustedMayWrite(kAdministrators, dacl, kUser));
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      kAdministrators,
++      std::vector<AceSummary>{Allow(kAuthenticatedUsers, kFileAppendData)},
++      kUser));
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      kAdministrators, std::vector<AceSummary>{Allow(kEveryone, kGenericAll)},
++      kUser));
++}
++
++TEST(IgnisStoreFileRightsTest, EveryWriteRightCounts) {
++  for (const uint32_t right : {kFileWriteData, kFileAppendData, kWriteDac,
++                               kWriteOwner, kGenericAll, kGenericWrite}) {
++    EXPECT_FALSE(OnlyTrustedMayWrite(
++        kSystem, std::vector<AceSummary>{Allow(kOtherUser, right)}, kUser))
++        << right;
++  }
++}
++
++// Rights that cannot change the bytes of a hard link or give that right.
++TEST(IgnisStoreFileRightsTest, AttributesAndDeleteDoNotCount) {
++  EXPECT_TRUE(OnlyTrustedMayWrite(
++      kSystem,
++      std::vector<AceSummary>{Allow(kOtherUser, kReadExecute | kDelete |
++                                                    kWriteAttributes)},
++      kUser));
++}
++
++TEST(IgnisStoreFileRightsTest, AnotherUsersFileIsCopied) {
++  // The other user owns the file and can give themself any right at any time.
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      kOtherUser, std::vector<AceSummary>{Allow(kUser, kReadExecute)}, kUser));
++  // So can somebody else's write right on a file of ours.
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      kUser,
++      std::vector<AceSummary>{Allow(kUser, kFullControl),
++                              Allow(kOtherUser, kFullControl)},
++      kUser));
++}
++
++TEST(IgnisStoreFileRightsTest, NullDaclIsCopied) {
++  EXPECT_FALSE(OnlyTrustedMayWrite(kUser, std::nullopt, kUser));
++  // An empty DACL lets nobody in but the owner.
++  EXPECT_TRUE(OnlyTrustedMayWrite(kUser, std::vector<AceSummary>(), kUser));
++}
++
++TEST(IgnisStoreFileRightsTest, InheritOnlyEntriesDoNotApply) {
++  std::vector<AceSummary> dacl = ProgramFiles();
++  dacl.push_back(Allow(kCreatorOwner, kGenericAll, /*inherit_only=*/true));
++  dacl.push_back(Allow(kUsers, kGenericWrite, /*inherit_only=*/true));
++  EXPECT_TRUE(OnlyTrustedMayWrite(kTrustedInstaller, dacl, kUser));
++  // On the object itself they do.
++  dacl.push_back(Allow(kCreatorOwner, kGenericAll));
++  EXPECT_FALSE(OnlyTrustedMayWrite(kTrustedInstaller, dacl, kUser));
++}
++
++TEST(IgnisStoreFileRightsTest, OwnerRightsIsNotTrusted) {
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      kSystem, std::vector<AceSummary>{Allow(kOwnerRights, kFullControl)},
++      kUser));
++}
++
++TEST(IgnisStoreFileRightsTest, DenyEntriesOnlyTakeRights) {
++  // A deny entry before an allow entry does not make the allow entry safe:
++  // the deny may be for another group than the one the allow names.
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      kSystem,
++      std::vector<AceSummary>{Deny(kEveryone, kFullControl),
++                              Allow(kUsers, kFileWriteData)},
++      kUser));
++  EXPECT_TRUE(OnlyTrustedMayWrite(
++      kSystem, std::vector<AceSummary>{Deny(kUsers, kFullControl)}, kUser));
++}
++
++TEST(IgnisStoreFileRightsTest, UnreadableSidsAreNobodyWeTrust) {
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      "", std::vector<AceSummary>{Allow(kSystem, kFullControl)}, kUser));
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      kSystem, std::vector<AceSummary>{Allow("", kGenericAll)}, kUser));
++  // Without our own SID only the fixed accounts are trusted.
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      kSystem, std::vector<AceSummary>{Allow(kUser, kFullControl)}, ""));
++  EXPECT_TRUE(OnlyTrustedMayWrite(kTrustedInstaller, ProgramFiles(), ""));
++  // An unreadable SID is not our own unreadable SID.
++  EXPECT_FALSE(OnlyTrustedMayWrite(
++      "", std::vector<AceSummary>{Allow(kSystem, kFullControl)}, ""));
++}
++
++}  // namespace
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/store_file_rights_win.cc b/chrome/browser/ui/ignis/store_file_rights_win.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ccccdd1a8651d102297873d0f077155ea763401
+--- /dev/null
++++ b/chrome/browser/ui/ignis/store_file_rights_win.cc
+@@ -0,0 +1,241 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/store_file_rights.h"
++
++#include <windows.h>
++
++#include <aclapi.h>
++
++#include <array>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/logging.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/win/access_token.h"
++#include "base/win/scoped_handle.h"
++#include "base/win/scoped_localalloc.h"
++#include "base/win/sid.h"
++
++namespace ignis {
++
++static_assert(kFileWriteData == FILE_WRITE_DATA);
++static_assert(kFileAppendData == FILE_APPEND_DATA);
++static_assert(kWriteDac == WRITE_DAC);
++static_assert(kWriteOwner == WRITE_OWNER);
++static_assert(kGenericAll == GENERIC_ALL);
++static_assert(kGenericWrite == GENERIC_WRITE);
++
++namespace {
++
++constexpr DWORD kShareAll =
++    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
++
++// Opens `path` with `access` and every kind of sharing, so that nobody else is
++// disturbed. A folder needs backup semantics; `exact` opens a link itself, not
++// what it points to.
++base::win::ScopedHandle Open(const base::FilePath& path,
++                             DWORD access,
++                             bool exact) {
++  return base::win::ScopedHandle(::CreateFileW(
++      path.value().c_str(), access, kShareAll, nullptr, OPEN_EXISTING,
++      FILE_FLAG_BACKUP_SEMANTICS | (exact ? FILE_FLAG_OPEN_REPARSE_POINT : 0),
++      nullptr));
++}
++
++// Empty if the SID cannot be read: that is nobody we trust.
++std::string SidString(PSID psid) {
++  if (!psid) {
++    return std::string();
++  }
++  const std::optional<base::win::Sid> sid = base::win::Sid::FromPSID(psid);
++  if (!sid) {
++    return std::string();
++  }
++  const std::optional<std::wstring> sddl = sid->ToSddlString();
++  return sddl ? base::WideToUTF8(*sddl) : std::string();
++}
++
++// What a DACL that is there grants. An entry that cannot be read, or of a
++// kind that files do not use, counts as "everybody may do everything".
++std::vector<AceSummary> ReadDacl(PACL dacl) {
++  AceSummary unknown;
++  unknown.mask = kGenericAll;
++  unknown.allow = true;
++  ACL_SIZE_INFORMATION size = {};
++  if (!::GetAclInformation(dacl, &size, sizeof(size), AclSizeInformation)) {
++    return {unknown};
++  }
++  std::vector<AceSummary> aces;
++  for (DWORD i = 0; i < size.AceCount; ++i) {
++    void* ace = nullptr;
++    if (!::GetAce(dacl, i, &ace) || !ace) {
++      return {unknown};
++    }
++    const ACE_HEADER* const header = static_cast<const ACE_HEADER*>(ace);
++    AceSummary summary = unknown;
++    summary.inherit_only = (header->AceFlags & INHERIT_ONLY_ACE) != 0;
++    switch (header->AceType) {
++      case ACCESS_ALLOWED_ACE_TYPE: {
++        ACCESS_ALLOWED_ACE* const allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
++        summary.mask = allowed->Mask;
++        summary.sid = SidString(&allowed->SidStart);
++        break;
++      }
++      case ACCESS_ALLOWED_CALLBACK_ACE_TYPE: {
++        ACCESS_ALLOWED_CALLBACK_ACE* const allowed =
++            static_cast<ACCESS_ALLOWED_CALLBACK_ACE*>(ace);
++        summary.mask = allowed->Mask;
++        summary.sid = SidString(&allowed->SidStart);
++        break;
++      }
++      case ACCESS_DENIED_ACE_TYPE:
++      case ACCESS_DENIED_CALLBACK_ACE_TYPE:
++        summary.allow = false;
++        break;
++      default:
++        break;
++    }
++    aces.push_back(std::move(summary));
++  }
++  return aces;
++}
++
++// The owner and the DACL of an open file or folder allow nobody else to write.
++bool OnlyTrustedMayWriteObject(HANDLE handle,
++                               const std::string& user_sid,
++                               const base::FilePath& path) {
++  PSID owner = nullptr;
++  PACL dacl = nullptr;
++  PSECURITY_DESCRIPTOR descriptor = nullptr;
++  const DWORD error = ::GetSecurityInfo(
++      handle, SE_FILE_OBJECT,
++      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr,
++      &dacl, nullptr, &descriptor);
++  // Owner and DACL point into the descriptor.
++  const base::win::ScopedLocalAlloc free_descriptor =
++      base::win::TakeLocalAlloc(descriptor);
++  if (error != ERROR_SUCCESS) {
++    LOG(WARNING) << "Stand-alone game: cannot read the rights of " << path
++                 << " (" << error << ")";
++    return false;
++  }
++  std::optional<std::vector<AceSummary>> aces;
++  if (dacl) {
++    aces = ReadDacl(dacl);
++  }
++  if (!OnlyTrustedMayWrite(SidString(owner), aces, user_sid)) {
++    LOG(WARNING) << "Stand-alone game: other accounts may write " << path
++                 << "; the game is copied instead of linked";
++    return false;
++  }
++  return true;
++}
++
++// The serial number and the file system of the volume of `handle`.
++std::optional<std::pair<DWORD, std::wstring>> Volume(HANDLE handle) {
++  DWORD serial = 0;
++  std::array<wchar_t, MAX_PATH + 1> file_system = {};
++  if (!::GetVolumeInformationByHandleW(handle, nullptr, 0, &serial, nullptr,
++                                       nullptr, file_system.data(),
++                                       static_cast<DWORD>(file_system.size()))) {
++    return std::nullopt;
++  }
++  return std::make_pair(serial, std::wstring(file_system.data()));
++}
++
++}  // namespace
++
++bool MayLinkToStoreFile(const base::FilePath& package,
++                        const base::FilePath& profile_dir) {
++  const std::optional<base::win::AccessToken> token =
++      base::win::AccessToken::FromCurrentProcess();
++  const std::optional<std::wstring> user =
++      token ? token->User().ToSddlString() : std::nullopt;
++  if (!user) {
++    LOG(WARNING) << "Stand-alone game: cannot read the account of this process";
++    return false;
++  }
++  const std::string user_sid = base::WideToUTF8(*user);
++
++  const base::win::ScopedHandle file =
++      Open(package, READ_CONTROL | FILE_READ_ATTRIBUTES, /*exact=*/true);
++  const base::win::ScopedHandle folder = Open(
++      package.DirName(), READ_CONTROL | FILE_READ_ATTRIBUTES, /*exact=*/false);
++  const base::win::ScopedHandle profile =
++      Open(profile_dir, FILE_READ_ATTRIBUTES, /*exact=*/false);
++  if (!file.is_valid() || !folder.is_valid() || !profile.is_valid()) {
++    LOG(WARNING) << "Stand-alone game: cannot open " << package
++                 << " or its folder";
++    return false;
++  }
++
++  // A link of the file system: its rights are not the ones of the bytes.
++  BY_HANDLE_FILE_INFORMATION info = {};
++  if (!::GetFileInformationByHandle(file.get(), &info) ||
++      (info.dwFileAttributes &
++       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
++    LOG(WARNING) << "Stand-alone game: " << package << " is not a plain file";
++    return false;
++  }
++  // To delete a link of a read-only file, base::DeleteFile() clears the
++  // attribute, and all names of a file share it: the store's file would change.
++  if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
++    LOG(WARNING) << "Stand-alone game: " << package
++                 << " is read-only; it is copied";
++    return false;
++  }
++
++  const auto package_volume = Volume(file.get());
++  const auto profile_volume = Volume(profile.get());
++  if (!package_volume || !profile_volume ||
++      package_volume->first != profile_volume->first ||
++      package_volume->second != L"NTFS") {
++    LOG(WARNING) << "Stand-alone game: the package is not on the NTFS volume "
++                    "of the profile; it is copied";
++    return false;
++  }
++
++  if (!OnlyTrustedMayWriteObject(file.get(), user_sid, package) ||
++      !OnlyTrustedMayWriteObject(folder.get(), user_sid,
++                                 package.DirName())) {
++    return false;
++  }
++
++  // Somebody holds the file without sharing delete, for example another
++  // account's game of an older build: the move of our link would fail. Without
++  // the right to delete the store's file the answer comes from LinkCanBeMoved.
++  const HANDLE probe = ::CreateFileW(package.value().c_str(), DELETE, kShareAll,
++                                     nullptr, OPEN_EXISTING,
++                                     FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++  const DWORD probe_error = ::GetLastError();
++  const base::win::ScopedHandle close_probe(probe);
++  if (!close_probe.is_valid() && probe_error == ERROR_SHARING_VIOLATION) {
++    LOG(WARNING) << "Stand-alone game: another program holds the package; it "
++                    "is copied";
++    return false;
++  }
++  return true;
++}
++
++bool LinkCanBeMoved(const base::FilePath& link) {
++  // Our own staging folder gives us the right to delete what is in it.
++  const HANDLE handle = ::CreateFileW(link.value().c_str(), DELETE, kShareAll,
++                                      nullptr, OPEN_EXISTING,
++                                      FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++  const DWORD error = ::GetLastError();
++  const base::win::ScopedHandle close_handle(handle);
++  if (!close_handle.is_valid()) {
++    LOG(WARNING) << "Stand-alone game: the link to the package cannot be "
++                    "moved (" << error << ")";
++    return false;
++  }
++  return true;
++}
++
++}  // namespace ignis
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index ec0cd16f820250a0d62fd498a4361015332239c8..a6e579aca2ab03b84aba009dcb2b6f5727562719 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -2998,6 +2998,7 @@ test("unit_tests") {
+       "//chrome/browser/glic/selection:unit_tests",
+       "//chrome/browser/glic/suggestions:unit_tests",
+       "//chrome/browser/ignis:unit_tests",
++      "//chrome/browser/ui/ignis:unit_tests",
+       "//chrome/browser/indigo:unit_tests",
+       "//chrome/browser/lifetime:unit_tests",
+       "//chrome/browser/metrics/critical_user_journeys:unit_tests",
+diff --git a/components/web_package/ignis/bundle_block_table.cc b/components/web_package/ignis/bundle_block_table.cc
+index ad9ef425689a9a3058f14c9cc08934671b68d787..9e4725f82c57e6a1079a5597f5dd4181d2888dff 100644
+--- a/components/web_package/ignis/bundle_block_table.cc
++++ b/components/web_package/ignis/bundle_block_table.cc
+@@ -5,15 +5,23 @@
+ #include "components/web_package/ignis/bundle_block_table.h"
+ 
+ #include <algorithm>
++#include <tuple>
+ #include <utility>
+ 
+ #include "base/check.h"
+ #include "base/check_op.h"
++#include "base/location.h"
++#include "base/threading/platform_thread.h"
++#include "base/threading/scoped_blocking_call.h"
+ 
+ namespace ignis {
+ 
+ namespace {
+ 
++// A group that is not kept in memory is read and hashed in pieces of this
++// size, a multiple of the block size.
++constexpr size_t kPieceSize = size_t{2} << 20;
++
+ size_t CountBlocks(uint64_t start, uint64_t end) {
+   CHECK_LT(start, end);
+   return static_cast<size_t>((end - start - 1) / BundleBlockTable::kBlockSize + 1);
+@@ -21,13 +29,115 @@ size_t CountBlocks(uint64_t start, uint64_t end) {
+ 
+ }  // namespace
+ 
++// A group that one reader is checking. That reader holds `lock_` from Start()
++// to Finish(); the others wait by taking it after that.
++class BundleBlockTable::GroupCheck
++    : public base::RefCountedThreadSafe<GroupCheck> {
++ public:
++  GroupCheck() = default;
++  GroupCheck(const GroupCheck&) = delete;
++  GroupCheck& operator=(const GroupCheck&) = delete;
++
++  // The lock is held across two calls, which the analysis cannot follow.
++  void Start() NO_THREAD_SAFETY_ANALYSIS {
++    lock_.Acquire();
++    started_ = true;
++  }
++  void Finish() NO_THREAD_SAFETY_ANALYSIS { lock_.Release(); }
++
++  // Returns when the check is over, whatever its result. A waiter that comes
++  // before the checker has started lets it go first.
++  void Wait() {
++    base::ScopedBlockingCall blocking(FROM_HERE,
++                                      base::BlockingType::WILL_BLOCK);
++    for (;;) {
++      {
++        base::AutoLock hold(lock_);
++        if (started_) {
++          return;
++        }
++      }
++      base::PlatformThread::YieldCurrentThread();
++    }
++  }
++
++ private:
++  friend class base::RefCountedThreadSafe<GroupCheck>;
++  ~GroupCheck() = default;
++
++  base::Lock lock_;
++  bool started_ GUARDED_BY(lock_) = false;
++};
++
++// How many bytes of groups are in memory for the readers of one file. Shared
++// with the bytes, which can outlive the table's list of recent groups.
++class BundleBlockTable::MemoryBudget
++    : public base::RefCountedThreadSafe<MemoryBudget> {
++ public:
++  MemoryBudget() = default;
++  MemoryBudget(const MemoryBudget&) = delete;
++  MemoryBudget& operator=(const MemoryBudget&) = delete;
++
++  bool Take(uint64_t bytes) {
++    const uint64_t limit = limit_.load(std::memory_order_relaxed);
++    uint64_t used = used_.load(std::memory_order_relaxed);
++    do {
++      if (bytes > limit - std::min(used, limit)) {
++        return false;
++      }
++    } while (!used_.compare_exchange_weak(used, used + bytes,
++                                          std::memory_order_relaxed));
++    return true;
++  }
++  void GiveBack(uint64_t bytes) {
++    const uint64_t before = used_.fetch_sub(bytes, std::memory_order_relaxed);
++    DCHECK_GE(before, bytes);
++  }
++  uint64_t used() const { return used_.load(std::memory_order_relaxed); }
++  void set_limit(uint64_t limit) {
++    limit_.store(limit, std::memory_order_relaxed);
++  }
++
++ private:
++  friend class base::RefCountedThreadSafe<MemoryBudget>;
++  ~MemoryBudget() = default;
++
++  std::atomic<uint64_t> used_ = 0;
++  std::atomic<uint64_t> limit_ = kMaxGroupMemory;
++};
++
++// The bytes of one group, read by the reader that checks it and then shared
++// with every reader in the group. Counted against kMaxGroupMemory while any
++// reader or the list of recent groups has them.
++class BundleBlockTable::GroupBytes
++    : public base::RefCountedThreadSafe<GroupBytes> {
++ public:
++  GroupBytes(size_t group, size_t size, scoped_refptr<MemoryBudget> budget)
++      : group_(group), bytes_(size), budget_(std::move(budget)) {}
++  GroupBytes(const GroupBytes&) = delete;
++  GroupBytes& operator=(const GroupBytes&) = delete;
++
++  size_t group() const { return group_; }
++  base::span<const uint8_t> bytes() const { return bytes_; }
++  base::span<uint8_t> writable_bytes() { return bytes_; }
++
++ private:
++  friend class base::RefCountedThreadSafe<GroupBytes>;
++  ~GroupBytes() { budget_->GiveBack(bytes_.size()); }
++
++  const size_t group_;
++  std::vector<uint8_t> bytes_;
++  const scoped_refptr<MemoryBudget> budget_;
++};
++
+ BundleBlockTable::BundleBlockTable(uint64_t start,
+                                    uint64_t end,
+                                    std::vector<BlockHash> hashes)
+     : start_(start),
+       end_(end),
+       block_count_(CountBlocks(start, end)),
+-      hashes_(std::move(hashes)) {
++      hashes_(std::move(hashes)),
++      memory_(base::MakeRefCounted<MemoryBudget>()) {
+   CHECK_EQ(hashes_.size(), block_count_);
+ }
+ 
+@@ -38,7 +148,8 @@ BundleBlockTable::BundleBlockTable(uint64_t start,
+       block_count_(CountBlocks(start_, end_)),
+       signed_(std::move(signed_table)),
+       blocks_per_group_(static_cast<size_t>(signed_->group_size() / kBlockSize)),
+-      group_blocks_(signed_->group_count()) {}
++      group_blocks_(signed_->group_count()),
++      memory_(base::MakeRefCounted<MemoryBudget>()) {}
+ 
+ BundleBlockTable::~BundleBlockTable() = default;
+ 
+@@ -103,7 +214,16 @@ bool BundleBlockTable::CheckGroup(size_t group,
+     return false;
+   }
+   std::vector<BlockHash> blocks;
+-  if (SignedBlockTable::HashGroup(bytes, &blocks) != signed_->group_hash(group)) {
++  SignedBlockTable::HashGroup(bytes, &blocks);
++  return CheckGroupBlocks(group, std::move(blocks));
++}
++
++bool BundleBlockTable::CheckGroupBlocks(size_t group,
++                                        std::vector<BlockHash> blocks) const {
++  group_checks_.fetch_add(1, std::memory_order_relaxed);
++  const size_t first = group * blocks_per_group_;
++  if (blocks.size() != std::min(blocks_per_group_, block_count_ - first) ||
++      SignedBlockTable::HashBlockHashes(blocks) != signed_->group_hash(group)) {
+     return false;
+   }
+   base::AutoLock lock(lock_);
+@@ -117,6 +237,77 @@ bool BundleBlockTable::CheckGroup(size_t group,
+   return known == blocks;
+ }
+ 
++BundleBlockTable::Claim BundleBlockTable::ClaimGroup(
++    size_t group,
++    scoped_refptr<GroupCheck>* check) const {
++  CHECK(signed_);
++  CHECK_LT(group, signed_->group_count());
++  base::AutoLock lock(lock_);
++  if (!group_blocks_[group].empty()) {
++    return Claim::kChecked;
++  }
++  auto [it, is_new] = group_checks_in_flight_.try_emplace(group);
++  if (is_new) {
++    it->second = base::MakeRefCounted<GroupCheck>();
++  }
++  *check = it->second;
++  return is_new ? Claim::kMine : Claim::kOther;
++}
++
++void BundleBlockTable::EndGroupCheck(size_t group) const {
++  base::AutoLock lock(lock_);
++  group_checks_in_flight_.erase(group);
++}
++
++scoped_refptr<BundleBlockTable::GroupBytes> BundleBlockTable::NewGroupBytes(
++    size_t group) const {
++  const size_t size = GroupLength(group);
++  base::AutoLock lock(lock_);
++  while (!memory_->Take(size)) {
++    if (recent_groups_.empty()) {
++      return nullptr;
++    }
++    // The oldest goes first. Its bytes stay as long as a reader has them.
++    recent_groups_.erase(recent_groups_.begin());
++  }
++  return base::MakeRefCounted<GroupBytes>(group, size, memory_);
++}
++
++void BundleBlockTable::KeepRecent(scoped_refptr<const GroupBytes> bytes) const {
++  base::AutoLock lock(lock_);
++  if (recent_groups_.size() == kRecentGroups) {
++    recent_groups_.erase(recent_groups_.begin());
++  }
++  recent_groups_.push_back(std::move(bytes));
++}
++
++scoped_refptr<const BundleBlockTable::GroupBytes> BundleBlockTable::FindRecent(
++    size_t group) const {
++  base::AutoLock lock(lock_);
++  for (const auto& recent : recent_groups_) {
++    if (recent->group() == group) {
++      return recent;
++    }
++  }
++  return nullptr;
++}
++
++void BundleBlockTable::DropRecentGroups() const {
++  std::vector<scoped_refptr<const GroupBytes>> dropped;
++  {
++    base::AutoLock lock(lock_);
++    dropped.swap(recent_groups_);
++  }
++}
++
++uint64_t BundleBlockTable::group_memory() const {
++  return memory_->used();
++}
++
++void BundleBlockTable::SetGroupMemoryLimitForTesting(uint64_t limit) const {
++  memory_->set_limit(limit);
++}
++
+ bool BundleBlockTable::HasSameBytes(const BundleBlockTable& other) const {
+   return start_ == other.start_ && end_ == other.end_ &&
+          hashes_ == other.hashes_ && signed_ == other.signed_;
+@@ -194,27 +385,152 @@ base::expected<size_t, CheckedBundleFile::Error> CheckedBundleFile::Read(
+ 
+ void CheckedBundleFile::Close() {
+   file_.Close();
+-  group_ = {};
+-  group_index_.reset();
++  group_ = nullptr;
+ }
+ 
+-base::expected<void, CheckedBundleFile::Error> CheckedBundleFile::LoadGroup(
++std::optional<size_t> CheckedBundleFile::ReadFully(uint64_t offset,
++                                                   base::span<uint8_t> out) {
++  size_t done = 0;
++  while (done < out.size()) {
++    // base::File::Read() returns what it has when the system fails in the
++    // middle of a read. Asking for the rest tells the end of the file from an
++    // error.
++    const std::optional<size_t> read = file_.Read(
++        static_cast<int64_t>(offset + done), out.subspan(done));
++    if (!read.has_value()) {
++      return std::nullopt;
++    }
++    if (*read == 0) {
++      break;
++    }
++    done += *read;
++  }
++  return done;
++}
++
++std::vector<size_t> CheckedBundleFile::GroupsToCheckAhead(uint64_t offset,
++                                                          uint64_t end) const {
++  std::vector<size_t> groups;
++  if (!table_->is_signed() || offset < table_->start() ||
++      offset >= table_->end()) {
++    return groups;
++  }
++  const uint64_t group_size = table_->signed_->group_size();
++  const size_t first = static_cast<size_t>((offset - table_->start()) /
++                                           group_size) + 1;
++  const size_t count = std::min(
++      BundleBlockTable::kRecentGroups / 2,
++      static_cast<size_t>(std::max<uint64_t>(1, kReadAhead / group_size)));
++  for (size_t group = first;
++       group < std::min(first + count, table_->signed_->group_count()) &&
++       table_->GroupOffset(group) < end;
++       ++group) {
++    if (!table_->IsGroupChecked(group)) {
++      groups.push_back(group);
++    }
++  }
++  return groups;
++}
++
++// static
++void CheckedBundleFile::CheckGroupAhead(
++    base::File file,
++    scoped_refptr<const BundleBlockTable> table,
+     size_t group) {
+-  group_index_.reset();
+-  group_.resize(table_->GroupLength(group));
+-  const std::optional<size_t> read = file_.Read(
+-      static_cast<int64_t>(table_->GroupOffset(group)), base::span(group_));
+-  if (!read.has_value()) {
+-    return base::unexpected(Error::kReadFailed);
++  CheckedBundleFile checked(std::move(file), std::move(table));
++  if (checked.file_.IsValid() && !checked.table_->is_damaged()) {
++    // A damaged group is marked for all readers; the one that needs it then
++    // reports it.
++    std::ignore = checked.LoadGroup(group, /*ahead=*/true);
+   }
+-  // A short group means that the file was cut.
+-  if (*read != group_.size() || !table_->CheckGroup(group, group_)) {
+-    table_->MarkDamaged();
+-    group_ = {};
+-    return base::unexpected(Error::kDamaged);
++}
++
++base::expected<void, CheckedBundleFile::Error> CheckedBundleFile::LoadGroup(
++    size_t group,
++    bool ahead) {
++  for (;;) {
++    if (table_->is_damaged()) {
++      return base::unexpected(Error::kDamaged);
++    }
++    scoped_refptr<BundleBlockTable::GroupCheck> check;
++    switch (table_->ClaimGroup(group, &check)) {
++      case BundleBlockTable::Claim::kChecked:
++        // Its bytes, if they are still in memory.
++        group_ = table_->FindRecent(group);
++        return base::ok();
++      case BundleBlockTable::Claim::kOther:
++        if (ahead) {
++          return base::ok();
++        }
++        // When it is over the group is checked, or the table is marked, or the
++        // read failed and this reader tries itself.
++        check->Wait();
++        continue;
++      case BundleBlockTable::Claim::kMine:
++        break;
++    }
++    check->Start();
++    scoped_refptr<BundleBlockTable::GroupBytes> bytes =
++        table_->NewGroupBytes(group);
++    auto checked = bytes    ? CheckWholeGroup(group, std::move(bytes))
++                   : ahead ? base::ok()
++                           : CheckGroupInPieces(group);
++    table_->EndGroupCheck(group);
++    check->Finish();
++    return checked;
++  }
++}
++
++base::expected<void, CheckedBundleFile::Error>
++CheckedBundleFile::CheckWholeGroup(
++    size_t group,
++    scoped_refptr<BundleBlockTable::GroupBytes> bytes) {
++  // A wrong group is read a second time before it counts as damage: the first
++  // read could have met a disk that was busy failing.
++  for (int attempt = 0; attempt < 2; ++attempt) {
++    const std::optional<size_t> read =
++        ReadFully(table_->GroupOffset(group), bytes->writable_bytes());
++    if (!read.has_value()) {
++      return base::unexpected(Error::kReadFailed);
++    }
++    // A short group means that the file was cut.
++    if (*read == bytes->bytes().size() &&
++        table_->CheckGroup(group, bytes->bytes())) {
++      group_ = bytes;
++      table_->KeepRecent(std::move(bytes));
++      return base::ok();
++    }
++  }
++  table_->MarkDamaged();
++  return base::unexpected(Error::kDamaged);
++}
++
++base::expected<void, CheckedBundleFile::Error>
++CheckedBundleFile::CheckGroupInPieces(size_t group) {
++  const size_t size = table_->GroupLength(group);
++  const uint64_t offset = table_->GroupOffset(group);
++  std::vector<uint8_t> piece(std::min(size, kPieceSize));
++  std::vector<BundleBlockTable::BlockHash> blocks;
++  std::vector<BundleBlockTable::BlockHash> piece_blocks;
++  for (int attempt = 0; attempt < 2; ++attempt) {
++    blocks.clear();
++    bool complete = true;
++    for (size_t at = 0; at < size && complete; at += piece.size()) {
++      const auto part = base::span(piece).first(std::min(piece.size(), size - at));
++      const std::optional<size_t> read = ReadFully(offset + at, part);
++      if (!read.has_value()) {
++        return base::unexpected(Error::kReadFailed);
++      }
++      complete = *read == part.size();
++      SignedBlockTable::HashGroup(part.first(*read), &piece_blocks);
++      blocks.insert(blocks.end(), piece_blocks.begin(), piece_blocks.end());
++    }
++    if (complete && table_->CheckGroupBlocks(group, blocks)) {
++      return base::ok();
++    }
+   }
+-  group_index_ = group;
+-  return base::ok();
++  table_->MarkDamaged();
++  return base::unexpected(Error::kDamaged);
+ }
+ 
+ base::expected<void, CheckedBundleFile::Error> CheckedBundleFile::LoadBlock(
+@@ -233,40 +549,39 @@ base::expected<void, CheckedBundleFile::Error> CheckedBundleFile::LoadBlock(
+   }
+   if (table_->is_signed()) {
+     const size_t group = table_->GroupOfBlock(index);
+-    if (group_index_ != group && !table_->IsGroupChecked(group)) {
++    if (!group_ || group_->group() != group) {
++      // The reader has left the group it was in.
++      group_ = nullptr;
+       if (auto loaded = LoadGroup(group); !loaded.has_value()) {
+         return loaded;
+       }
+     }
+-    if (group_index_ && group_index_ != group) {
+-      // The reader has left the group it checked: its blocks are known now.
+-      group_ = {};
+-      group_index_.reset();
+-    }
+-    if (group_index_ == group) {
+-      // Checked with its group just now: no second read and hash.
++    if (group_) {
++      // Checked with its group: no second read and hash.
+       const size_t at = static_cast<size_t>(table_->BlockOffset(index) -
+                                             table_->GroupOffset(group));
+-      const auto from =
+-          base::span<const uint8_t>(group_).subspan(at, table_->BlockLength(index));
++      const auto from = group_->bytes().subspan(at, table_->BlockLength(index));
+       block_.assign(from.begin(), from.end());
+       block_index_ = index;
+       return base::ok();
+     }
+   }
+   block_.resize(table_->BlockLength(index));
+-  const std::optional<size_t> read = file_.Read(
+-      static_cast<int64_t>(table_->BlockOffset(index)), base::span(block_));
+-  if (!read.has_value()) {
+-    return base::unexpected(Error::kReadFailed);
+-  }
+-  // A short block means that the file was cut.
+-  if (!table_->Matches(index, base::span(block_).first(*read))) {
+-    table_->MarkDamaged();
+-    return base::unexpected(Error::kDamaged);
++  // As for a group: read again before it counts as damage.
++  for (int attempt = 0; attempt < 2; ++attempt) {
++    const std::optional<size_t> read =
++        ReadFully(table_->BlockOffset(index), base::span(block_));
++    if (!read.has_value()) {
++      return base::unexpected(Error::kReadFailed);
++    }
++    // A short block means that the file was cut.
++    if (table_->Matches(index, base::span(block_).first(*read))) {
++      block_index_ = index;
++      return base::ok();
++    }
+   }
+-  block_index_ = index;
+-  return base::ok();
++  table_->MarkDamaged();
++  return base::unexpected(Error::kDamaged);
+ }
+ 
+ }  // namespace ignis
+diff --git a/components/web_package/ignis/bundle_block_table.h b/components/web_package/ignis/bundle_block_table.h
+index 7ff98457e003fad76af93f439c31b43ed5da08a0..7bbb0c5377807357d11cec365f768b0cffba0fce 100644
+--- a/components/web_package/ignis/bundle_block_table.h
++++ b/components/web_package/ignis/bundle_block_table.h
+@@ -11,7 +11,8 @@
+ // A package with a signed block table (signed_block_table.h) needs no pass: the
+ // table comes from the publisher's signature, and a group of blocks is checked
+ // as a whole when a reader first touches it. From then on its blocks are
+-// checked one by one like those of a pass.
++// checked one by one like those of a pass. Each group is checked once: a reader
++// that needs a group which another one is checking waits for that check.
+ 
+ #ifndef COMPONENTS_WEB_PACKAGE_IGNIS_BUNDLE_BLOCK_TABLE_H_
+ #define COMPONENTS_WEB_PACKAGE_IGNIS_BUNDLE_BLOCK_TABLE_H_
+@@ -21,6 +22,7 @@
+ 
+ #include <array>
+ #include <atomic>
++#include <map>
+ #include <optional>
+ #include <vector>
+ 
+@@ -43,6 +45,13 @@ class BundleBlockTable : public base::RefCountedThreadSafe<BundleBlockTable> {
+  public:
+   static constexpr size_t kBlockSize = size_t{1} << SignedBlockTable::kBlockLog2;
+   using BlockHash = Sha256Hash;
++  // The readers of one file keep at most this many bytes of checked groups in
++  // memory. A group that does not fit is checked in pieces and then read block
++  // by block.
++  static constexpr uint64_t kMaxGroupMemory = uint64_t{64} << 20;
++  // How many of the groups that were checked last stay in memory for readers
++  // that come after the check, within kMaxGroupMemory.
++  static constexpr size_t kRecentGroups = 16;
+ 
+   // From a pass over the file: the hash of every block is known.
+   BundleBlockTable(uint64_t start, uint64_t end, std::vector<BlockHash> hashes);
+@@ -75,6 +84,18 @@ class BundleBlockTable : public base::RefCountedThreadSafe<BundleBlockTable> {
+   // the hashes of its blocks are known from now on, and it returns true. Any
+   // thread.
+   bool CheckGroup(size_t group, base::span<const uint8_t> bytes) const;
++  // The same with the hashes of the blocks of the group, in their order.
++  bool CheckGroupBlocks(size_t group, std::vector<BlockHash> blocks) const;
++  // How many times a whole group was hashed.
++  size_t group_checks() const {
++    return group_checks_.load(std::memory_order_relaxed);
++  }
++  // Bytes of checked groups in memory now.
++  uint64_t group_memory() const;
++  // Lets the recent groups go, for example when the file is let go: the next
++  // reader reads from the disk and checks what it finds there. Any thread.
++  void DropRecentGroups() const;
++  void SetGroupMemoryLimitForTesting(uint64_t limit) const;
+ 
+   // True if both tables were made from the same bytes.
+   bool HasSameBytes(const BundleBlockTable& other) const;
+@@ -86,11 +107,34 @@ class BundleBlockTable : public base::RefCountedThreadSafe<BundleBlockTable> {
+ 
+  private:
+   friend class base::RefCountedThreadSafe<BundleBlockTable>;
++  friend class CheckedBundleFile;
++  class GroupBytes;
++  class GroupCheck;
++  class MemoryBudget;
++  enum class Claim {
++    // The hashes of the blocks of the group are known.
++    kChecked,
++    // The caller checks the group now and then calls EndGroupCheck().
++    kMine,
++    // Another reader is checking it: wait for `check` and ask again.
++    kOther,
++  };
++
+   ~BundleBlockTable();
+ 
+   // The hash that block `index` must have, if it is known.
+   std::optional<BlockHash> ExpectedHash(size_t index) const;
+ 
++  Claim ClaimGroup(size_t group, scoped_refptr<GroupCheck>* check) const;
++  void EndGroupCheck(size_t group) const;
++
++  // Memory for the bytes of group `group`, if there is room within
++  // kMaxGroupMemory after the oldest recent groups were let go. Null if not.
++  scoped_refptr<GroupBytes> NewGroupBytes(size_t group) const;
++  // Bytes of a group that was checked: readers that come later use them.
++  void KeepRecent(scoped_refptr<const GroupBytes> bytes) const;
++  scoped_refptr<const GroupBytes> FindRecent(size_t group) const;
++
+   const uint64_t start_;
+   const uint64_t end_;
+   const size_t block_count_;
+@@ -102,6 +146,14 @@ class BundleBlockTable : public base::RefCountedThreadSafe<BundleBlockTable> {
+   // The hashes of the blocks of each signed group that was checked. 32 bytes
+   // per block that was used: 5 MB for a game of 10 GB that was read whole.
+   mutable std::vector<std::vector<BlockHash>> group_blocks_ GUARDED_BY(lock_);
++  // The groups that a reader is checking right now.
++  mutable std::map<size_t, scoped_refptr<GroupCheck>> group_checks_in_flight_
++      GUARDED_BY(lock_);
++  const scoped_refptr<MemoryBudget> memory_;
++  // The groups that were checked last, the newest at the end.
++  mutable std::vector<scoped_refptr<const GroupBytes>> recent_groups_
++      GUARDED_BY(lock_);
++  mutable std::atomic<size_t> group_checks_ = 0;
+   mutable std::atomic<bool> damaged_ = false;
+ };
+ 
+@@ -136,6 +188,7 @@ class BundleBlockTableBuilder
+ // Reads a file through its table. Blocking, for one sequence.
+ class CheckedBundleFile {
+  public:
++
+   enum class Error {
+     // The disk or the network failed. Nothing is known about the bytes.
+     kReadFailed,
+@@ -158,20 +211,43 @@ class CheckedBundleFile {
+ 
+   void Close();
+ 
++  // Signed tables: the groups after the one of `offset` that begin before
++  // `end`, up to kReadAhead bytes on and so many that they stay among the
++  // recent groups, that nobody has checked. A reader that streams on to `end`
++  // can have them checked on other threads meanwhile, with CheckGroupAhead().
++  static constexpr uint64_t kReadAhead = uint64_t{16} << 20;
++  std::vector<size_t> GroupsToCheckAhead(uint64_t offset, uint64_t end) const;
++  base::File DuplicateFile() const { return file_.Duplicate(); }
++  // Checks `group` unless another reader is doing so or its bytes would not
++  // fit into memory. Its bytes stay among the recent groups. Blocking, for any
++  // sequence.
++  static void CheckGroupAhead(base::File file,
++                              scoped_refptr<const BundleBlockTable> table,
++                              size_t group);
++
+  private:
++  // Reads until `out` is full or the file ends. A read that fails after some
++  // bytes is a failure, not a short file.
++  std::optional<size_t> ReadFully(uint64_t offset, base::span<uint8_t> out);
+   base::expected<void, Error> LoadBlock(size_t index);
+-  // Reads and checks a whole group of a signed table.
+-  base::expected<void, Error> LoadGroup(size_t group);
++  // Makes sure that the hashes of the blocks of a group of a signed table are
++  // known: checks it, or waits for the reader that is checking it.
++  // `ahead`: for CheckGroupAhead(), which neither waits nor checks in pieces.
++  base::expected<void, Error> LoadGroup(size_t group, bool ahead = false);
++  base::expected<void, Error> CheckWholeGroup(
++      size_t group,
++      scoped_refptr<BundleBlockTable::GroupBytes> bytes);
++  base::expected<void, Error> CheckGroupInPieces(size_t group);
+ 
+   base::File file_;
+   const scoped_refptr<const BundleBlockTable> table_;
+   // The last block that was checked, so that small reads in a row hash it once.
+   std::vector<uint8_t> block_;
+   std::optional<size_t> block_index_;
+-  // The last group that this reader checked as a whole, so that its blocks are
+-  // not read and hashed a second time. At most one group per open reader.
+-  std::vector<uint8_t> group_;
+-  std::optional<size_t> group_index_;
++  // The checked group that this reader is in, if its bytes are in memory, so
++  // that its blocks are not read and hashed a second time. Shared with the
++  // other readers of the group.
++  scoped_refptr<const BundleBlockTable::GroupBytes> group_;
+ };
+ 
+ }  // namespace ignis
+diff --git a/components/web_package/ignis/bundle_block_table_unittest.cc b/components/web_package/ignis/bundle_block_table_unittest.cc
+index 84aa0c698b55a36fabb34cfa379bfbf6a8fcfeb3..59e58efee89b34c1e7e8f4dbf0c50f02dc9dfbbf 100644
+--- a/components/web_package/ignis/bundle_block_table_unittest.cc
++++ b/components/web_package/ignis/bundle_block_table_unittest.cc
+@@ -355,6 +355,8 @@ TEST_F(SignedBundleBlockTableTest, FirstUseChecksTheWholeGroup) {
+ 
+ // Changed after its group was checked: every later read checks the blocks.
+ TEST_F(SignedBundleBlockTableTest, ChangedAfterTheGroupWasChecked) {
++  // No checked group stays in memory.
++  table_->SetGroupMemoryLimitForTesting(0);
+   auto first = Open();
+   EXPECT_EQ(ReadUntilError(*first, kBodyStart, kBodySize).size(), kBodySize);
+   ChangeInPlace(kBodyStart + 10);
+@@ -362,6 +364,19 @@ TEST_F(SignedBundleBlockTableTest, ChangedAfterTheGroupWasChecked) {
+   EXPECT_TRUE(table_->is_damaged());
+ }
+ 
++// A group checked by one reader is shared with those after it, as long as it
++// is in memory: they get the checked bytes, never the changed ones.
++TEST_F(SignedBundleBlockTableTest, LaterReadersShareTheCheckedGroup) {
++  EXPECT_EQ(ReadUntilError(*Open(), kBodyStart, kBodySize).size(), kBodySize);
++  const size_t checks = table_->group_checks();
++  ChangeInPlace(kBodyStart + 10);
++  const std::vector<uint8_t> read = ReadUntilError(*Open(), kBodyStart, kBodySize);
++  EXPECT_TRUE(read.empty() ||
++              std::equal(read.begin(), read.end(), bytes_.begin() + kBodyStart));
++  EXPECT_EQ(table_->group_checks(), checks);
++  EXPECT_LE(table_->group_memory(), BundleBlockTable::kMaxGroupMemory);
++}
++
+ TEST_F(SignedBundleBlockTableTest, BlocksAtTheEdges) {
+   for (size_t offset : {size_t{kStart}, kStart + kSigned - 1}) {
+     ASSERT_TRUE(base::WriteFile(path_, bytes_));
+diff --git a/components/web_package/ignis/signed_block_table.cc b/components/web_package/ignis/signed_block_table.cc
+index 9e176e856cdbeb10689baee321e38b3f9265c436..e158fb62958a3e86540bfb796f731addf6717024 100644
+--- a/components/web_package/ignis/signed_block_table.cc
++++ b/components/web_package/ignis/signed_block_table.cc
+@@ -117,13 +117,15 @@ bool SignedBlockTable::operator==(const SignedBlockTable&) const = default;
+ 
+ // static
+ base::expected<std::optional<SignedBlockTable>, std::string>
+-SignedBlockTable::FromAttributes(base::span<const uint8_t> attributes_cbor) {
++SignedBlockTable::FromAttributes(base::span<const uint8_t> attributes_cbor,
++                                 std::string* unusable) {
+   CborScanner cbor(attributes_cbor);
+   const auto map = cbor.ReadHead();
+   if (!map || map->major != 5) {
+     return base::unexpected("The attributes are not a map.");
+   }
+   std::optional<SignedBlockTable> table;
++  bool seen = false;
+   for (uint64_t i = 0; i < map->argument; ++i) {
+     const auto key = cbor.ReadHead();
+     if (!key) {
+@@ -152,16 +154,31 @@ SignedBlockTable::FromAttributes(base::span<const uint8_t> attributes_cbor) {
+       }
+       continue;
+     }
+-    if (value->major != 2 || table) {
+-      return base::unexpected("The block table is not one byte string.");
++    // Canonical CBOR has no key twice.
++    if (std::exchange(seen, true)) {
++      return base::unexpected("The block table is there twice.");
++    }
++    if (value->major != 2) {
++      if (!cbor.SkipBody(*value, 1)) {
++        return base::unexpected("The attributes are malformed.");
++      }
++      if (unusable) {
++        *unusable = "The block table is not a byte string.";
++      }
++      continue;
+     }
+     const auto bytes = cbor.Take(value->argument);
+     if (!bytes) {
+       return base::unexpected("The attributes end early.");
+     }
++    // A newer `ignis build` may write a table that this browser does not know.
++    // The pass of stock Chromium checks such a package just as well.
+     auto parsed = Parse(*bytes);
+     if (!parsed.has_value()) {
+-      return base::unexpected(std::move(parsed).error());
++      if (unusable) {
++        *unusable = std::move(parsed).error();
++      }
++      continue;
+     }
+     table = std::move(*parsed);
+   }
+@@ -220,4 +237,16 @@ Sha256Hash SignedBlockTable::HashGroup(base::span<const uint8_t> bytes,
+   return hash;
+ }
+ 
++// static
++Sha256Hash SignedBlockTable::HashBlockHashes(
++    base::span<const Sha256Hash> block_hashes) {
++  crypto::hash::Hasher group(crypto::hash::kSha256);
++  for (const Sha256Hash& block : block_hashes) {
++    group.Update(block);
++  }
++  Sha256Hash hash;
++  group.Finish(hash);
++  return hash;
++}
++
+ }  // namespace ignis
+diff --git a/components/web_package/ignis/signed_block_table.h b/components/web_package/ignis/signed_block_table.h
+index 9b81fdf508974f52235b213744107f1f21423cd0..2bef18da9f9214a896b5a101f021cd526fb1b2ee 100644
+--- a/components/web_package/ignis/signed_block_table.h
++++ b/components/web_package/ignis/signed_block_table.h
+@@ -17,10 +17,16 @@
+ // SHA-512. Stock Chromium ignores the attribute and hashes the whole content;
+ // Ignis takes the SHA-512 from the table, checks the signature over it without
+ // reading the content, and then checks every group against the table before
+-// its first byte is used. So what Ignis proves is that every byte it serves is
+-// what the publisher's table describes. It does not prove that the SHA-512 in
+-// the table is the one of the content: only the key holder could make the two
+-// differ, and that one can sign any content anyway.
++// its first byte is used. So what Ignis proves at the start is that every byte
++// it serves is what the publisher's table describes. Whether the SHA-512 in the
++// table is the one of the content is checked later, once per installed version:
++// while a package is copied, or in a pass in the background. Only the key
++// holder can make the two differ; such a package then counts as invalid, since
++// stock browsers refuse it.
++//
++// A table that Ignis cannot use (another format, or one that `ignis build`
++// would not write) does not refuse the package: it is checked the way of stock
++// Chromium, with a pass over all of it.
+ //
+ // The writer is `tool/build/src/blocks.rs`; both must stay the same.
+ 
+@@ -56,10 +62,12 @@ class SignedBlockTable {
+ 
+   // From the attributes of an integrity block, as Chromium encoded them again
+   // after parsing (canonical CBOR). No value without an "ignisBlocks"
+-  // attribute: such a package is checked the way of stock Chromium. An error
+-  // for a table that `ignis build` would not have written.
++  // attribute, or with one that cannot be used; `unusable` then says why. Such
++  // a package is checked the way of stock Chromium. An error only for
++  // attributes that are not canonical CBOR.
+   static base::expected<std::optional<SignedBlockTable>, std::string>
+-  FromAttributes(base::span<const uint8_t> attributes_cbor);
++  FromAttributes(base::span<const uint8_t> attributes_cbor,
++                 std::string* unusable = nullptr);
+ 
+   // The value of the attribute.
+   static base::expected<SignedBlockTable, std::string> Parse(
+@@ -69,6 +77,8 @@ class SignedBlockTable {
+   // Also returns the hashes of its blocks.
+   static Sha256Hash HashGroup(base::span<const uint8_t> bytes,
+                               std::vector<Sha256Hash>* block_hashes);
++  // The hash that a table holds for a group whose blocks have these hashes.
++  static Sha256Hash HashBlockHashes(base::span<const Sha256Hash> block_hashes);
+ 
+   SignedBlockTable(const SignedBlockTable&);
+   SignedBlockTable& operator=(const SignedBlockTable&);
+diff --git a/components/web_package/ignis/signed_block_table_unittest.cc b/components/web_package/ignis/signed_block_table_unittest.cc
+index e0bd5469441ea716a0891ae53240a8c81825054a..10879e880f669665e44da3f539de4fd0ac848cf6 100644
+--- a/components/web_package/ignis/signed_block_table_unittest.cc
++++ b/components/web_package/ignis/signed_block_table_unittest.cc
+@@ -165,7 +165,6 @@ TEST(IgnisSignedBlockTableTest, MalformedAttributesAreRefused) {
+            cut,
+            longer,
+            Head(4, 0),  // not a map
+-           Map({{Text("ignisBlocks"), Text("text")}}),
+            Map({{Text("ignisBlocks"), Bytes(value)},
+                 {Text("ignisBlocks"), Bytes(value)}}),
+            // A map that claims more entries than there are bytes.
+@@ -175,7 +174,7 @@ TEST(IgnisSignedBlockTableTest, MalformedAttributesAreRefused) {
+   }
+ }
+ 
+-TEST(IgnisSignedBlockTableTest, TablesThatTheBuildToolWouldNotWriteAreRefused) {
++TEST(IgnisSignedBlockTableTest, TablesThatTheBuildToolWouldNotWriteAreNotParsed) {
+   const std::vector<uint8_t> good = Encode(Content(300'000), 16);
+   ASSERT_TRUE(SignedBlockTable::Parse(good).has_value());
+   auto changed = [&](size_t at, uint8_t value) {
+@@ -203,4 +202,34 @@ TEST(IgnisSignedBlockTableTest, TablesThatTheBuildToolWouldNotWriteAreRefused) {
+   EXPECT_FALSE(SignedBlockTable::Parse(base::span(good).first(79u)).has_value());
+ }
+ 
++// A table that this browser cannot use is no reason to refuse the package: it
++// is checked like one without a table.
++TEST(IgnisSignedBlockTableTest, UnusableTablesTakeTheStockWay) {
++  const std::vector<uint8_t> good = Encode(Content(300'000), 16);
++  auto changed = [&](size_t at, uint8_t value) {
++    std::vector<uint8_t> bytes = good;
++    bytes[at] = value;
++    return bytes;
++  };
++  std::vector<uint8_t> empty = good;
++  std::fill(empty.begin() + 8, empty.begin() + 16, 0);
++  for (const auto& value : {
++           Bytes(changed(3, '2')),  // "IGB2", a newer format
++           Bytes(changed(4, 17)),   // other blocks
++           Bytes(changed(7, 1)),    // reserved
++           Bytes(changed(5, 27)),   // group larger than 64 MiB
++           Bytes(empty),
++           Bytes(base::span(good).first(79u)),
++           Text("text"),
++       }) {
++    std::string unusable;
++    const auto table = SignedBlockTable::FromAttributes(
++        Map({{Text("ignisBlocks"), value}, {Text("webBundleId"), Id()}}),
++        &unusable);
++    ASSERT_TRUE(table.has_value()) << table.error();
++    EXPECT_FALSE(table->has_value());
++    EXPECT_FALSE(unusable.empty());
++  }
++}
++
+ }  // namespace ignis
+diff --git a/components/webapps/isolated_web_apps/reading/ignis/bundle_guard.cc b/components/webapps/isolated_web_apps/reading/ignis/bundle_guard.cc
+index 9e0c32a53ec65da8058bdb0b916fa72b016303f8..6810c828604de925f0899ab70829cb8687a5014b 100644
+--- a/components/webapps/isolated_web_apps/reading/ignis/bundle_guard.cc
++++ b/components/webapps/isolated_web_apps/reading/ignis/bundle_guard.cc
+@@ -53,6 +53,11 @@ void BundleGuard::HoldOpen(const base::File& file) {
+ 
+ void BundleGuard::ReleaseFile(base::OnceClosure callback) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (table_) {
++    // What is in memory came from the file as it was; once nobody holds it, it
++    // may change, and the next reader has to see that.
++    table_->DropRecentGroups();
++  }
+   if (!held_file_.IsValid()) {
+     std::move(callback).Run();
+     return;
+diff --git a/components/webapps/isolated_web_apps/reading/ignis/bundle_guard.h b/components/webapps/isolated_web_apps/reading/ignis/bundle_guard.h
+index d3a8eebce88e0b936aa5a7214897f0ef153aea7d..bda1acd386fc6833d7471bf11ef987af09d18d8e 100644
+--- a/components/webapps/isolated_web_apps/reading/ignis/bundle_guard.h
++++ b/components/webapps/isolated_web_apps/reading/ignis/bundle_guard.h
+@@ -50,10 +50,12 @@ class COMPONENT_EXPORT(ISOLATED_WEB_APPS) BundleGuard
+   bool Adopt(scoped_refptr<const BundleBlockTable> table,
+              const web_package::SignedWebBundleIntegrityBlock& integrity_block);
+ 
+-  // Windows: keeps `file`, which nobody can write or delete while it is open.
+-  // Other systems have no such lock.
++  // Windows: keeps `file`, which nobody can write while it is open. Its names
++  // may be renamed or deleted (FLAG_WIN_SHARE_DELETE); the bytes stay. Other
++  // systems have no such lock.
+   void HoldOpen(const base::File& file);
+   // Runs `callback` when the file is no longer held, at once if it was not.
++  // Checked groups in memory are let go too.
+   void ReleaseFile(base::OnceClosure callback);
+ 
+   // To be run when a read met a wrong block, from any sequence.
+diff --git a/components/webapps/isolated_web_apps/reading/ignis/bundle_guard_unittest.cc b/components/webapps/isolated_web_apps/reading/ignis/bundle_guard_unittest.cc
+index 710f37092d75107ec2ea24671af39deb703e30e0..b66379c612f04ebb38fbd0b1c53073224e0b1992 100644
+--- a/components/webapps/isolated_web_apps/reading/ignis/bundle_guard_unittest.cc
++++ b/components/webapps/isolated_web_apps/reading/ignis/bundle_guard_unittest.cc
+@@ -22,7 +22,10 @@
+ #include "base/files/scoped_temp_dir.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/location.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/task/task_traits.h"
++#include "base/task/thread_pool.h"
+ #include "base/test/bind.h"
+ #include "base/test/metrics/histogram_tester.h"
+ #include "base/test/scoped_feature_list.h"
+@@ -46,7 +49,7 @@
+ #include "content/public/test/test_browser_context.h"
+ #include "mojo/public/cpp/system/data_pipe.h"
+ #include "mojo/public/cpp/system/data_pipe_utils.h"
+-#include "mojo/public/cpp/system/wait.h"
++#include "mojo/public/cpp/system/simple_watcher.h"
+ #include "net/base/net_errors.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -156,13 +159,39 @@ class IgnisBundleGuardTest : public testing::Test {
+     base::test::TestFuture<net::Error> done;
+     response->ReadBody(std::move(producer), done.GetCallback());
+     if (in_the_middle) {
++      // The body is written on another thread, so no task of this one tells.
++      base::test::TestFuture<MojoResult> readable;
++      mojo::SimpleWatcher watcher(FROM_HERE,
++                                  mojo::SimpleWatcher::ArmingPolicy::MANUAL);
+       EXPECT_EQ(MOJO_RESULT_OK,
+-                mojo::Wait(consumer.get(), MOJO_HANDLE_SIGNAL_READABLE));
++                watcher.Watch(consumer.get(), MOJO_HANDLE_SIGNAL_READABLE,
++                              readable.GetRepeatingCallback()));
++      watcher.ArmOrNotify();
++      EXPECT_EQ(MOJO_RESULT_OK, readable.Get());
++      watcher.Cancel();
+       std::move(in_the_middle).Run();
+     }
++    // On another thread: the end of the body is the end of the pipe, and that
++    // comes from a task of this one.
++    base::test::TestFuture<std::optional<std::string>> body;
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::WithBaseSyncPrimitives()},
++        base::BindOnce(
++            [](mojo::ScopedDataPipeConsumerHandle consumer)
++                -> std::optional<std::string> {
++              std::string text;
++              if (!mojo::BlockingCopyToString(std::move(consumer), &text)) {
++                return std::nullopt;
++              }
++              return text;
++            },
++            std::move(consumer)),
++        body.GetCallback());
+     ReadResult result;
+-    EXPECT_TRUE(mojo::BlockingCopyToString(std::move(consumer), &result.body));
+     result.error = done.Get();
++    std::optional<std::string> text = body.Take();
++    EXPECT_TRUE(text.has_value());
++    result.body = std::move(text).value_or(std::string());
+     task_environment_.RunUntilIdle();
+     return result;
+   }
+@@ -289,11 +318,14 @@ TEST_F(IgnisBundleGuardTest, Grown) {
+ TEST_F(IgnisBundleGuardTest, ReplacedByRename) {
+   ExpectGood(Read());
+   // An open reader keeps the file that it has. The next one meets the other.
+-  ASSERT_EQ(!kOpenFileIsLocked,
+-            ReplaceByRename(MakeBundle(MakePage("an older game\n"))));
++  // On Windows the guarded file shares delete since 0019, so that a rename
++  // over it works there too.
++  const bool replaced =
++      ReplaceByRename(MakeBundle(MakePage("an older game\n")));
++  EXPECT_TRUE(replaced || kOpenFileIsLocked);
+   ExpectGood(Read());
+   CloseReader();
+-  if (kOpenFileIsLocked) {
++  if (!replaced) {
+     ASSERT_TRUE(ReplaceByRename(MakeBundle(MakePage("an older game\n"))));
+   }
+   // The other package has a good signature of the same key. That does not help.
+@@ -440,6 +472,12 @@ TEST_F(IgnisBundleGuardTableTest, ChangedBeforeTheFirstRead) {
+ 
+ TEST_F(IgnisBundleGuardTableTest, ChangedInPlace) {
+   ExpectGood(Read());
++  // A checked group in memory would serve its checked bytes, right but not
++  // what this test is about: the reads from the disk.
++  const scoped_refptr<const BundleBlockTable> table =
++      registry_->bundle_guards().Find(path_)->table();
++  table->SetGroupMemoryLimitForTesting(0);
++  table->DropRecentGroups();
+   ASSERT_EQ(!kOpenFileIsLocked, ChangeInPlace(kMarker));
+   if (kOpenFileIsLocked) {
+     ExpectGood(Read());
+@@ -491,5 +529,19 @@ TEST_F(IgnisBundleGuardTableTest, TableAndPassOfTheSameContentDiffer) {
+   EXPECT_GE(client_.count, 1);
+ }
+ 
++// A table that this browser cannot use is no refusal: the stock pass.
++TEST_F(IgnisBundleGuardTableTest, UnusableTableTakesTheFullPass) {
++  std::vector<uint8_t> table = {'I', 'G', 'B', '2'};
++  table.resize(200);
++  table_->table = table;
++  bytes_ = MakeBundle(page_);
++  ASSERT_TRUE(base::WriteFile(path_, bytes_));
++  base::HistogramTester histograms;
++  ExpectGood(Read());
++  histograms.ExpectTotalCount("WebApp.Isolated.SignatureVerificationDuration",
++                              1);
++  EXPECT_FALSE(HasSignedTable());
++}
++
+ }  // namespace
+ }  // namespace ignis
+diff --git a/components/webapps/isolated_web_apps/reading/ignis/checked_bundle_source.cc b/components/webapps/isolated_web_apps/reading/ignis/checked_bundle_source.cc
+index 813f2d7b9ea9365a6b056e0f94222b4dc8eac0f8..2ef44f31d14de2240330f192c105f582f851d9c7 100644
+--- a/components/webapps/isolated_web_apps/reading/ignis/checked_bundle_source.cc
++++ b/components/webapps/isolated_web_apps/reading/ignis/checked_bundle_source.cc
+@@ -15,6 +15,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/location.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
+ #include "base/types/expected.h"
+@@ -28,6 +29,28 @@ namespace ignis {
+ 
+ namespace {
+ 
++// A read of the parser: the bundle's index, a response head. Runs on the pool,
++// so that reads in different groups are checked side by side; one in a group
++// that another reader is checking waits for that check (bundle_block_table.h).
++std::optional<std::vector<uint8_t>> ReadForParser(
++    base::File file,
++    scoped_refptr<const BundleBlockTable> table,
++    uint64_t offset,
++    size_t size,
++    base::RepeatingClosure on_damaged) {
++  CheckedBundleFile checked(std::move(file), std::move(table));
++  std::vector<uint8_t> buffer(size);
++  const auto read = checked.Read(offset, buffer);
++  if (!read.has_value() && read.error() == CheckedBundleFile::Error::kDamaged) {
++    on_damaged.Run();
++  }
++  if (read.value_or(0) == 0) {
++    return std::nullopt;
++  }
++  buffer.resize(*read);
++  return buffer;
++}
++
+ void CloseFile(base::File file, base::OnceClosure callback) {
+   base::ThreadPool::PostTaskAndReply(
+       FROM_HERE, {base::MayBlock()},
+@@ -40,7 +63,8 @@ class CheckedParserSource : public web_package::mojom::BundleDataSource {
+   CheckedParserSource(base::File file,
+                       scoped_refptr<const BundleBlockTable> table,
+                       base::RepeatingClosure on_damaged)
+-      : file_(std::move(file), std::move(table)),
++      : file_(std::move(file)),
++        table_(std::move(table)),
+         on_damaged_(std::move(on_damaged)) {}
+   CheckedParserSource(const CheckedParserSource&) = delete;
+   CheckedParserSource& operator=(const CheckedParserSource&) = delete;
+@@ -49,23 +73,20 @@ class CheckedParserSource : public web_package::mojom::BundleDataSource {
+   // web_package::mojom::BundleDataSource:
+   void Read(uint64_t offset, uint64_t length, ReadCallback callback) override {
+     // The parser asks for more than there is.
+-    const uint64_t end = file_.table().end();
+-    std::vector<uint8_t> buffer(static_cast<size_t>(
+-        std::min(length, offset < end ? end - offset : 0)));
+-    const auto read = file_.Read(offset, buffer);
+-    if (!read.has_value() && read.error() == CheckedBundleFile::Error::kDamaged) {
+-      on_damaged_.Run();
+-    }
+-    if (read.value_or(0) == 0) {
+-      std::move(callback).Run(std::nullopt);
+-      return;
+-    }
+-    buffer.resize(*read);
+-    std::move(callback).Run(std::move(buffer));
++    const uint64_t end = table_->end();
++    const size_t size =
++        static_cast<size_t>(std::min(length, offset < end ? end - offset : 0));
++    // Answers come back here, in any order; the parser matches them to its
++    // calls.
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(&ReadForParser, file_.Duplicate(), table_, offset, size,
++                       on_damaged_),
++        std::move(callback));
+   }
+ 
+   void Length(LengthCallback callback) override {
+-    std::move(callback).Run(static_cast<int64_t>(file_.table().end()));
++    std::move(callback).Run(static_cast<int64_t>(table_->end()));
+   }
+ 
+   void IsRandomAccessContext(IsRandomAccessContextCallback callback) override {
+@@ -77,7 +98,8 @@ class CheckedParserSource : public web_package::mojom::BundleDataSource {
+     std::move(callback).Run();
+   }
+ 
+-  CheckedBundleFile file_;
++  base::File file_;
++  const scoped_refptr<const BundleBlockTable> table_;
+   const base::RepeatingClosure on_damaged_;
+ };
+ 
+@@ -169,6 +191,7 @@ class CheckedBodySource : public mojo::DataPipeProducer::DataSource {
+     const auto read = file_.Read(
+         start_ + offset, base::as_writable_bytes(buffer).first(size));
+     if (read.has_value()) {
++      CheckAhead(start_ + offset);
+       return {.bytes_read = *read};
+     }
+     if (read.error() == CheckedBundleFile::Error::kDamaged) {
+@@ -179,10 +202,28 @@ class CheckedBodySource : public mojo::DataPipeProducer::DataSource {
+   }
+ 
+  private:
++  // A big body is read on while the next groups of it are checked on the
++  // pool, so that a stream goes at the speed of the disk.
++  void CheckAhead(uint64_t offset) {
++    for (const size_t group :
++         file_.GroupsToCheckAhead(offset, start_ + length_)) {
++      if (checked_ahead_ && group <= *checked_ahead_) {
++        continue;
++      }
++      checked_ahead_ = group;
++      base::ThreadPool::PostTask(
++          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++          base::BindOnce(&CheckedBundleFile::CheckGroupAhead,
++                         file_.DuplicateFile(),
++                         base::WrapRefCounted(&file_.table()), group));
++    }
++  }
++
+   CheckedBundleFile file_;
+   const uint64_t start_;
+   const uint64_t length_;
+   const base::RepeatingClosure on_damaged_;
++  std::optional<size_t> checked_ahead_;
+ };
+ 
+ }  // namespace
+diff --git a/components/webapps/isolated_web_apps/reading/signed_web_bundle_reader.cc b/components/webapps/isolated_web_apps/reading/signed_web_bundle_reader.cc
+index 1fed1edb4a81947c2264b6167b2150be9dcaabec..d934ce404960a062f6978b669e113eca8ccdd3d7 100644
+--- a/components/webapps/isolated_web_apps/reading/signed_web_bundle_reader.cc
++++ b/components/webapps/isolated_web_apps/reading/signed_web_bundle_reader.cc
+@@ -23,6 +23,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/no_destructor.h"
+@@ -173,9 +174,14 @@ class SignedWebBundleReaderImpl : public SignedWebBundleReader {
+     callback_ = std::move(callback);
+ 
+     SetState(State::kInitializing);
+-    // Nobody may write to a guarded file while it is open. Windows only.
++    // Nobody may write to a guarded file while it is open. Windows only. Its
++    // names may go: a second user's install moves its own hard link to the
++    // store's file while this one plays, and a store may rename or delete its
++    // file; the bytes stay for this reader.
+     OpenFile(web_bundle_path_,
+-             guard_ ? base::File::FLAG_WIN_EXCLUSIVE_WRITE : 0,
++             guard_ ? base::File::FLAG_WIN_EXCLUSIVE_WRITE |
++                          base::File::FLAG_WIN_SHARE_DELETE
++                    : 0,
+              base::BindOnce(&SignedWebBundleReaderImpl::OnFileOpened,
+                             weak_ptr_factory_.GetWeakPtr()));
+   }
+@@ -414,12 +420,13 @@ class SignedWebBundleReaderImpl : public SignedWebBundleReader {
+     CHECK(integrity_block_.has_value()) << "The integrity block must have been "
+                                            "read before verifying signatures.";
+     if (NeedsTable()) {
++      std::string unusable;
+       auto signed_table = ignis::SignedBlockTable::FromAttributes(
+-          integrity_block_->attributes_cbor());
++          integrity_block_->attributes_cbor(), &unusable);
+       if (!signed_table.has_value()) {
+         FulfillWithError(UnusableSwbnFileError(
+             UnusableSwbnFileError::Error::kIntegrityBlockParserFormatError,
+-            "The block table of the bundle is malformed: " +
++            "The attributes of the bundle are malformed: " +
+                 signed_table.error()));
+         return;
+       }
+@@ -427,6 +434,11 @@ class SignedWebBundleReaderImpl : public SignedWebBundleReader {
+         UseSignedTable(*file_length, std::move(**signed_table));
+         return;
+       }
++      if (!unusable.empty()) {
++        // A table of a newer `ignis build`, say: the stock pass is as safe.
++        LOG(WARNING) << "Ignis: the block table of a package cannot be used ("
++                     << unusable << "); the whole package is checked";
++      }
+     }
+     scoped_refptr<ignis::BundleBlockTableBuilder> table_builder;
+     if (guard_) {

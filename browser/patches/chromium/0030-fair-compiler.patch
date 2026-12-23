@@ -1,0 +1,251 @@
+diff --git a/gpu/command_buffer/service/dawn_platform.cc b/gpu/command_buffer/service/dawn_platform.cc
+index b7ea1a39cfc7004727bec922a565147f1abea4ab..a632499ad3b8eb0e6941b967ab1ec433cb654abc 100644
+--- a/gpu/command_buffer/service/dawn_platform.cc
++++ b/gpu/command_buffer/service/dawn_platform.cc
+@@ -5,7 +5,6 @@
+ #include "gpu/command_buffer/service/dawn_platform.h"
+ 
+ #include <algorithm>
+-#include <limits>
+ #include <mutex>
+ #include <string_view>
+ 
+@@ -31,6 +30,10 @@
+ #include "gpu/vulkan/buildflags.h"
+ #include "ui/gl/progress_reporter.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++#endif
++
+ #if BUILDFLAG(ENABLE_VULKAN)
+ #include "gpu/vulkan/vulkan_util.h"
+ #endif
+@@ -100,14 +103,55 @@ class AsyncJobHandle : public dawn::platform::JobHandle {
+ };
+ 
+ #if BUILDFLAG(IS_WIN)
++// Ignis: while it lives, this thread has the priority of a
++// usual thread of a usual program (8). The whole graphics process has a raised
++// one (gpu_main.cc), which is right for the threads that make the pictures. But
++// the shader compiler inherited it and went before the main thread of the page:
++// while a game loaded something in the background, its pictures came up to half
++// a second late. The page has 9 (ThreadType::kPresentation in a process of
++// normal priority). The same 9 for the compiler brings only half of the gain.
++// 8 is no low priority: other programs do not go before the compiler, but on a
++// computer that has work on every processor a game starts about a tenth later.
++class ScopedUsualPriority {
++ public:
++  ScopedUsualPriority()
++      : lowered_(::GetPriorityClass(::GetCurrentProcess()) ==
++                     ABOVE_NORMAL_PRIORITY_CLASS &&
++                 ::GetThreadPriority(::GetCurrentThread()) ==
++                     THREAD_PRIORITY_NORMAL) {
++    if (lowered_) {
++      // 10 - 2 = 8.
++      ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
++    }
++  }
++  ScopedUsualPriority(const ScopedUsualPriority&) = delete;
++  ScopedUsualPriority& operator=(const ScopedUsualPriority&) = delete;
++  ~ScopedUsualPriority() {
++    if (lowered_) {
++      ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_NORMAL);
++    }
++  }
++
++ private:
++  const bool lowered_;
++};
++
+ // Ignis: a game that asks for 50 pipelines at once fills
+ // every processor with the shader compiler. The threads of the graphics driver
+ // that send the pictures out then wait 50 ms and more for a processor, and the
+ // game stands still. So the first half second of such a burst leaves half of
+-// the processors free. A longer one is a loading screen and gets them all.
++// the processors free.
+ // Not done with a lower priority: on a busy computer such threads can get no
+ // time at all.
+ //
++// Never more than six: the compiler asks for memory all the
++// time, and all threads of this process stand in one line for it. With 32
++// processors and up to 31 compiler threads, these spent 40 % of their time in
++// that line, and the thread that sends the pictures out stood in it too: a game
++// that loaded in the background lost half a second in its first 250 pictures,
++// with six 0.2. Nothing loads later: 300 pipelines took 1.6 s instead of 1.5
++// (with four 2.3), and the game started as fast.
++//
+ // Tasks start in the order in which they were posted. A task can wait for an
+ // earlier one (a pipeline for its shader module), which then runs already.
+ class BurstLimiter : public base::RefCountedThreadSafe<BurstLimiter> {
+@@ -128,6 +172,7 @@ class BurstLimiter : public base::RefCountedThreadSafe<BurstLimiter> {
+   friend class base::RefCountedThreadSafe<BurstLimiter>;
+   ~BurstLimiter() = default;
+ 
++  static constexpr size_t kMost = 6;
+   static constexpr base::TimeDelta kLimitedTime = base::Milliseconds(500);
+   static constexpr base::TimeDelta kPauseBetweenBursts =
+       base::Milliseconds(250);
+@@ -135,8 +180,9 @@ class BurstLimiter : public base::RefCountedThreadSafe<BurstLimiter> {
+   void StartWaiting(base::TimeTicks now) EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+     const size_t most =
+         now - burst_start_ < kLimitedTime
+-            ? std::max<size_t>(1, base::SysInfo::NumberOfProcessors() / 2)
+-            : std::numeric_limits<size_t>::max();
++            ? std::clamp<size_t>(base::SysInfo::NumberOfProcessors() / 2, 1,
++                                 kMost)
++            : kMost;
+     while (!waiting_.empty() && running_ < most) {
+       ++running_;
+       base::ThreadPool::PostTask(
+@@ -148,7 +194,10 @@ class BurstLimiter : public base::RefCountedThreadSafe<BurstLimiter> {
+   }
+ 
+   void Run(base::OnceClosure task) {
+-    std::move(task).Run();
++    {
++      ScopedUsualPriority usual_priority;
++      std::move(task).Run();
++    }
+     base::AutoLock lock(lock_);
+     --running_;
+     last_end_ = base::TimeTicks::Now();
+diff --git a/gpu/command_buffer/service/dawn_platform_unittest.cc b/gpu/command_buffer/service/dawn_platform_unittest.cc
+index cec54578523b8a0a26460e1a7632a5778262a26a..f769ee4fd8ec6d80fccfaf1410167e763328a763 100644
+--- a/gpu/command_buffer/service/dawn_platform_unittest.cc
++++ b/gpu/command_buffer/service/dawn_platform_unittest.cc
+@@ -4,11 +4,25 @@
+ 
+ #include "gpu/command_buffer/service/dawn_platform.h"
+ 
++#include <atomic>
++#include <memory>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/task/thread_pool.h"
++#include "base/task/thread_pool/thread_pool_instance.h"
+ #include "base/test/metrics/histogram_tester.h"
+ #include "base/test/task_environment.h"
++#include "base/threading/platform_thread.h"
++#include "base/time/time.h"
++#include "build/build_config.h"
+ #include "gpu/vulkan/buildflags.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++#endif
++
+ namespace gpu::webgpu {
+ 
+ class DawnPlatformTest : public testing::Test {
+@@ -119,4 +133,108 @@ TEST_F(DawnPlatformTest, RecordsAbsoluteHistograms) {
+   }
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++// Ignis: in the graphics process, which has a raised
++// priority, the shader compiler of pages must not go before the main thread of
++// the page.
++TEST(IgnisFairCompilerTest, CompilerOfPagesDoesNotGoBeforeThePage) {
++  base::test::TaskEnvironment task_environment;
++  const DWORD before = ::GetPriorityClass(::GetCurrentProcess());
++  auto priority_in_task = [](const char* prefix) {
++    DawnPlatform platform(nullptr, prefix, false);
++    std::unique_ptr<dawn::platform::WorkerTaskPool> pool =
++        platform.CreateWorkerTaskPool();
++    int priority = THREAD_PRIORITY_ERROR_RETURN;
++    pool->PostWorkerTask(
++            [](void* data) {
++              *static_cast<int*>(data) =
++                  ::GetThreadPriority(::GetCurrentThread());
++            },
++            &priority)
++        ->Wait();
++    return priority;
++  };
++
++  ASSERT_TRUE(
++      ::SetPriorityClass(::GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS));
++  const int page = priority_in_task("GPU.WebGPU.");
++  // The browser's own drawing keeps its place.
++  const int own = priority_in_task("GPU.GraphiteDawn.");
++
++  // Every thread of the pool has its usual priority again.
++  base::ThreadPoolInstance::Get()->FlushForTesting();
++  std::atomic<int> lowest = THREAD_PRIORITY_HIGHEST;
++  for (int i = 0; i < 64; ++i) {
++    base::ThreadPool::PostTask(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(
++            [](std::atomic<int>* lowest) {
++              int now = ::GetThreadPriority(::GetCurrentThread());
++              int seen = lowest->load();
++              while (now < seen && !lowest->compare_exchange_weak(seen, now)) {
++              }
++            },
++            base::Unretained(&lowest)));
++  }
++  base::ThreadPoolInstance::Get()->FlushForTesting();
++
++  // In a process of usual priority there is nothing to lower.
++  ASSERT_TRUE(::SetPriorityClass(::GetCurrentProcess(), NORMAL_PRIORITY_CLASS));
++  const int usual = priority_in_task("GPU.WebGPU.");
++  ::SetPriorityClass(::GetCurrentProcess(), before);
++
++  EXPECT_EQ(page, THREAD_PRIORITY_LOWEST);
++  EXPECT_EQ(own, THREAD_PRIORITY_NORMAL);
++  EXPECT_EQ(lowest.load(), THREAD_PRIORITY_NORMAL);
++  EXPECT_EQ(usual, THREAD_PRIORITY_NORMAL);
++}
++
++// A page never has more than six compiler threads, also not after the first
++// half second, and every pipeline gets its turn.
++TEST(IgnisFairCompilerTest, NeverMoreThanSixAtOnce) {
++  // More threads than the limit, or this shows nothing.
++  base::ThreadPoolInstance::Create("IgnisFairCompilerTest");
++  base::ThreadPoolInstance::Get()->Start(
++      base::ThreadPoolInstance::InitParams(16));
++  struct Seen {
++    std::atomic<int> running = 0;
++    std::atomic<int> most = 0;
++    std::atomic<int> done = 0;
++  } seen;
++  const base::TimeTicks start = base::TimeTicks::Now();
++  {
++    DawnPlatform platform(nullptr, "GPU.WebGPU.", false);
++    std::unique_ptr<dawn::platform::WorkerTaskPool> pool =
++        platform.CreateWorkerTaskPool();
++    std::vector<std::unique_ptr<dawn::platform::WaitableEvent>> events;
++    for (int i = 0; i < 240; ++i) {
++      events.push_back(pool->PostWorkerTask(
++          [](void* data) {
++            Seen* seen = static_cast<Seen*>(data);
++            const int now = ++seen->running;
++            int most = seen->most.load();
++            while (now > most && !seen->most.compare_exchange_weak(most, now)) {
++            }
++            base::PlatformThread::Sleep(base::Milliseconds(20));
++            --seen->running;
++            ++seen->done;
++          },
++          &seen));
++    }
++    for (auto& event : events) {
++      event->Wait();
++    }
++  }
++  const base::TimeDelta time = base::TimeTicks::Now() - start;
++  base::ThreadPoolInstance::Get()->FlushForTesting();
++  base::ThreadPoolInstance::Get()->JoinForTesting();
++  base::ThreadPoolInstance::Set(nullptr);
++
++  EXPECT_EQ(seen.done.load(), 240);
++  EXPECT_EQ(seen.most.load(), 6);
++  // Long enough to see what comes after the first half second.
++  EXPECT_GT(time, base::Milliseconds(700));
++}
++#endif  // BUILDFLAG(IS_WIN)
++
+ }  // namespace gpu::webgpu

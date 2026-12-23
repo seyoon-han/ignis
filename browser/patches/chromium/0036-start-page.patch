@@ -1,0 +1,1768 @@
+diff --git a/chrome/browser/search/search.cc b/chrome/browser/search/search.cc
+index 92f67ab422e3c6e8f07b72b988595f926e81606c..f026adbc0d18aaf31ab4df1abfddb6090e156746 100644
+--- a/chrome/browser/search/search.cc
++++ b/chrome/browser/search/search.cc
+@@ -12,6 +12,7 @@
+ #include "base/check_deref.h"
+ #include "base/feature_list.h"
+ #include "base/metrics/histogram_macros.h"
++#include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+@@ -20,6 +21,7 @@
+ #include "chrome/common/url_constants.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "components/google/core/common/google_util.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/search/ntp_features.h"
+ #include "components/search/search.h"
+ #include "components/search_engines/search_engine_type.h"
+@@ -174,6 +176,15 @@ struct NewTabURLDetails {
+       return NewTabURLDetails(GURL(), NEW_TAB_URL_INCOGNITO);
+     }
+ 
++#if BUILDFLAG(IGNIS_BRANDING)
++    // Ignis shows its own page with every search engine. A game with a profile
++    // of its own has no new tab.
++    if (!ignis::IsStandaloneApp()) {
++      return NewTabURLDetails(GURL(chrome::kChromeUINewTabPageThirdPartyURL),
++                              NEW_TAB_URL_VALID);
++    }
++#endif
++
+     const bool default_is_google = DefaultSearchProviderIsGoogle(profile);
+ 
+ #if BUILDFLAG(IS_ANDROID)
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index fdb7f091d08886b8bb9c1308057882e0e62d9c4b..3ad1adef97ba869b0676732a63967c8b1092509c 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -238,7 +238,9 @@ if (!is_android) {
+       "//ui/base/unowned_user_data",
+     ]
+     deps = [
++      "//build:branding_buildflags",
+       "//chrome/app:generated_resources",
++      "//chrome/app/theme:theme_resources",
+       "//chrome/browser/favicon",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/resource_coordinator:mojo_bindings",
+diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
+index ef3d72193e9f4db6342c793ca778abef27633f6f..bc383f94d29c2f26100efbbfb21242f58e4e518c 100644
+--- a/chrome/browser/ui/ignis/BUILD.gn
++++ b/chrome/browser/ui/ignis/BUILD.gn
+@@ -27,6 +27,57 @@ source_set("start_watch") {
+   ]
+ }
+ 
++# The games of the page that a new tab shows.
++source_set("start_page_games") {
++  sources = [
++    "start_page_games.cc",
++    "start_page_games.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/webapps/common",
++  ]
++  deps = [
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/web_applications",
++    "//components/ignis/lockdown:browser_start",
++    "//components/web_package",
++    "//components/webapps/isolated_web_apps",
++    "//skia",
++    "//third_party/icu",
++    "//ui/gfx",
++    "//url",
++  ]
++}
++
++# The page itself.
++source_set("start_page") {
++  sources = [
++    "start_page_resources.h",
++    "start_page_ui.cc",
++    "start_page_ui.h",
++  ]
++  public_deps = [ "//content/public/browser" ]
++  deps = [
++    ":start_page_games",
++    "//base",
++    "//chrome/browser:browser_process",
++    "//chrome/browser/history",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/ui/webui:favicon_source",
++    "//chrome/browser/ui/webui:theme_source",
++    "//chrome/browser/web_applications",
++    "//chrome/common",
++    "//components/favicon_base",
++    "//components/history/core/browser",
++    "//components/ignis/lockdown:browser_start",
++    "//components/prefs",
++    "//services/network/public/mojom",
++    "//ui/shell_dialogs",
++    "//url",
++  ]
++}
++
+ source_set("ignis") {
+   sources = [
+     "game_staging.cc",
+@@ -42,6 +93,7 @@ source_set("ignis") {
+     sources += [ "store_file_rights_win.cc" ]
+   }
+   public_deps = [
++    ":start_page_games",
+     ":start_watch",
+     "//base",
+     "//components/webapps/common",
+@@ -83,10 +135,12 @@ source_set("unit_tests") {
+   testonly = true
+   sources = [
+     "game_staging_unittest.cc",
++    "start_page_unittest.cc",
+     "store_file_rights_unittest.cc",
+   ]
+   deps = [
+     ":ignis",
++    ":start_page_games",
+     "//base",
+     "//base/test:test_support",
+     "//chrome/browser/web_applications/isolated_web_apps/test:test_support",
+@@ -141,6 +195,7 @@ source_set("browser_tests") {
+     "ask_browsertest.cc",
+     "big_games_browsertest.cc",
+     "game_updates_browsertest.cc",
++    "start_page_browsertest.cc",
+     "test_message_reader.cc",
+     "test_message_reader.h",
+   ]
+diff --git a/chrome/browser/ui/ignis/standalone_launch.cc b/chrome/browser/ui/ignis/standalone_launch.cc
+index dc3af7f6a947d05ad6ceca1c4a081f8bfdb5ea9a..ec4f214a66923c1ca6486c7cf694aee2df3c87a0 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.cc
++++ b/chrome/browser/ui/ignis/standalone_launch.cc
+@@ -44,6 +44,7 @@
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ #include "chrome/browser/ui/ignis/game_staging.h"
+ #include "chrome/browser/ui/ignis/install_progress.h"
++#include "chrome/browser/ui/ignis/start_page_games.h"
+ #include "chrome/browser/ui/simple_message_box.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/commands/cleanup_orphaned_isolated_web_apps_command.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.h"
+@@ -585,6 +586,8 @@ class StandaloneLauncher {
+       // start left behind.
+       provider()->scheduler().CleanupOrphanedIsolatedApps(base::DoNothing());
+       RemoveStagedPackages(profile_->GetPath());
++      // For the list of games on the new tab page of the browser.
++      WriteStandaloneGameCard(profile_.get(), url_info_.app_id());
+       static base::NoDestructor<base::CallbackListSubscription> on_close;
+       *on_close = browser->RegisterBrowserDidClose(base::BindRepeating(
+           [](base::WeakPtr<Profile> profile, BrowserWindowInterface*) {
+diff --git a/chrome/browser/ui/ignis/start_page_browsertest.cc b/chrome/browser/ui/ignis/start_page_browsertest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ec1f016a36a7c64d9a062fd0b83169466ac74c4
+--- /dev/null
++++ b/chrome/browser/ui/ignis/start_page_browsertest.cc
+@@ -0,0 +1,130 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <string>
++#include <vector>
++
++#include "base/synchronization/lock.h"
++#include "base/test/bind.h"
++#include "base/test/run_until.h"
++#include "base/test/test_future.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/ignis/start_page_games.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/web_applications/test/isolated_web_app_test_utils.h"
++#include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
++#include "chrome/browser/web_applications/isolated_web_apps/test/isolated_web_app_builder.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/ignis/lockdown/browser_start.h"
++#include "components/webapps/isolated_web_apps/key_distribution/ignis/trust_list.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "net/test/embedded_test_server/embedded_test_server.h"
++#include "net/test/embedded_test_server/http_response.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace ignis {
++namespace {
++
++class IgnisStartPageBrowserTest
++    : public web_app::IsolatedWebAppBrowserTestHarness {
++ public:
++  IgnisStartPageBrowserTest() {
++    SetBrowserStartForTesting(&clean_);
++    // This build has no key.
++    SetTrustListReadyForTesting(true);
++  }
++  ~IgnisStartPageBrowserTest() override {
++    SetTrustListReadyForTesting(std::nullopt);
++    SetBrowserStartForTesting(nullptr);
++  }
++
++ protected:
++  std::vector<StartPageGame> Games(Profile* of) {
++    base::test::TestFuture<std::vector<StartPageGame>> games;
++    GetStartPageGames(of, games.GetCallback());
++    return games.Take();
++  }
++
++  BrowserStart clean_;
++};
++
++IN_PROC_BROWSER_TEST_F(IgnisStartPageBrowserTest,
++                       ListsAndStartsAnInstalledGameAndNothingElse) {
++  auto game =
++      web_app::IsolatedWebAppBuilder(
++          web_app::ManifestBuilder().SetName("\xE2\x80\xAEStar Miner").SetVersion(
++              "1"))
++          .AddHtml("/", "<title>Star Miner</title>")
++          .BuildBundle();
++  const auto info = game->Install(
++      profile(), web_app::BundledIsolatedWebApp::DoNotTrustKey());
++  ASSERT_TRUE(info.has_value());
++
++  const auto games = Games(profile());
++  ASSERT_EQ(games.size(), 1u);
++  EXPECT_EQ(games[0].id, info->web_bundle_id().id());
++  EXPECT_EQ(games[0].name, u"Star Miner");
++
++  EXPECT_FALSE(StartGame(profile(), games, "unknown"));
++  EXPECT_FALSE(StartGame(profile(), games, ""));
++  EXPECT_FALSE(StartGame(profile(), {}, games[0].id));
++
++  // A private window: no games, and none can be started.
++  Profile* const incognito = CreateIncognitoBrowser()->GetProfile();
++  EXPECT_TRUE(Games(incognito).empty());
++  EXPECT_FALSE(StartGame(incognito, games, games[0].id));
++
++  ui_test_utils::BrowserCreatedObserver window;
++  EXPECT_TRUE(StartGame(profile(), games, games[0].id));
++  EXPECT_TRUE(window.Wait());
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStartPageBrowserTest, NewTabAsksNoServer) {
++  // What the server was asked for, in the words of the requests.
++  base::Lock lock;
++  std::vector<std::string> requests;
++  const auto asked = [&] {
++    base::AutoLock hold(lock);
++    return requests;
++  };
++  net::EmbeddedTestServer server;
++  server.RegisterRequestHandler(base::BindLambdaForTesting(
++      [&](const net::test_server::HttpRequest& request)
++          -> std::unique_ptr<net::test_server::HttpResponse> {
++        {
++          base::AutoLock hold(lock);
++          requests.push_back(request.relative_url);
++        }
++        auto response = std::make_unique<net::test_server::BasicHttpResponse>();
++        response->set_content_type("text/html");
++        response->set_content("<title>A site</title>");
++        return response;
++      }));
++  ASSERT_TRUE(server.Start());
++  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), server.GetURL("/")));
++  // The visit's own requests, the icon of the site last, are over first.
++  ASSERT_TRUE(base::test::RunUntil([&] { return asked().size() >= 2u; }));
++  {
++    base::AutoLock hold(lock);
++    requests.clear();
++  }
++
++  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GURL("chrome://newtab/")));
++  EXPECT_EQ(
++      "Your games",
++      content::EvalJs(
++          browser()->tab_strip_model()->GetActiveWebContents(),
++          "new Promise(done => { const look = () => "
++          "performance.getEntriesByName('ignis-start-shown').length ? "
++          "done(document.getElementById('games-title').textContent) : "
++          "setTimeout(look, 50); look(); })"));
++  EXPECT_THAT(asked(), testing::IsEmpty());
++}
++
++}  // namespace
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/start_page_games.cc b/chrome/browser/ui/ignis/start_page_games.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e410fd0adcaf310376d9e8955636d46346ac830f
+--- /dev/null
++++ b/chrome/browser/ui/ignis/start_page_games.cc
+@@ -0,0 +1,434 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/start_page_games.h"
++
++#include <algorithm>
++#include <optional>
++#include <set>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/barrier_callback.h"
++#include "base/base_paths.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/files/important_file_writer.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "base/i18n/char_iterator.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/path_service.h"
++#include "base/process/launch.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/values.h"
++#include "build/build_config.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
++#include "chrome/browser/web_applications/model/isolation_data.h"
++#include "chrome/browser/web_applications/web_app.h"
++#include "chrome/browser/web_applications/web_app_command_scheduler.h"
++#include "chrome/browser/web_applications/web_app_filter.h"
++#include "chrome/browser/web_applications/web_app_icon_manager.h"
++#include "chrome/browser/web_applications/web_app_provider.h"
++#include "chrome/browser/web_applications/web_app_registrar.h"
++#include "components/ignis/lockdown/app_switches.h"
++#include "components/ignis/lockdown/browser_start.h"
++#include "components/ignis/lockdown/start_filter.h"
++#include "components/web_package/signed_web_bundles/signed_web_bundle_id.h"
++#include "components/webapps/isolated_web_apps/key_distribution/ignis/trust_list.h"
++#include "third_party/icu/source/common/unicode/uchar.h"
++#include "third_party/icu/source/common/unicode/utf16.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/codec/png_codec.h"
++
++namespace ignis {
++
++namespace {
++
++constexpr size_t kMaxCardSize = 16 * 1024;
++constexpr size_t kMaxIconSize = 512 * 1024;
++constexpr int kIconPixels = 96;
++constexpr size_t kMaxCards = 500;
++
++std::string IconUrl(const std::string& png) {
++  if (png.size() < 8 || !png.starts_with("\x89PNG\r\n\x1a\n")) {
++    return std::string();
++  }
++  return "data:image/png;base64," + base::Base64Encode(png);
++}
++
++std::optional<StartPageGame> ReadCard(const base::FilePath& dir,
++                                      const base::FilePath& program) {
++  std::string json;
++  if (!base::ReadFileToStringWithMaxSize(dir.AppendASCII(kGameCardFile), &json,
++                                         kMaxCardSize)) {
++    return std::nullopt;
++  }
++  const std::optional<base::DictValue> card =
++      base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!card) {
++    return std::nullopt;
++  }
++  const std::string* id = card->FindString("id");
++  const std::string* name = card->FindString("name");
++  const std::string* from = card->FindString("from");
++  const std::string* package = card->FindString("package");
++  const std::string* writer = card->FindString("program");
++  // A card speaks only for the game whose folder it is in, only for this
++  // program, and only for a package that is there.
++  if (!id || !name || !package || !writer ||
++      !IsEd25519WebBundleId<char>(*id) ||
++      dir.BaseName() !=
++          base::FilePath::FromASCII(ProfileFolderName<char>(*id)) ||
++      base::FilePath::FromUTF8Unsafe(*writer) != program) {
++    return std::nullopt;
++  }
++  StartPageGame game;
++  game.id = *id;
++  game.package = base::FilePath::FromUTF8Unsafe(*package);
++  if (!game.package.IsAbsolute() ||
++      !game.package.MatchesExtension(FILE_PATH_LITERAL(".swbn")) ||
++      !base::PathExists(game.package)) {
++    return std::nullopt;
++  }
++  game.name = CleanStartPageText(base::UTF8ToUTF16(*name), kMaxGameText);
++  if (game.name.empty()) {
++    return std::nullopt;
++  }
++  game.from = from ? CleanStartPageText(base::UTF8ToUTF16(*from), kMaxGameText)
++                   : std::u16string();
++  game.last_played = base::Time::FromSecondsSinceUnixEpoch(
++      card->FindDouble("last_played").value_or(0));
++  std::string icon;
++  if (base::ReadFileToStringWithMaxSize(dir.AppendASCII(kGameCardIcon), &icon,
++                                        kMaxIconSize)) {
++    game.icon_url = IconUrl(icon);
++  }
++  return game;
++}
++
++// The site a game comes from: where its updates are asked for.
++std::u16string SiteOf(const web_app::WebApp& app) {
++  if (!app.isolation_data() || !app.isolation_data()->update_manifest_url()) {
++    return std::u16string();
++  }
++  return CleanStartPageText(
++      base::UTF8ToUTF16(app.isolation_data()->update_manifest_url()->host()),
++      kMaxGameText);
++}
++
++void OnIconRead(StartPageGame game,
++                base::OnceCallback<void(StartPageGame)> done,
++                web_app::IconPurpose,
++                SkBitmap bitmap) {
++  if (!bitmap.drawsNothing()) {
++    if (auto png = gfx::PNGCodec::EncodeBGRASkBitmap(bitmap, false)) {
++      game.icon_url =
++          IconUrl(std::string(png->begin(), png->end()));
++    }
++  }
++  std::move(done).Run(std::move(game));
++}
++
++// The games installed in this profile, with their icons.
++void GetInstalledGames(
++    base::WeakPtr<Profile> profile,
++    base::OnceCallback<void(std::vector<StartPageGame>)> done) {
++  web_app::WebAppProvider* provider =
++      profile ? web_app::WebAppProvider::GetForWebApps(profile.get()) : nullptr;
++  if (!provider) {
++    std::move(done).Run({});
++    return;
++  }
++  std::vector<StartPageGame> games;
++  for (const web_app::WebApp& app : provider->registrar_unsafe().GetApps(
++           web_app::WebAppFilter::IsIsolatedApp())) {
++    const auto info =
++        web_app::IsolatedWebAppUrlInfo::Create(app.start_url());
++    if (!info.has_value()) {
++      continue;
++    }
++    StartPageGame game;
++    game.app_id = app.app_id();
++    game.id = info->web_bundle_id().id();
++    game.name = CleanStartPageText(
++        base::UTF8ToUTF16(
++            provider->registrar_unsafe().GetAppShortName(app.app_id())),
++        kMaxGameText);
++    game.from = SiteOf(app);
++    game.last_played = app.last_launch_time().value_or(base::Time());
++    games.push_back(std::move(game));
++  }
++  if (games.empty()) {
++    std::move(done).Run({});
++    return;
++  }
++  auto one = base::BarrierCallback<StartPageGame>(games.size(), std::move(done));
++  for (StartPageGame& game : games) {
++    const webapps::AppId app_id = game.app_id;
++    provider->icon_manager().ReadSmallestIcon(
++        app_id, {web_app::IconPurpose::ANY}, kIconPixels,
++        base::BindOnce(&OnIconRead, std::move(game), one));
++  }
++}
++
++void JoinCards(base::OnceCallback<void(std::vector<StartPageGame>)> done,
++               std::vector<StartPageGame> installed,
++               std::vector<StartPageGame> cards) {
++  std::ranges::move(cards, std::back_inserter(installed));
++  // A publisher's name comes from the signed list of today, never from a card;
++  // without one the site stands.
++  for (StartPageGame& game : installed) {
++    const std::string publisher = GetPublisherName(game.id);
++    if (!publisher.empty()) {
++      game.from =
++          CleanStartPageText(base::UTF8ToUTF16(publisher), kMaxGameText);
++    }
++  }
++  std::move(done).Run(MergeStartPageGames(std::move(installed)));
++}
++
++void AddCards(base::OnceCallback<void(std::vector<StartPageGame>)> done,
++              std::vector<StartPageGame> installed) {
++  base::FilePath program;
++  base::PathService::Get(base::FILE_EXE, &program);
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++      base::BindOnce(&ReadGameCards, GameCardsFolder(), program),
++      base::BindOnce(&JoinCards, std::move(done), std::move(installed)));
++}
++
++void Launch(const base::CommandLine& command_line) {
++  base::LaunchProcess(command_line, base::LaunchOptions());
++}
++
++void WriteCardWithIcon(base::FilePath user_data_dir,
++                       StartPageGame game,
++                       web_app::IconPurpose,
++                       SkBitmap bitmap) {
++  std::vector<uint8_t> png;
++  if (!bitmap.drawsNothing()) {
++    png = gfx::PNGCodec::EncodeBGRASkBitmap(bitmap, false).value_or(png);
++  }
++  base::FilePath program;
++  base::PathService::Get(base::FILE_EXE, &program);
++  base::ThreadPool::PostTask(
++      FROM_HERE,
++      {base::MayBlock(), base::TaskShutdownBehavior::BLOCK_SHUTDOWN},
++      base::BindOnce(base::IgnoreResult(&WriteGameCard), user_data_dir, game,
++                     program, png));
++}
++
++}  // namespace
++
++StartPageGame::StartPageGame() = default;
++StartPageGame::StartPageGame(const StartPageGame&) = default;
++StartPageGame::StartPageGame(StartPageGame&&) = default;
++StartPageGame& StartPageGame::operator=(const StartPageGame&) = default;
++StartPageGame& StartPageGame::operator=(StartPageGame&&) = default;
++StartPageGame::~StartPageGame() = default;
++
++std::u16string CleanStartPageText(std::u16string_view text, size_t max) {
++  std::u16string out;
++  size_t count = 0;
++  int marks = 0;
++  bool space = false;
++  for (base::i18n::UTF16CharIterator at(text); !at.end(); at.Advance()) {
++    const UChar32 c = at.get();
++    if (u_isUWhiteSpace(c)) {
++      space = !out.empty();
++      continue;
++    }
++    const int8_t type = u_charType(c);
++    if (type == U_CONTROL_CHAR || type == U_FORMAT_CHAR ||
++        type == U_SURROGATE || type == U_PRIVATE_USE_CHAR ||
++        type == U_UNASSIGNED || c == 0x2800 ||
++        u_hasBinaryProperty(c, UCHAR_DEFAULT_IGNORABLE_CODE_POINT)) {
++      continue;
++    }
++    // A few accents are fine; a stack of them draws over the lines around.
++    if (type == U_NON_SPACING_MARK || type == U_ENCLOSING_MARK) {
++      if (out.empty() || ++marks > 2) {
++        continue;
++      }
++    } else {
++      marks = 0;
++    }
++    if (count + (space ? 1 : 0) >= max) {
++      out.push_back(u'\u2026');
++      break;
++    }
++    if (space) {
++      out.push_back(u' ');
++      ++count;
++      space = false;
++    }
++    if (c <= 0xFFFF) {
++      out.push_back(static_cast<char16_t>(c));
++    } else {
++      out.push_back(static_cast<char16_t>(U16_LEAD(c)));
++      out.push_back(static_cast<char16_t>(U16_TRAIL(c)));
++    }
++    ++count;
++  }
++  return out;
++}
++
++std::vector<StartPageGame> MergeStartPageGames(
++    std::vector<StartPageGame> games) {
++  std::ranges::stable_sort(games, [](const auto& a, const auto& b) {
++    // Installed here before a card of the same game.
++    return std::pair(a.id, !a.package.empty()) <
++           std::pair(b.id, !b.package.empty());
++  });
++  std::vector<StartPageGame> out;
++  for (StartPageGame& game : games) {
++    if (!out.empty() && out.back().id == game.id) {
++      out.back().last_played =
++          std::max(out.back().last_played, game.last_played);
++      continue;
++    }
++    out.push_back(std::move(game));
++  }
++  std::ranges::stable_sort(out, [](const auto& a, const auto& b) {
++    if (a.last_played != b.last_played) {
++      return a.last_played > b.last_played;
++    }
++    return a.name < b.name;
++  });
++  return out;
++}
++
++base::FilePath GameCardsFolder() {
++#if BUILDFLAG(IS_WIN)
++  constexpr int kAppData = base::DIR_LOCAL_APP_DATA;
++#else
++  constexpr int kAppData = base::DIR_APP_DATA;
++#endif
++  base::FilePath app_data;
++  if (!base::PathService::Get(kAppData, &app_data)) {
++    return base::FilePath();
++  }
++  return app_data.AppendASCII(kProfilesFolder);
++}
++
++std::vector<StartPageGame> ReadGameCards(const base::FilePath& folder,
++                                         const base::FilePath& program) {
++  std::vector<StartPageGame> games;
++  if (folder.empty()) {
++    return games;
++  }
++  base::FileEnumerator dirs(folder, /*recursive=*/false,
++                            base::FileEnumerator::DIRECTORIES);
++  for (base::FilePath dir = dirs.Next();
++       !dir.empty() && games.size() < kMaxCards; dir = dirs.Next()) {
++    if (auto game = ReadCard(dir, program)) {
++      games.push_back(std::move(*game));
++    }
++  }
++  return games;
++}
++
++bool WriteGameCard(const base::FilePath& user_data_dir,
++                   const StartPageGame& game,
++                   const base::FilePath& program,
++                   const std::vector<uint8_t>& icon_png) {
++  base::DictValue card;
++  card.Set("id", game.id);
++  card.Set("name", base::UTF16ToUTF8(game.name));
++  card.Set("from", base::UTF16ToUTF8(game.from));
++  card.Set("package", game.package.AsUTF8Unsafe());
++  card.Set("program", program.AsUTF8Unsafe());
++  card.Set("last_played", game.last_played.InSecondsFSinceUnixEpoch());
++  if (!icon_png.empty()) {
++    base::WriteFile(user_data_dir.AppendASCII(kGameCardIcon), icon_png);
++  }
++  const std::optional<std::string> json = base::WriteJson(card);
++  return json && base::ImportantFileWriter::WriteFileAtomically(
++                     user_data_dir.AppendASCII(kGameCardFile), *json);
++}
++
++void WriteStandaloneGameCard(Profile* profile, const webapps::AppId& app_id) {
++  web_app::WebAppProvider* provider =
++      web_app::WebAppProvider::GetForWebApps(profile);
++  const web_app::WebApp* app =
++      provider ? provider->registrar_unsafe().GetAppById(
++                     app_id, web_app::WebAppFilter::IsIsolatedApp())
++               : nullptr;
++  if (!app) {
++    return;
++  }
++  StartPageGame game;
++  game.id = GetStandaloneAppId();
++  game.name = CleanStartPageText(
++      base::UTF8ToUTF16(provider->registrar_unsafe().GetAppShortName(app_id)),
++      kMaxGameText);
++  game.from = SiteOf(*app);
++  game.package = GetStandalonePackage();
++  game.last_played = base::Time::Now();
++  provider->icon_manager().ReadSmallestIcon(
++      app_id, {web_app::IconPurpose::ANY}, kIconPixels,
++      base::BindOnce(&WriteCardWithIcon, profile->GetPath().DirName(), game));
++}
++
++void GetStartPageGames(
++    Profile* profile,
++    base::OnceCallback<void(std::vector<StartPageGame>)> done) {
++  if (profile->IsOffTheRecord()) {
++    std::move(done).Run({});
++    return;
++  }
++  auto installed =
++      base::BindOnce(&GetInstalledGames, profile->GetWeakPtr(),
++                     base::BindOnce(&AddCards, std::move(done)));
++  web_app::WebAppProvider* provider =
++      web_app::WebAppProvider::GetForWebApps(profile);
++  if (!provider) {
++    std::move(installed).Run();
++    return;
++  }
++  provider->on_registry_ready().Post(FROM_HERE, std::move(installed));
++}
++
++base::CommandLine StandaloneCommandLine(const base::FilePath& program,
++                                        const StartPageGame& game) {
++  base::CommandLine command_line(program);
++  command_line.AppendSwitchPath(kIgnisAppSwitch, game.package);
++  command_line.AppendSwitchASCII(kIgnisAppIdSwitch, game.id);
++  return command_line;
++}
++
++bool StartGame(Profile* profile,
++               const std::vector<StartPageGame>& games,
++               std::string_view id) {
++  if (profile->IsOffTheRecord()) {
++    return false;
++  }
++  const auto game = std::ranges::find(games, id, &StartPageGame::id);
++  if (game == games.end()) {
++    return false;
++  }
++  if (!game->package.empty()) {
++    base::FilePath program;
++    base::PathService::Get(base::FILE_EXE, &program);
++    base::ThreadPool::PostTask(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(&Launch, StandaloneCommandLine(program, *game)));
++    return true;
++  }
++  web_app::WebAppProvider* provider =
++      web_app::WebAppProvider::GetForWebApps(profile);
++  if (!provider) {
++    return false;
++  }
++  provider->scheduler().LaunchApp(game->app_id, /*url=*/std::nullopt,
++                                  base::DoNothing());
++  return true;
++}
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/start_page_games.h b/chrome/browser/ui/ignis/start_page_games.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a2fd9dd15df279f482fcb72f1f220e40e9c8b35
+--- /dev/null
++++ b/chrome/browser/ui/ignis/start_page_games.h
+@@ -0,0 +1,94 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The games that the page of a new tab shows: the games installed in this
++// profile and the games with a profile of their own in `Ignis Games`.
++
++#ifndef CHROME_BROWSER_UI_IGNIS_START_PAGE_GAMES_H_
++#define CHROME_BROWSER_UI_IGNIS_START_PAGE_GAMES_H_
++
++#include <stdint.h>
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/functional/callback_forward.h"
++#include "base/time/time.h"
++#include "components/webapps/common/web_app_id.h"
++
++class Profile;
++
++namespace ignis {
++
++// One game. `name` and `from` are a stranger's text, already cleaned.
++struct StartPageGame {
++  StartPageGame();
++  StartPageGame(const StartPageGame&);
++  StartPageGame(StartPageGame&&);
++  StartPageGame& operator=(const StartPageGame&);
++  StartPageGame& operator=(StartPageGame&&);
++  ~StartPageGame();
++
++  // The id of the signed bundle. The page asks for a start by this alone.
++  std::string id;
++  std::u16string name;
++  // The checked publisher, or the site of its updates; empty if neither.
++  std::u16string from;
++  base::Time last_played;
++  // The app id, for a game installed in this profile.
++  webapps::AppId app_id;
++  // The package, only for a game with a profile of its own.
++  base::FilePath package;
++  // A data: URL of a PNG, or empty. Decoded by the page, in its sandbox.
++  std::string icon_url;
++};
++
++inline constexpr size_t kMaxGameText = 60;
++inline constexpr char kGameCardFile[] = "ignis-start-card.json";
++inline constexpr char kGameCardIcon[] = "ignis-start-icon.png";
++
++// Without control characters, direction marks and anything invisible; one
++// space between words; cut after `max` characters.
++std::u16string CleanStartPageText(std::u16string_view text, size_t max);
++
++// Most recently played first, then by name. One entry for each id: the game
++// installed in this profile wins, with the later of the two times.
++std::vector<StartPageGame> MergeStartPageGames(std::vector<StartPageGame> games);
++
++// <application data>/Ignis Games.
++base::FilePath GameCardsFolder();
++
++// Blocking. The games with a profile of their own that `program` has started.
++std::vector<StartPageGame> ReadGameCards(const base::FilePath& folder,
++                                         const base::FilePath& program);
++
++// Blocking. `user_data_dir` is the folder of the game in `Ignis Games`.
++bool WriteGameCard(const base::FilePath& user_data_dir,
++                   const StartPageGame& game,
++                   const base::FilePath& program,
++                   const std::vector<uint8_t>& icon_png);
++
++// In the process of a stand-alone game, once its window is open.
++void WriteStandaloneGameCard(Profile* profile, const webapps::AppId& app_id);
++
++// The games of this profile and of the cards. None in a private window.
++void GetStartPageGames(
++    Profile* profile,
++    base::OnceCallback<void(std::vector<StartPageGame>)> done);
++
++// The command line of the shortcut of a game with a profile of its own.
++base::CommandLine StandaloneCommandLine(const base::FilePath& program,
++                                        const StartPageGame& game);
++
++// Starts the game `id` if it is one of `games`; false for anything else.
++bool StartGame(Profile* profile,
++               const std::vector<StartPageGame>& games,
++               std::string_view id);
++
++}  // namespace ignis
++
++#endif  // CHROME_BROWSER_UI_IGNIS_START_PAGE_GAMES_H_
+diff --git a/chrome/browser/ui/ignis/start_page_resources.h b/chrome/browser/ui/ignis/start_page_resources.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f426bf42e0e1b05d1bff0479a494088e7a2b1b1
+--- /dev/null
++++ b/chrome/browser/ui/ignis/start_page_resources.h
+@@ -0,0 +1,218 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The three files of the page of a new tab. All that a game or a site brings
++// (names, pictures, addresses) is put in as text or as an attribute, never as
++// markup.
++
++#ifndef CHROME_BROWSER_UI_IGNIS_START_PAGE_RESOURCES_H_
++#define CHROME_BROWSER_UI_IGNIS_START_PAGE_RESOURCES_H_
++
++namespace ignis {
++
++inline constexpr char kStartPageHtml[] = R"html(<!doctype html>
++<html lang="$LANG" dir="ltr">
++<head>
++<meta charset="utf-8">
++<title>$TITLE</title>
++<link rel="stylesheet" href="chrome://theme/colors.css?sets=ui,chrome">
++<link rel="stylesheet" href="chrome://resources/css/text_defaults_md.css">
++<link rel="stylesheet" href="start.css">
++<script type="module" src="start.js"></script>
++</head>
++<body>
++<main hidden>
++<section id="games" aria-labelledby="games-title">
++<h2 id="games-title"></h2>
++<div id="grid"></div>
++<button id="all" type="button" class="plain" hidden></button>
++<div id="empty" hidden><p id="empty-text"></p><button id="open" type="button" class="primary"></button></div>
++</section>
++<section id="sites" aria-labelledby="sites-title" hidden>
++<h2 id="sites-title"></h2>
++<ul id="site-list"></ul>
++</section>
++</main>
++</body>
++</html>
++)html";
++
++inline constexpr char kStartPageCss[] = R"css(
++:root { color-scheme: light dark; }
++body { margin: 0; background: var(--color-sys-surface, Canvas); color: var(--color-sys-on-surface, CanvasText); }
++main { max-width: 62em; margin: 0 auto; padding: 8vh 2em 3em; }
++h2 { font-size: 1.15em; font-weight: 500; margin: 0 0 1em; }
++#sites { margin-top: 3em; }
++button { font: inherit; color: inherit; cursor: pointer; }
++:focus-visible { outline: 2px solid var(--color-sys-state-focus-ring, Highlight); outline-offset: 2px; }
++#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(12em, 1fr)); gap: 12px; }
++.game { display: flex; flex-direction: column; align-items: center; gap: .35em; min-width: 0; padding: 1.4em .9em 1.1em; border: 1px solid var(--color-sys-divider, rgba(128, 128, 128, .35)); border-radius: 16px; background: transparent; }
++.game[hidden] { display: none; }
++.game:hover, .site a:hover, .plain:hover { background: var(--color-sys-state-hover-on-subtle, rgba(128, 128, 128, .12)); }
++.icon { width: 4.9em; height: 4.9em; border-radius: 14px; object-fit: contain; margin-bottom: .5em; }
++.letter { display: grid; place-items: center; background: var(--color-sys-tonal-container, rgba(128, 128, 128, .25)); color: var(--color-sys-on-tonal-container, inherit); }
++.letter span { font-size: 2.2em; }
++.name { max-width: 100%; font-size: 1.1em; font-weight: 500; line-height: 1.35; text-align: center; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
++.from, .when { max-width: 100%; text-align: center; overflow: hidden; color: var(--color-sys-on-surface-subtle, GrayText); }
++.from { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
++.when { text-overflow: ellipsis; white-space: nowrap; }
++.plain { display: block; margin: 1em auto 0; padding: .5em 1.3em; border: 0; border-radius: 999px; background: transparent; color: var(--color-sys-primary, LinkText); }
++.plain[hidden] { display: none; }
++#empty { padding: 3em 1em; text-align: center; border: 1px dashed var(--color-sys-divider, rgba(128, 128, 128, .5)); border-radius: 16px; }
++#empty p { margin: 0 0 1.4em; font-size: 1.1em; }
++.primary { padding: .65em 1.6em; border: 0; border-radius: 999px; background: var(--color-sys-primary, Highlight); color: var(--color-sys-on-primary, HighlightText); font-weight: 500; }
++#site-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
++.site { position: relative; width: 9em; }
++.site a { display: flex; flex-direction: column; align-items: center; gap: .7em; padding: 1em .5em .8em; border-radius: 12px; color: inherit; text-decoration: none; }
++.site img { width: 24px; height: 24px; }
++.site bdi { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.remove { position: absolute; top: 2px; right: 2px; width: 1.8em; height: 1.8em; border: 0; border-radius: 50%; background: var(--color-sys-surface, Canvas); opacity: 0; }
++.site:hover .remove, .remove:focus-visible { opacity: 1; }
++@media (forced-colors: active) {
++  .game, .site a, .primary, .plain, .remove { border: 1px solid ButtonText; }
++}
++)css";
++
++inline constexpr char kStartPageJs[] = R"js(
++import {addWebUiListener, sendWithPromise} from 'chrome://resources/js/cr.js';
++
++const $ = (id) => document.getElementById(id);
++let data = null;
++let shown = '';
++let expanded = false;
++
++function make(tag, cls, text) {
++  const element = document.createElement(tag);
++  if (cls) element.className = cls;
++  if (text !== undefined) element.textContent = text;
++  return element;
++}
++
++function when(ms) {
++  const format = new Intl.RelativeTimeFormat(document.documentElement.lang, {numeric: 'auto'});
++  const seconds = (ms - Date.now()) / 1000;
++  for (const [unit, size] of [['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600]]) {
++    if (Math.abs(seconds) >= size) return format.format(Math.round(seconds / size), unit);
++  }
++  return format.format(Math.min(Math.round(seconds / 60), 0), 'minute');
++}
++
++function card(game) {
++  const button = make('button', 'game');
++  button.type = 'button';
++  button.dataset.id = game.id;
++  button.title = game.name;
++  let icon;
++  if (game.icon) {
++    icon = make('img', 'icon');
++    icon.alt = '';
++    icon.src = game.icon;
++  } else {
++    icon = make('span', 'icon letter');
++    icon.setAttribute('aria-hidden', 'true');
++    icon.append(make('span', '', Array.from(game.name)[0] || ''));
++  }
++  const name = make('span', 'name');
++  name.append(make('bdi', '', game.name));
++  const from = make('span', 'from');
++  from.append(game.from ? make('bdi', '', game.from) : data.text.unknown + game.code);
++  const played = game.played ? data.text.played.replace('%s', when(game.played)) : data.text.never;
++  button.append(icon, name, from, make('span', 'when', played));
++  button.addEventListener('click', () => chrome.send('start', [game.id]));
++  return button;
++}
++
++function site(entry) {
++  const item = make('li', 'site');
++  const link = make('a');
++  link.href = entry.url;
++  link.title = entry.title;
++  const icon = make('img');
++  icon.alt = '';
++  icon.src = 'chrome://favicon2/?size=24&scaleFactor=2x&pageUrl=' + encodeURIComponent(entry.url);
++  link.append(icon, make('bdi', '', entry.title));
++  const remove = make('button', 'remove', '\u00d7');
++  remove.type = 'button';
++  remove.setAttribute('aria-label', data.text.remove + ' ' + entry.title);
++  remove.title = data.text.remove;
++  remove.addEventListener('click', () => {
++    chrome.send('remove', [entry.url]);
++    item.remove();
++    $('sites').hidden = !$('site-list').children.length;
++  });
++  item.append(link, remove);
++  return item;
++}
++
++const columns = () => getComputedStyle($('grid')).gridTemplateColumns.split(' ').length;
++
++// Two rows of games; the others behind "Show all".
++function fit() {
++  if (!data) return;
++  const cards = [...$('grid').children];
++  const room = 2 * columns();
++  cards.forEach((element, i) => element.hidden = !expanded && i >= room);
++  $('all').hidden = cards.length <= room;
++  $('all').textContent = expanded ? data.text.less : data.text.all;
++  $('all').setAttribute('aria-expanded', String(expanded));
++}
++
++function render() {
++  const main = document.querySelector('main');
++  main.hidden = !data.shows;
++  document.documentElement.style.fontSize = data.font + 'px';
++  if (!data.shows) return;
++  $('games-title').textContent = data.text.games;
++  $('sites-title').textContent = data.text.sites;
++  $('empty-text').textContent = data.text.empty;
++  $('open').textContent = data.text.open;
++  const focused = document.activeElement?.dataset?.id;
++  $('grid').replaceChildren(...data.games.map(card));
++  $('grid').hidden = !data.games.length;
++  $('empty').hidden = !!data.games.length;
++  $('site-list').replaceChildren(...data.sites.map(site));
++  $('sites').hidden = !data.sites.length;
++  fit();
++  if (focused) $('grid').querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus();
++}
++
++async function load() {
++  const next = await sendWithPromise('load');
++  const text = JSON.stringify(next);
++  if (text === shown) return;
++  shown = text;
++  data = next;
++  render();
++  performance.mark('ignis-start-shown');
++}
++
++$('all').addEventListener('click', () => {
++  expanded = !expanded;
++  fit();
++});
++$('open').addEventListener('click', () => chrome.send('open'));
++
++// Arrow keys move between the games.
++$('grid').addEventListener('keydown', (event) => {
++  const cards = [...$('grid').children].filter((element) => !element.hidden);
++  const at = cards.indexOf(document.activeElement);
++  const step = {ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns(), ArrowDown: columns()}[event.key];
++  if (at < 0 || !step) return;
++  event.preventDefault();
++  cards[at + step]?.focus();
++});
++
++// The browser says when a game was installed, removed or played, and when the
++// often visited sites were read from the history.
++addWebUiListener('changed', load);
++window.addEventListener('resize', fit);
++// A game installed or played meanwhile.
++window.addEventListener('focus', load);
++document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && load());
++load();
++)js";
++
++}  // namespace ignis
++
++#endif  // CHROME_BROWSER_UI_IGNIS_START_PAGE_RESOURCES_H_
+diff --git a/chrome/browser/ui/ignis/start_page_ui.cc b/chrome/browser/ui/ignis/start_page_ui.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd0a4cfff97313dced5be25a1f45a8a88b65f807
+--- /dev/null
++++ b/chrome/browser/ui/ignis/start_page_ui.cc
+@@ -0,0 +1,384 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/start_page_ui.h"
++
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/ref_counted_memory.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/history/top_sites_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/ignis/start_page_games.h"
++#include "chrome/browser/ui/ignis/start_page_resources.h"
++#include "chrome/browser/ui/select_file_policy/chrome_select_file_policy.h"
++#include "chrome/browser/ui/web_applications/web_app_dialogs.h"
++#include "chrome/browser/ui/webui/favicon_source.h"
++#include "chrome/browser/ui/webui/theme_source.h"
++#include "chrome/browser/web_applications/web_app_install_manager.h"
++#include "chrome/browser/web_applications/web_app_install_manager_observer.h"
++#include "chrome/browser/web_applications/web_app_provider.h"
++#include "chrome/browser/web_applications/web_app_registrar.h"
++#include "chrome/browser/web_applications/web_app_registrar_observer.h"
++#include "chrome/common/pref_names.h"
++#include "chrome/common/webui_url_constants.h"
++#include "components/favicon_base/favicon_url_parser.h"
++#include "components/history/core/browser/top_sites.h"
++#include "components/history/core/browser/top_sites_observer.h"
++#include "components/ignis/lockdown/browser_start.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/url_data_source.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_ui.h"
++#include "content/public/browser/web_ui_controller.h"
++#include "content/public/browser/web_ui_data_source.h"
++#include "content/public/browser/web_ui_message_handler.h"
++#include "services/network/public/mojom/content_security_policy.mojom.h"
++#include "ui/shell_dialogs/select_file_dialog.h"
++#include "ui/shell_dialogs/selected_file_info.h"
++#include "url/gurl.h"
++
++namespace ignis {
++
++namespace {
++
++constexpr size_t kMaxSites = 8;
++
++bool IsKorean() {
++  return g_browser_process->GetApplicationLocale().starts_with("ko");
++}
++
++base::DictValue Texts() {
++  struct Text {
++    const char* key;
++    const char16_t* en;
++    const char16_t* ko;
++  };
++  static constexpr Text kTexts[] = {
++      {"games", u"Your games", u"\uB0B4 \uAC8C\uC784"},
++      {"sites", u"Often visited", u"\uC790\uC8FC \uBC29\uBB38\uD55C \uC0AC\uC774\uD2B8"},
++      {"empty", u"To install a game, open its game file. It then appears here.",
++       u"\uAC8C\uC784 \uD30C\uC77C\uC744 \uC5F4\uC5B4 \uC124\uCE58\uD558\uBA74 \uC5EC\uAE30\uC5D0 \uB098\uD0C0\uB0A9\uB2C8\uB2E4."},
++      {"open", u"Open game file", u"\uAC8C\uC784 \uD30C\uC77C \uC5F4\uAE30"},
++      {"all", u"Show all", u"\uBAA8\uB450 \uBCF4\uAE30"},
++      {"less", u"Show less", u"\uC811\uAE30"},
++      {"unknown", u"Publisher not verified: ",
++       u"\uD655\uC778\uB418\uC9C0 \uC54A\uC740 \uAC8C\uC2DC\uC790: "},
++      {"never", u"Not played yet", u"\uC544\uC9C1 \uC2E4\uD589\uD558\uC9C0 \uC54A\uC74C"},
++      {"remove", u"Remove", u"\uC0AD\uC81C"},
++      // %s is a time such as "2 hours ago".
++      {"played", u"Played %s", u"%s \uC2E4\uD589"},
++  };
++  base::DictValue texts;
++  for (const Text& text : kTexts) {
++    texts.Set(text.key, std::u16string_view(IsKorean() ? text.ko : text.en));
++  }
++  return texts;
++}
++
++class StartPageHandler : public content::WebUIMessageHandler,
++                         public history::TopSitesObserver,
++                         public web_app::WebAppInstallManagerObserver,
++                         public web_app::WebAppRegistrarObserver,
++                         public ui::SelectFileDialog::Listener {
++ public:
++  StartPageHandler() = default;
++  StartPageHandler(const StartPageHandler&) = delete;
++  StartPageHandler& operator=(const StartPageHandler&) = delete;
++  ~StartPageHandler() override {
++    if (dialog_) {
++      dialog_->ListenerDestroyed();
++    }
++  }
++
++  void RegisterMessages() override {
++    web_ui()->RegisterMessageCallback(
++        "load", base::BindRepeating(&StartPageHandler::Load,
++                                    base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "start", base::BindRepeating(&StartPageHandler::Start,
++                                     base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "open", base::BindRepeating(&StartPageHandler::Open,
++                                    base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "remove", base::BindRepeating(&StartPageHandler::Remove,
++                                      base::Unretained(this)));
++  }
++
++  void OnJavascriptDisallowed() override {
++    weak_factory_.InvalidateWeakPtrs();
++  }
++
++ private:
++  Profile* profile() { return Profile::FromWebUI(web_ui()); }
++
++  // A private window shows neither games nor visited sites.
++  bool Shows() {
++    return !profile()->IsOffTheRecord() && !IsStandaloneApp();
++  }
++
++  void Load(const base::ListValue& args) {
++    if (args.size() != 1 || !args[0].is_string()) {
++      return;
++    }
++    AllowJavascript();
++    if (!Shows()) {
++      Reply(args[0].GetString(), {}, {});
++      return;
++    }
++    if (!top_sites_) {
++      top_sites_ = TopSitesFactory::GetForProfile(profile());
++      if (top_sites_) {
++        // As on the page this one replaces, the list follows the history.
++        sites_watch_.Observe(top_sites_.get());
++        top_sites_->SyncWithHistory();
++      }
++    }
++    // A game installed, removed or played while the page is open.
++    if (!installs_watch_.IsObserving()) {
++      if (auto* provider =
++              web_app::WebAppProvider::GetForWebApps(profile())) {
++        installs_watch_.Observe(&provider->install_manager());
++        apps_watch_.Observe(&provider->registrar_unsafe());
++      }
++    }
++    GetStartPageGames(profile(), base::BindOnce(&StartPageHandler::OnGames,
++                                                weak_factory_.GetWeakPtr(),
++                                                args[0].GetString()));
++  }
++
++  void OnGames(const std::string& callback_id,
++               std::vector<StartPageGame> games) {
++    if (!top_sites_) {
++      Reply(callback_id, std::move(games), {});
++      return;
++    }
++    top_sites_->GetMostVisitedURLs(
++        base::BindOnce(&StartPageHandler::Reply, weak_factory_.GetWeakPtr(),
++                       callback_id, std::move(games)));
++  }
++
++  void Reply(const std::string& callback_id,
++             std::vector<StartPageGame> games,
++             const history::MostVisitedURLList& visited) {
++    if (!IsJavascriptAllowed()) {
++      return;
++    }
++    games_ = std::move(games);
++    sites_.clear();
++    base::ListValue game_list;
++    for (const StartPageGame& game : games_) {
++      base::DictValue value;
++      value.Set("id", game.id);
++      value.Set("name", game.name);
++      value.Set("from", game.from);
++      // The code of the key, as the install window shows it.
++      value.Set("code", game.id.substr(0, 4) + "-" + game.id.substr(4, 4) + "-" +
++                            game.id.substr(8, 4));
++      value.Set("played", game.last_played.is_null()
++                              ? 0.0
++                              : game.last_played.InMillisecondsFSinceUnixEpoch());
++      value.Set("icon", game.icon_url);
++      game_list.Append(std::move(value));
++    }
++    base::ListValue site_list;
++    for (const history::MostVisitedURL& site : visited) {
++      // Only web sites, and not the ready-made tile of the browser's store.
++      if (!site.url.SchemeIsHTTPOrHTTPS() ||
++          site.url.host() == "chromewebstore.google.com" ||
++          site.url.host() == "chrome.google.com") {
++        continue;
++      }
++      std::u16string title = CleanStartPageText(site.title, kMaxGameText);
++      if (title.empty()) {
++        title = base::UTF8ToUTF16(site.url.host());
++      }
++      sites_.push_back(site.url);
++      base::DictValue value;
++      value.Set("url", site.url.spec());
++      value.Set("title", title);
++      site_list.Append(std::move(value));
++      if (sites_.size() == kMaxSites) {
++        break;
++      }
++    }
++    base::DictValue reply;
++    reply.Set("shows", Shows());
++    // The font size of the settings, which pages of the browser do not get by
++    // themselves.
++    reply.Set("font", profile()->GetPrefs()->GetInteger(
++                          prefs::kWebKitDefaultFontSize));
++    reply.Set("text", Texts());
++    reply.Set("games", std::move(game_list));
++    reply.Set("sites", std::move(site_list));
++    ResolveJavascriptCallback(base::Value(callback_id), reply);
++  }
++
++  // The page asks for a start with the id of a game and with nothing else.
++  void Start(const base::ListValue& args) {
++    if (args.size() == 1 && args[0].is_string() && Shows()) {
++      StartGame(profile(), games_, args[0].GetString());
++    }
++  }
++
++  void Remove(const base::ListValue& args) {
++    if (args.size() != 1 || !args[0].is_string() || !Shows()) {
++      return;
++    }
++    const GURL url(args[0].GetString());
++    if (top_sites_ && std::ranges::contains(sites_, url)) {
++      top_sites_->AddBlockedUrl(url);
++    }
++  }
++
++  // history::TopSitesObserver:
++  void TopSitesLoaded(history::TopSites* top_sites) override {}
++  void TopSitesChanged(history::TopSites* top_sites,
++                       ChangeReason change_reason) override {
++    Changed();
++  }
++
++  // web_app::WebAppInstallManagerObserver:
++  void OnWebAppInstalled(const webapps::AppId& app_id) override { Changed(); }
++  void OnWebAppUninstalled(
++      const webapps::AppId& app_id,
++      webapps::WebappUninstallSource uninstall_source) override {
++    Changed();
++  }
++  void OnWebAppInstallManagerDestroyed() override { installs_watch_.Reset(); }
++
++  // web_app::WebAppRegistrarObserver:
++  void OnWebAppLastLaunchTimeChanged(
++      const webapps::AppId& app_id,
++      const std::optional<base::Time>& time) override {
++    Changed();
++  }
++  void OnAppRegistrarDestroyed() override { apps_watch_.Reset(); }
++
++  // The page asks again.
++  void Changed() {
++    if (IsJavascriptAllowed()) {
++      FireWebUIListener("changed");
++    }
++  }
++
++  // Asks for a game file; the install window then asks as for a double click.
++  void Open(const base::ListValue& args) {
++    content::WebContents* contents = web_ui()->GetWebContents();
++    if (dialog_ || !Shows()) {
++      return;
++    }
++    dialog_ = ui::SelectFileDialog::Create(
++        this, std::make_unique<ChromeSelectFilePolicy>(contents));
++    ui::SelectFileDialog::FileTypeInfo types;
++    types.extensions = {{FILE_PATH_LITERAL("swbn")}};
++    types.include_all_files = false;
++    types.extension_description_overrides = {
++        g_browser_process->GetApplicationLocale().starts_with("ko")
++            ? u"\uAC8C\uC784 \uD30C\uC77C (*.swbn)"
++            : u"Game file (*.swbn)"};
++    dialog_->SelectFile(ui::SelectFileDialog::SELECT_OPEN_FILE,
++                        std::u16string(), base::FilePath(), &types,
++                        /*file_type_index=*/1, FILE_PATH_LITERAL("swbn"),
++                        contents->GetTopLevelNativeWindow());
++  }
++
++  // ui::SelectFileDialog::Listener:
++  void FileSelected(const ui::SelectedFileInfo& file, int index) override {
++    dialog_.reset();
++    web_app::LaunchIsolatedWebAppInstaller(profile(), file.path(),
++                                           base::DoNothing());
++  }
++  void FileSelectionCanceled() override { dialog_.reset(); }
++
++  // What the page was told last: the only games it can start.
++  std::vector<StartPageGame> games_;
++  std::vector<GURL> sites_;
++  scoped_refptr<ui::SelectFileDialog> dialog_;
++  base::ScopedObservation<web_app::WebAppInstallManager,
++                          web_app::WebAppInstallManagerObserver>
++      installs_watch_{this};
++  base::ScopedObservation<web_app::WebAppRegistrar,
++                          web_app::WebAppRegistrarObserver>
++      apps_watch_{this};
++  scoped_refptr<history::TopSites> top_sites_;
++  base::ScopedObservation<history::TopSites, history::TopSitesObserver>
++      sites_watch_{this};
++  base::WeakPtrFactory<StartPageHandler> weak_factory_{this};
++};
++
++bool ServesPath(const std::string& path) {
++  return path.empty() || path == "start.js" || path == "start.css";
++}
++
++void Serve(const std::string& path,
++           content::WebUIDataSource::GotDataCallback callback) {
++  std::string body;
++  if (path == "start.js") {
++    body = kStartPageJs;
++  } else if (path == "start.css") {
++    body = kStartPageCss;
++  } else {
++    body = kStartPageHtml;
++    base::ReplaceFirstSubstringAfterOffset(&body, 0, "$LANG",
++                                           IsKorean() ? "ko" : "en");
++    base::ReplaceFirstSubstringAfterOffset(
++        &body, 0, "$TITLE",
++        IsKorean() ? "\xEC\x83\x88 \xED\x83\xAD" : "New Tab");
++  }
++  std::move(callback).Run(
++      base::MakeRefCounted<base::RefCountedString>(std::move(body)));
++}
++
++class StartPageUI : public content::WebUIController {
++ public:
++  explicit StartPageUI(content::WebUI* web_ui)
++      : content::WebUIController(web_ui) {
++    Profile* profile = Profile::FromWebUI(web_ui);
++    content::WebUIDataSource* source = content::WebUIDataSource::CreateAndAdd(
++        profile, chrome::kChromeUINewTabPageThirdPartyHost);
++    source->SetRequestFilter(base::BindRepeating(&ServesPath),
++                             base::BindRepeating(&Serve));
++    // Nothing from any server: the page, the theme, stored icons and data:
++    // pictures.
++    using Directive = network::mojom::CSPDirectiveName;
++    source->OverrideContentSecurityPolicy(Directive::DefaultSrc,
++                                          "default-src 'none';");
++    source->OverrideContentSecurityPolicy(
++        Directive::ScriptSrc, "script-src chrome://resources 'self';");
++    source->OverrideContentSecurityPolicy(
++        Directive::StyleSrc,
++        "style-src chrome://resources chrome://theme 'self';");
++    source->OverrideContentSecurityPolicy(Directive::FontSrc,
++                                          "font-src chrome://resources;");
++    source->OverrideContentSecurityPolicy(Directive::ImgSrc,
++                                          "img-src chrome://favicon2 data:;");
++    content::URLDataSource::Add(
++        profile, std::make_unique<FaviconSource>(
++                     profile, chrome::FaviconUrlFormat::kFavicon2));
++    content::URLDataSource::Add(profile,
++                                std::make_unique<ThemeSource>(profile));
++    web_ui->AddMessageHandler(std::make_unique<StartPageHandler>());
++  }
++};
++
++}  // namespace
++
++std::unique_ptr<content::WebUIController> CreateStartPageUI(
++    content::WebUI* web_ui) {
++  return std::make_unique<StartPageUI>(web_ui);
++}
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/start_page_ui.h b/chrome/browser/ui/ignis/start_page_ui.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..55d1680db3bb3dce6e3992a47ce259cfc2207a80
+--- /dev/null
++++ b/chrome/browser/ui/ignis/start_page_ui.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The page that a new tab shows: the person's games, then often visited sites.
++
++#ifndef CHROME_BROWSER_UI_IGNIS_START_PAGE_UI_H_
++#define CHROME_BROWSER_UI_IGNIS_START_PAGE_UI_H_
++
++#include <memory>
++
++namespace content {
++class WebUI;
++class WebUIController;
++}  // namespace content
++
++namespace ignis {
++
++// Served under the host of the new tab page of other search engines, which
++// Ignis shows with every search engine.
++std::unique_ptr<content::WebUIController> CreateStartPageUI(
++    content::WebUI* web_ui);
++
++}  // namespace ignis
++
++#endif  // CHROME_BROWSER_UI_IGNIS_START_PAGE_UI_H_
+diff --git a/chrome/browser/ui/ignis/start_page_unittest.cc b/chrome/browser/ui/ignis/start_page_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d982b039b0e1108654adb442355be30fdccaf87b
+--- /dev/null
++++ b/chrome/browser/ui/ignis/start_page_unittest.cc
+@@ -0,0 +1,150 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <string>
++#include <vector>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/ui/ignis/start_page_games.h"
++#include "components/ignis/lockdown/app_switches.h"
++#include "components/ignis/lockdown/start_filter.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace ignis {
++namespace {
++
++// Two ids of the form of a signed bundle's.
++const char kIdA[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaic";
++const char kIdB[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbaaaic";
++
++StartPageGame Game(const std::string& id, const char* name, double played) {
++  StartPageGame game;
++  game.id = id;
++  game.name = base::UTF8ToUTF16(name);
++  game.last_played = base::Time::FromSecondsSinceUnixEpoch(played);
++  return game;
++}
++
++TEST(IgnisStartPage, CleansAStrangersText) {
++  EXPECT_EQ(CleanStartPageText(u"  Red\tComet\n 2 ", 60), u"Red Comet 2");
++  // Direction marks, overrides, isolates, zero width, byte order mark, bell.
++  EXPECT_EQ(CleanStartPageText(
++                u"\u202Eexe.\u2066emag\u200F\u200B\uFEFF\u0007\u061C", 60),
++            u"exe.emag");
++  EXPECT_EQ(CleanStartPageText(u"<img src=x onerror=a>", 60),
++            u"<img src=x onerror=a>");  // text stays text
++  EXPECT_EQ(CleanStartPageText(u"a\u0301\u0301\u0301\u0301\u0301b", 60),
++            u"a\u0301\u0301b");
++  EXPECT_EQ(CleanStartPageText(std::u16string(1000, u'x'), 8),
++            std::u16string(8, u'x') + u"\u2026");
++  EXPECT_EQ(CleanStartPageText(u"\uAC8C\uC784 \U0001F680", 60),
++            u"\uAC8C\uC784 \U0001F680");
++  EXPECT_EQ(CleanStartPageText(u"\u202E\u200B  \n", 60), u"");
++}
++
++TEST(IgnisStartPage, MostRecentlyPlayedFirstAndOneEntryForAGame) {
++  StartPageGame card = Game(kIdA, "A from a card", 500);
++  card.package = base::FilePath(FILE_PATH_LITERAL("a.swbn"));
++  const auto games = MergeStartPageGames(
++      {card, Game("c", "Never, z", 0), Game(kIdB, "B", 200),
++       Game(kIdA, "A", 100), Game("d", "Never, a", 0)});
++  ASSERT_EQ(games.size(), 4u);
++  // The installed one wins and takes the later time.
++  EXPECT_EQ(games[0].name, u"A");
++  EXPECT_TRUE(games[0].package.empty());
++  EXPECT_EQ(games[0].last_played, card.last_played);
++  EXPECT_EQ(games[1].name, u"B");
++  EXPECT_EQ(games[2].name, u"Never, a");
++  EXPECT_EQ(games[3].name, u"Never, z");
++}
++
++class IgnisStartPageCards : public testing::Test {
++ protected:
++  void SetUp() override {
++    ASSERT_TRUE(dir_.CreateUniqueTempDir());
++    program_ = dir_.GetPath().AppendASCII("ignis.exe");
++    package_ = dir_.GetPath().AppendASCII("game.swbn");
++    ASSERT_TRUE(base::WriteFile(package_, "x"));
++  }
++  base::FilePath Folder(const std::string& id) {
++    const base::FilePath folder = dir_.GetPath().AppendASCII("games").AppendASCII(
++        ProfileFolderName<char>(id));
++    EXPECT_TRUE(base::CreateDirectory(folder));
++    return folder;
++  }
++  StartPageGame Card(const std::string& id) {
++    StartPageGame game = Game(id, "Card", 300);
++    game.package = package_;
++    return game;
++  }
++  std::vector<StartPageGame> Read() {
++    return ReadGameCards(dir_.GetPath().AppendASCII("games"), program_);
++  }
++
++  base::ScopedTempDir dir_;
++  base::FilePath program_;
++  base::FilePath package_;
++};
++
++TEST_F(IgnisStartPageCards, ReadsWhatItWrote) {
++  const std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
++  ASSERT_TRUE(WriteGameCard(Folder(kIdA), Card(kIdA), program_, png));
++  const auto games = Read();
++  ASSERT_EQ(games.size(), 1u);
++  EXPECT_EQ(games[0].id, kIdA);
++  EXPECT_EQ(games[0].package, package_);
++  EXPECT_TRUE(games[0].icon_url.starts_with("data:image/png;base64,"));
++  const base::CommandLine command = StandaloneCommandLine(program_, games[0]);
++  EXPECT_EQ(command.GetProgram(), program_);
++  EXPECT_EQ(command.GetSwitchValuePath(kIgnisAppSwitch), package_);
++  EXPECT_EQ(command.GetSwitchValueASCII(kIgnisAppIdSwitch), kIdA);
++  EXPECT_EQ(command.GetSwitches().size(), 2u);
++}
++
++TEST_F(IgnisStartPageCards, HostileCards) {
++  StartPageGame game = Card(kIdA);
++  game.name = u"\u202E\u200Bevil\nname";
++  game.from = u"\u202Eexample\u200B.org\r\n";
++  ASSERT_TRUE(WriteGameCard(Folder(kIdA), game, program_, {'G', 'I', 'F'}));
++  auto games = Read();
++  ASSERT_EQ(games.size(), 1u);
++  EXPECT_EQ(games[0].name, u"evil name");
++  EXPECT_EQ(games[0].from, u"example.org");
++  EXPECT_EQ(games[0].icon_url, "");  // no PNG, no picture
++
++  // Each of these alone makes the card nothing.
++  const auto refused = [&](const StartPageGame& card,
++                           const base::FilePath& program,
++                           const base::FilePath& folder) {
++    EXPECT_TRUE(WriteGameCard(folder, card, program, {}));
++    EXPECT_TRUE(Read().empty());
++  };
++  // Another program's card (a wrapped build has its own).
++  refused(Card(kIdA), dir_.GetPath().AppendASCII("other.exe"), Folder(kIdA));
++  // In the folder of another game.
++  refused(Card(kIdB), program_, Folder(kIdA));
++  StartPageGame bad = Card(kIdA);
++  bad.id = "../../x";
++  refused(bad, program_, Folder(kIdA));
++  bad = Card(kIdA);
++  bad.package = base::FilePath(FILE_PATH_LITERAL("game.swbn"));  // relative
++  refused(bad, program_, Folder(kIdA));
++  bad = Card(kIdA);
++  bad.package = program_;  // not a package
++  refused(bad, program_, Folder(kIdA));
++  bad = Card(kIdA);
++  bad.package = dir_.GetPath().AppendASCII("gone.swbn");
++  refused(bad, program_, Folder(kIdA));
++  bad = Card(kIdA);
++  bad.name = u"\u200B";
++  refused(bad, program_, Folder(kIdA));
++  ASSERT_TRUE(base::WriteFile(Folder(kIdA).AppendASCII(kGameCardFile),
++                              std::string(64 * 1024, '{')));
++  EXPECT_TRUE(Read().empty());
++}
++
++}  // namespace
++}  // namespace ignis
+diff --git a/chrome/browser/ui/tab_ui_helper.cc b/chrome/browser/ui/tab_ui_helper.cc
+index 4e41901444c8788726ec49dad8a90c0f0e62e463..29447c997052229fed4d9a8fa5c417b0a6442a49 100644
+--- a/chrome/browser/ui/tab_ui_helper.cc
++++ b/chrome/browser/ui/tab_ui_helper.cc
+@@ -16,6 +16,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/process/kill.h"
+ #include "base/task/cancelable_task_tracker.h"
++#include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/favicon/favicon_utils.h"
+@@ -33,6 +34,7 @@
+ #include "chrome/browser/ui/web_applications/web_app_browser_controller.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "chrome/grit/generated_resources.h"
++#include "chrome/grit/theme_resources.h"
+ #include "components/favicon/content/content_favicon_util.h"
+ #include "components/favicon/core/favicon_service.h"
+ #include "components/favicon_base/favicon_types.h"
+@@ -43,6 +45,7 @@
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/url_constants.h"
++#include "ui/base/resource/resource_bundle.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/models/image_model.h"
+ #include "ui/gfx/image/image_skia.h"
+@@ -243,6 +246,14 @@ ui::ImageModel TabUIHelper::GetFavicon() {
+   const favicon::FaviconDriver* const favicon_driver =
+       favicon::ContentFaviconDriver::FromWebContents(web_contents());
+   if (!favicon_driver || !favicon_driver->FaviconIsValid()) {
++#if BUILDFLAG(IGNIS_BRANDING)
++    // A new tab carries our flame from the start, before its page has loaded.
++    if (IsNTP(web_contents()->GetVisibleURL())) {
++      return ui::ImageModel::FromImage(
++          ui::ResourceBundle::GetSharedInstance().GetNativeImageNamed(
++              IDR_NTP_FAVICON));
++    }
++#endif
+     return GetDefaultFavicon();
+   }
+ 
+diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
+index c56b156d64f18081477e74b125b588b836665295..c1494342ace5b3eb70d48f61842bdbc24a7a3cf1 100644
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -605,6 +605,7 @@ source_set("chrome_web_ui_controller_factory") {
+     "//ui/base",
+   ]
+   deps = [
++    "//build:branding_buildflags",
+     "//chrome/browser:buildflags",
+     "//chrome/browser:flags",
+     "//chrome/browser/contextual_tasks:ui",
+diff --git a/chrome/browser/ui/webui/chrome_web_ui_controller_factory.cc b/chrome/browser/ui/webui/chrome_web_ui_controller_factory.cc
+index 07fcf83b08c4d5ceeec59a562d499396c15d7752..4938340fc6bde07666ab82c7861f90c777610ed9 100644
+--- a/chrome/browser/ui/webui/chrome_web_ui_controller_factory.cc
++++ b/chrome/browser/ui/webui/chrome_web_ui_controller_factory.cc
+@@ -16,6 +16,7 @@
+ #include "base/strings/strcat.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "build/android_buildflags.h"
++#include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/about_flags.h"
+ #include "chrome/browser/buildflags.h"
+@@ -446,6 +447,13 @@ ChromeWebUIControllerFactory::GetFaviconResourceBytes(
+     return NewTabPageUI::GetFaviconResourceBytes(scale_factor);
+   }
+ 
++#if BUILDFLAG(IGNIS_BRANDING)
++  // The page of a new tab carries our flame.
++  if (page_url.host() == chrome::kChromeUINewTabPageThirdPartyHost) {
++    return NewTabPageUI::GetFaviconResourceBytes(scale_factor);
++  }
++#endif
++
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+   if (page_url.host() == chrome::kChromeUIWhatsNewHost) {
+     return WhatsNewUI::GetFaviconResourceBytes(scale_factor);
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+index 964590c8eea3d87e2490ccf784cade67acbbfac5..aece655947caa87a63def367f0aacd69221dd822 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+@@ -41,7 +41,9 @@ source_set("impl") {
+     ":mojo_bindings",
+     ":new_tab_page_third_party",
+     "//base",
++    "//build:branding_buildflags",
+     "//chrome/app/theme:theme_resources",
++    "//chrome/browser/ui/ignis:start_page",
+     "//chrome/browser:browser_features",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/resources/new_tab_page_third_party:resources",
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
+index f9f702fda8b4378bd9338178bd38c9a07252d9ae..aff11e007acc28e00ee8172d586254b98063c292 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
+@@ -7,6 +7,7 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_features.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -19,6 +20,7 @@
+ #include "chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h"
+ #include "chrome/browser/ui/webui/page_not_available_for_guest/page_not_available_for_guest_ui.h"
+ #include "chrome/browser/ui/webui/theme_source.h"
++#include "chrome/browser/ui/ignis/start_page_ui.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/url_constants.h"
+ #include "chrome/common/webui_url_constants.h"
+@@ -61,7 +63,12 @@ NewTabPageThirdPartyUIConfig::CreateWebUIController(content::WebUI* web_ui,
+     return std::make_unique<PageNotAvailableForGuestUI>(
+         web_ui, chrome::kChromeUINewTabPageThirdPartyHost);
+   }
++#if BUILDFLAG(IGNIS_BRANDING)
++  // The person's games, then often visited sites.
++  return ignis::CreateStartPageUI(web_ui);
++#else
+   return std::make_unique<NewTabPageThirdPartyUI>(web_ui);
++#endif
+ }
+ 
+ namespace {

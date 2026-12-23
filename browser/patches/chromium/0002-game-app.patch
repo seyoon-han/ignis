@@ -1,0 +1,350 @@
+diff --git a/chrome/browser/devtools/devtools_availability_checker.cc b/chrome/browser/devtools/devtools_availability_checker.cc
+index a90b51d46e..e7e6562543 100644
+--- a/chrome/browser/devtools/devtools_availability_checker.cc
++++ b/chrome/browser/devtools/devtools_availability_checker.cc
+@@ -341,6 +341,11 @@ DevToolsBlockReason GetDevToolsBlockReason(
+ #if !BUILDFLAG(IS_ANDROID)
+ DevToolsBlockReason GetDevToolsBlockReason(Profile* profile,
+                                            const web_app::WebApp* web_app) {
++  // Before every policy, so that an allow list cannot open a game app.
++  if (web_app && web_app->isolation_data() &&
++      !web_app->isolation_data()->location().dev_mode()) {
++    return DevToolsBlockReason::kIgnisGameApp;
++  }
+   if (web_app) {
+     if (std::optional<DevToolsBlockReason> reason =
+             GetUrlPoliciesBlockReason(profile, web_app->start_url())) {
+diff --git a/chrome/browser/devtools/devtools_availability_checker.h b/chrome/browser/devtools/devtools_availability_checker.h
+index 62fc260acb..8364417bcd 100644
+--- a/chrome/browser/devtools/devtools_availability_checker.h
++++ b/chrome/browser/devtools/devtools_availability_checker.h
+@@ -59,7 +59,10 @@ enum class DevToolsBlockReason {
+   // the URLBlocklist policy. Only reported by
+   // DevToolsWindow::GetBlockReasonFor().
+   kDevToolsUrlBlocklisted = 9,
+-  kMaxValue = kDevToolsUrlBlocklisted,
++  // Ignis: the context belongs to an installed signed game app that is not a
++  // developer mode install. No policy value lifts this.
++  kIgnisGameApp = 10,
++  kMaxValue = kIgnisGameApp,
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/dev/enums.xml:DevToolsBlockReason)
+ 
+diff --git a/chrome/browser/devtools/devtools_window.cc b/chrome/browser/devtools/devtools_window.cc
+index 998985a64a..cf1db75702 100644
+--- a/chrome/browser/devtools/devtools_window.cc
++++ b/chrome/browser/devtools/devtools_window.cc
+@@ -205,6 +205,7 @@ bool IsPolicyBlockReason(DevToolsBlockReason reason) {
+       return true;
+     case DevToolsBlockReason::kKioskMode:
+     case DevToolsBlockReason::kCaptivePortalSignin:
++    case DevToolsBlockReason::kIgnisGameApp:
+       return false;
+     case DevToolsBlockReason::kNotBlocked:
+       NOTREACHED();
+diff --git a/chrome/browser/ui/startup/startup_browser_creator.cc b/chrome/browser/ui/startup/startup_browser_creator.cc
+index 3d036df0ca..d1d56fcf53 100644
+--- a/chrome/browser/ui/startup/startup_browser_creator.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator.cc
+@@ -75,6 +75,7 @@
+ #include "chrome/browser/ui/startup/startup_types.h"
+ #include "chrome/browser/ui/startup/web_app_startup_utils.h"
+ #include "chrome/browser/ui/ui_features.h"
++#include "chrome/browser/ui/web_applications/ignis_game_install.h"
+ #include "chrome/browser/ui/web_applications/web_app_ui_manager_impl.h"
+ #include "chrome/browser/web_applications/web_app_ui_manager.h"
+ #include "chrome/browser/web_applications/web_app_utils.h"
+@@ -263,7 +264,8 @@ StartupProfileMode GetStartupProfileMode(
+   // better to err on the side of opening the last profile than to err on the
+   // side of not opening the app directly.
+   if (command_line.HasSwitch(switches::kApp) ||
+-      command_line.HasSwitch(switches::kAppId)) {
++      command_line.HasSwitch(switches::kAppId) ||
++      command_line.HasSwitch(web_app::kIgnisInstallGameSwitch)) {
+     return StartupProfileMode::kBrowserWindow;
+   }
+ 
+@@ -1293,6 +1295,11 @@ bool StartupBrowserCreator::ProcessCmdLineImpl(
+   }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++  if (can_use_profile && web_app::MaybeShowIgnisGameInstaller(
++                             command_line, cur_dir, privacy_safe_profile)) {
++    return true;
++  }
++
+   if (command_line.HasSwitch(extensions::switches::kLoadApps) &&
+       can_use_profile) {
+     if (!ProcessLoadApps(command_line, cur_dir, privacy_safe_profile)) {
+diff --git a/chrome/browser/ui/web_applications/BUILD.gn b/chrome/browser/ui/web_applications/BUILD.gn
+index e30285918d..0503d86a56 100644
+--- a/chrome/browser/ui/web_applications/BUILD.gn
++++ b/chrome/browser/ui/web_applications/BUILD.gn
+@@ -195,6 +195,8 @@ source_set("impl") {
+       "web_app_metrics.cc",
+       "web_app_metrics_factory.cc",
+       "web_app_tabbed_utils.cc",
++      "ignis_game_install.cc",
++      "ignis_game_install.h",
+       "web_app_ui_manager_impl.cc",
+       "web_app_ui_utils.cc",
+       "webui_web_app_navigation_throttle.cc",
+diff --git a/chrome/browser/ui/web_applications/ignis_game_install.cc b/chrome/browser/ui/web_applications/ignis_game_install.cc
+new file mode 100644
+index 0000000000..9797e0110a
+--- /dev/null
++++ b/chrome/browser/ui/web_applications/ignis_game_install.cc
+@@ -0,0 +1,56 @@
++// Copyright 2026 The Ignis Authors
++
++#include "chrome/browser/ui/web_applications/ignis_game_install.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/location.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/web_applications/web_app_dialogs.h"
++#include "chrome/browser/web_applications/web_app_provider.h"
++#include "components/keep_alive_registry/keep_alive_types.h"
++#include "components/keep_alive_registry/scoped_keep_alive.h"
++
++namespace web_app {
++
++bool MaybeShowIgnisGameInstaller(const base::CommandLine& command_line,
++                                 const base::FilePath& cur_dir,
++                                 Profile* profile) {
++  if (!command_line.HasSwitch(kIgnisInstallGameSwitch) || !profile) {
++    return false;
++  }
++  base::FilePath path =
++      command_line.GetSwitchValuePath(kIgnisInstallGameSwitch);
++  WebAppProvider* provider = WebAppProvider::GetForWebApps(profile);
++  if (path.empty() || !provider) {
++    return false;
++  }
++  if (!path.IsAbsolute()) {
++    path = cur_dir.Append(path);
++  }
++  // Keeps the browser alive while only the dialog is open. Released when the
++  // dialog closes; the process then ends unless another window exists.
++  auto keep_alive = std::make_unique<ScopedKeepAlive>(
++      KeepAliveOrigin::ISOLATED_WEB_APP_INSTALL,
++      KeepAliveRestartOption::DISABLED);
++  provider->on_registry_ready().Post(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<Profile> profile, const base::FilePath& path,
++             std::unique_ptr<ScopedKeepAlive> keep_alive) {
++            if (profile) {
++              LaunchIsolatedWebAppInstaller(
++                  profile.get(), path,
++                  base::DoNothingWithBoundArgs(std::move(keep_alive)));
++            }
++          },
++          profile->GetWeakPtr(), path, std::move(keep_alive)));
++  return true;
++}
++
++}  // namespace web_app
+diff --git a/chrome/browser/ui/web_applications/ignis_game_install.h b/chrome/browser/ui/web_applications/ignis_game_install.h
+new file mode 100644
+index 0000000000..a9701d8ed0
+--- /dev/null
++++ b/chrome/browser/ui/web_applications/ignis_game_install.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CHROME_BROWSER_UI_WEB_APPLICATIONS_IGNIS_GAME_INSTALL_H_
++#define CHROME_BROWSER_UI_WEB_APPLICATIONS_IGNIS_GAME_INSTALL_H_
++
++class Profile;
++
++namespace base {
++class CommandLine;
++class FilePath;
++}  // namespace base
++
++namespace web_app {
++
++// `--ignis-install-game=<file>`: show the install dialog for a signed game.
++inline constexpr char kIgnisInstallGameSwitch[] = "ignis-install-game";
++
++// Returns true if the switch was present and the dialog is on its way. The
++// person always confirms in the dialog; the switch alone installs nothing.
++bool MaybeShowIgnisGameInstaller(const base::CommandLine& command_line,
++                                 const base::FilePath& cur_dir,
++                                 Profile* profile);
++
++}  // namespace web_app
++
++#endif  // CHROME_BROWSER_UI_WEB_APPLICATIONS_IGNIS_GAME_INSTALL_H_
+diff --git a/chrome/browser/web_applications/BUILD.gn b/chrome/browser/web_applications/BUILD.gn
+index 27ecd56699..e3a7167287 100644
+--- a/chrome/browser/web_applications/BUILD.gn
++++ b/chrome/browser/web_applications/BUILD.gn
+@@ -136,6 +136,8 @@ source_set("web_applications") {
+     "isolated_web_apps/install/isolated_web_app_dev_install_manager.h",
+     "isolated_web_apps/isolated_web_app_metrics_helper.cc",
+     "isolated_web_apps/isolated_web_app_metrics_helper.h",
++    "isolated_web_apps/ignis_app_trust.cc",
++    "isolated_web_apps/ignis_app_trust.h",
+     "isolated_web_apps/isolated_web_app_trust_checker.cc",
+     "isolated_web_apps/isolated_web_app_trust_checker.h",
+     "isolated_web_apps/isolated_web_app_user_installed_manager.cc",
+diff --git a/chrome/browser/web_applications/isolated_web_apps/commands/check_isolated_web_app_bundle_user_installability_command.cc b/chrome/browser/web_applications/isolated_web_apps/commands/check_isolated_web_app_bundle_user_installability_command.cc
+index dab6f253a1..6b08a01dba 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/commands/check_isolated_web_app_bundle_user_installability_command.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/commands/check_isolated_web_app_bundle_user_installability_command.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/notreached.h"
+ #include "base/strings/strcat.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/web_applications/commands/web_app_command.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_features.h"
+@@ -54,8 +55,7 @@ void CheckIsolatedWebAppBundleUserInstallabilityCommand::StartWithLock(
+     return;
+   }
+ 
+-  if (!IwaRuntimeDataProvider::GetInstance().GetUserInstallAllowlistData(
+-          bundle_id.id())) {
++  if (!IsIgnisUserInstallAllowed(bundle_id)) {
+     ReportResult(IsolatedInstallabilityCheckResult::kNotOnUserInstallAllowlist,
+                  std::nullopt);
+     return;
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.cc b/chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.cc
+new file mode 100644
+index 0000000000..319ddef3df
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.cc
+@@ -0,0 +1,15 @@
++// Copyright 2026 The Ignis Authors
++
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.h"
++
++#include "components/web_package/signed_web_bundles/signed_web_bundle_id.h"
++
++namespace web_app {
++
++bool IsIgnisUserInstallAllowed(
++    const web_package::SignedWebBundleId& web_bundle_id) {
++  // Proxy-mode ids carry no key; they belong to developer mode.
++  return !web_bundle_id.is_for_proxy_mode();
++}
++
++}  // namespace web_app
+diff --git a/chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.h b/chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.h
+new file mode 100644
+index 0000000000..a34d59b929
+--- /dev/null
++++ b/chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CHROME_BROWSER_WEB_APPLICATIONS_ISOLATED_WEB_APPS_IGNIS_APP_TRUST_H_
++#define CHROME_BROWSER_WEB_APPLICATIONS_ISOLATED_WEB_APPS_IGNIS_APP_TRUST_H_
++
++namespace web_package {
++class SignedWebBundleId;
++}
++
++namespace web_app {
++
++// True if a person may install this signed app through the install dialog.
++// Any publisher key is accepted: the app's identity is that key, the signature
++// is checked before this answer is used, and the block list is checked by the
++// callers. Apps get no permission beyond a normal web page's from this.
++bool IsIgnisUserInstallAllowed(
++    const web_package::SignedWebBundleId& web_bundle_id);
++
++}  // namespace web_app
++
++#endif  // CHROME_BROWSER_WEB_APPLICATIONS_ISOLATED_WEB_APPS_IGNIS_APP_TRUST_H_
+diff --git a/chrome/browser/web_applications/isolated_web_apps/isolated_web_app_trust_checker.cc b/chrome/browser/web_applications/isolated_web_apps/isolated_web_app_trust_checker.cc
+index 3b43edfbba..a75ad1ca03 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/isolated_web_app_trust_checker.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/isolated_web_app_trust_checker.cc
+@@ -14,6 +14,7 @@
+ #include "base/notreached.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/types/expected_macros.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/install/non_installed_bundle_inspection_context.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_features.h"
+@@ -107,8 +108,7 @@ base::expected<void, std::string> IsTrustedForIwaPolicy(
+ 
+ base::expected<void, std::string> IsTrustedForUserInstall(
+     const web_package::SignedWebBundleId& web_bundle_id) {
+-  if (!IwaRuntimeDataProvider::GetInstance().GetUserInstallAllowlistData(
+-          web_bundle_id.id())) {
++  if (!IsIgnisUserInstallAllowed(web_bundle_id)) {
+     return base::unexpected(
+         "IWA with WebAppManagement::Type::kIwaUserInstalled must be on the "
+         "user "
+diff --git a/chrome/browser/web_applications/isolated_web_apps/isolated_web_app_user_installed_manager.cc b/chrome/browser/web_applications/isolated_web_apps/isolated_web_app_user_installed_manager.cc
+index 70ae39466b..4834d69756 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/isolated_web_app_user_installed_manager.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/isolated_web_app_user_installed_manager.cc
+@@ -7,6 +7,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/types/expected.h"
++#include "chrome/browser/web_applications/isolated_web_apps/ignis_app_trust.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/install/isolated_web_app_install_source.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
+@@ -47,8 +48,7 @@ void IsolatedWebAppUserInstalledManager::Install(
+     const std::optional<IwaVersion>& expected_version,
+     InstallIsolatedWebAppCallback callback) {
+   // That would be caught later anyway. This check just saves resources.
+-  if (!IwaRuntimeDataProvider::GetInstance().GetUserInstallAllowlistData(
+-          url_info.web_bundle_id().id())) {
++  if (!IsIgnisUserInstallAllowed(url_info.web_bundle_id())) {
+     std::move(callback).Run(base::unexpected(InstallIsolatedWebAppCommandError{
+         "IWA with WebAppManagement::Type::kIwaUserInstalled must be on the "
+         "user install allowlist."}));
+diff --git a/chrome/common/chrome_features.cc b/chrome/common/chrome_features.cc
+index cae451ce50..e40a4d9688 100644
+--- a/chrome/common/chrome_features.cc
++++ b/chrome/common/chrome_features.cc
+@@ -1345,7 +1345,7 @@ BASE_FEATURE(kIsolatedWebAppFastUpdateCheck, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ // Enables users on unmanaged devices to install Isolated Web Apps.
+ BASE_FEATURE(kIsolatedWebAppUnmanagedInstall,
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+              base::FEATURE_ENABLED_BY_DEFAULT
+ #else
+              base::FEATURE_DISABLED_BY_DEFAULT
+diff --git a/content/public/common/content_features.cc b/content/public/common/content_features.cc
+index 12c055af6d..d52e5f1be7 100644
+--- a/content/public/common/content_features.cc
++++ b/content/public/common/content_features.cc
+@@ -671,7 +671,7 @@ BASE_FEATURE(kIsolatesPriorityBestEffortWhenHidden,
+ // check kEnableIsolatedWebAppsInRenderer command line flag in the renderer
+ // process.
+ BASE_FEATURE(kIsolatedWebApps,
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ #else
+              base::FEATURE_DISABLED_BY_DEFAULT);
+diff --git a/tools/metrics/histograms/metadata/dev/enums.xml b/tools/metrics/histograms/metadata/dev/enums.xml
+index 0f184aa627..27bda5ec5d 100644
+--- a/tools/metrics/histograms/metadata/dev/enums.xml
++++ b/tools/metrics/histograms/metadata/dev/enums.xml
+@@ -1031,6 +1031,7 @@ Called by update_protocol_commands_enum.py.-->
+   <int value="7" label="ChromeOS captive portal sign-in window"/>
+   <int value="8" label="Kiosk mode (DevTools UI unavailable)"/>
+   <int value="9" label="chrome://devtools blocked by URLBlocklist"/>
++  <int value="10" label="Installed Ignis game app"/>
+ </enum>
+ 
+ <!-- LINT.ThenChange(//chrome/browser/devtools/devtools_availability_checker.h:DevToolsBlockReason) -->

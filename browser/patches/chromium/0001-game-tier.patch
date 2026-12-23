@@ -1,0 +1,438 @@
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 0666c02290..79d304eaf2 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -1123,6 +1123,8 @@ source_set("browser") {
+     "hid/hid_service.cc",
+     "hid/hid_service.h",
+     "host_zoom_level_context.cc",
++    "ignis/game_tier.cc",
++    "ignis/game_tier.h",
+     "host_zoom_level_context.h",
+     "host_zoom_map_impl.cc",
+     "host_zoom_map_impl.h",
+diff --git a/content/browser/gpu/gpu_process_host.cc b/content/browser/gpu/gpu_process_host.cc
+index b40f374b35..6ad96d3c5b 100644
+--- a/content/browser/gpu/gpu_process_host.cc
++++ b/content/browser/gpu/gpu_process_host.cc
+@@ -48,6 +48,7 @@
+ #include "content/browser/gpu/gpu_data_manager_impl.h"
+ #include "content/browser/gpu/gpu_disk_cache_factory.h"
+ #include "content/browser/gpu/gpu_main_thread_factory.h"
++#include "content/browser/ignis/game_tier.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/sandboxed_process_launcher_delegate.h"
+ #include "content/browser/service_worker/service_worker_host.h"
+@@ -1136,7 +1137,8 @@ std::string GpuProcessHost::GetIsolationKey(
+ 
+     auto isolation_key =
+         frame_host->GetNetworkIsolationKey().ToCacheKeyString();
+-    return isolation_key ? *isolation_key : "";
++    return ignis::TagIsolationKey(isolation_key ? *isolation_key : "",
++                                  frame_host->GetLastCommittedOrigin());
+   } else if (token.Is<blink::DedicatedWorkerToken>()) {
+     // Return an empty isolation key if the process host or the worker host is
+     // gone. This may happen if the worker is destroyed (or being destroyed) in
+@@ -1159,7 +1161,9 @@ std::string GpuProcessHost::GetIsolationKey(
+ 
+     auto isolation_key =
+         dedicated_worker_host->GetNetworkIsolationKey().ToCacheKeyString();
+-    return isolation_key ? *isolation_key : "";
++    return ignis::TagIsolationKey(
++        isolation_key ? *isolation_key : "",
++        dedicated_worker_host->GetWorkerStorageKey().origin());
+   } else if (token.Is<blink::SharedWorkerToken>()) {
+     // Return an empty isolation key if the process host or the worker host is
+     // gone. This may happen if the worker is destroyed (or being destroyed) in
+diff --git a/content/browser/ignis/game_tier.cc b/content/browser/ignis/game_tier.cc
+new file mode 100644
+index 0000000000..976abd3498
+--- /dev/null
++++ b/content/browser/ignis/game_tier.cc
+@@ -0,0 +1,66 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/game_tier.h"
++
++#include <utility>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_split.h"
++#include "gpu/config/ignis_game_tier.h"
++#include "services/network/public/cpp/is_potentially_trustworthy.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace content::ignis {
++
++namespace {
++
++// Same value as webapps::kIsolatedAppScheme, which content/ cannot include.
++constexpr char kIsolatedAppScheme[] = "isolated-app";
++
++std::vector<url::Origin> ParseGameOrigins() {
++  std::vector<url::Origin> origins;
++  const std::string list =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          kGameOriginsSwitch);
++  for (const std::string& item : base::SplitString(
++           list, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    url::Origin origin = url::Origin::Create(GURL(item));
++    // WebGPU needs a secure context, so an insecure entry is a mistake.
++    if (!origin.opaque() && network::IsOriginPotentiallyTrustworthy(origin)) {
++      origins.push_back(std::move(origin));
++    }
++  }
++  return origins;
++}
++
++}  // namespace
++
++bool IsGameOrigin(const url::Origin& origin) {
++  if (origin.opaque()) {
++    return false;
++  }
++  if (origin.scheme() == kIsolatedAppScheme) {
++    return true;
++  }
++  static const base::NoDestructor<std::vector<url::Origin>> listed(
++      ParseGameOrigins());
++  for (const url::Origin& game : *listed) {
++    if (origin.IsSameOriginWith(game)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++std::string TagIsolationKey(std::string key, const url::Origin& origin) {
++  if (key.empty() || !IsGameOrigin(origin)) {
++    return key;
++  }
++  return base::StrCat({gpu::kIgnisGameTierKeyPrefix, key});
++}
++
++}  // namespace content::ignis
+diff --git a/content/browser/ignis/game_tier.h b/content/browser/ignis/game_tier.h
+new file mode 100644
+index 0000000000..9bff71528f
+--- /dev/null
++++ b/content/browser/ignis/game_tier.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CONTENT_BROWSER_IGNIS_GAME_TIER_H_
++#define CONTENT_BROWSER_IGNIS_GAME_TIER_H_
++
++#include <string>
++
++namespace url {
++class Origin;
++}
++
++namespace content::ignis {
++
++// Comma separated list of origins that get the game tier (development).
++inline constexpr char kGameOriginsSwitch[] = "ignis-game-origins";
++
++// The single policy for the game graphics tier: signed isolated apps, and
++// origins listed on the command line.
++bool IsGameOrigin(const url::Origin& origin);
++
++// Marks a WebGPU isolation key when `origin` has the game tier. Empty keys
++// (opaque origins, frames already gone) stay empty.
++std::string TagIsolationKey(std::string key, const url::Origin& origin);
++
++}  // namespace content::ignis
++
++#endif  // CONTENT_BROWSER_IGNIS_GAME_TIER_H_
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+index d3bfe06433..4945358abb 100644
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -62,6 +62,7 @@
+ #include "content/browser/devtools/network_service_devtools_observer.h"
+ #include "content/browser/download/download_manager_impl.h"
+ #include "content/browser/fenced_frame/fenced_frame_url_mapping.h"
++#include "content/browser/ignis/game_tier.h"
+ #include "content/browser/loader/browser_initiated_resource_request.h"
+ #include "content/browser/loader/cached_navigation_url_loader.h"
+ #include "content/browser/loader/navigation_early_hints_manager.h"
+@@ -10456,6 +10457,15 @@ void NavigationRequest::ReadyToCommitNavigation(bool is_error) {
+   }
+ #endif
+ 
++  // Ignis: show the experimental WebGPU names to game tier pages. This only
++  // makes them visible; the GPU process grants them by the isolation key.
++  if (origin_to_commit && ignis::IsGameOrigin(*origin_to_commit)) {
++    GetMutableRuntimeFeatureStateContext()
++        .SetWebGPUExperimentalFeaturesEnabled(true);
++    GetMutableRuntimeFeatureStateContext()
++        .SetWebGPUExperimentalResourceTableEnabled(true);
++  }
++
+   // View-source URLs can't be prerendered or loaded in a fenced frame.
+   if (IsInPrimaryMainFrame()) {
+     NavigationEntry* entry = GetNavigationEntry();
+diff --git a/gpu/command_buffer/service/webgpu_decoder_impl.cc b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+index 6d94a4f2e4..2c01a9dcd9 100644
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -53,6 +53,7 @@
+ #include "gpu/config/gpu_feature_info.h"
+ #include "gpu/config/gpu_finch_features.h"
+ #include "gpu/config/gpu_preferences.h"
++#include "gpu/config/ignis_game_tier.h"
+ #include "gpu/config/webgpu_blocklist_impl.h"
+ #include "gpu/webgpu/callback.h"
+ #include "third_party/blink/public/common/tokens/tokens.h"
+@@ -458,6 +459,9 @@ class WebGPUDecoderImpl final : public WebGPUDecoder {
+   // differentiate between an empty isolation key, and an unset one.
+   std::optional<std::string> isolation_key_;
+ 
++  // Ignis: the browser process marked this page's key as game tier.
++  bool game_tier_ = false;
++
+   std::unique_ptr<DawnWireServer> wire_server_;
+   std::unique_ptr<DawnServiceSerializer> wire_serializer_;
+ 
+@@ -1295,6 +1299,7 @@ bool WebGPUDecoderImpl::IsFeatureExposed(wgpu::FeatureName feature) const {
+     case wgpu::FeatureName::ChromiumExperimentalTimestampQueryInsidePasses:
+     case wgpu::FeatureName::ChromiumExperimentalSamplingResourceTable:
+     case wgpu::FeatureName::MultiDrawIndirect:
++      return game_tier_ || safety_level() == webgpu::SafetyLevel::kUnsafe;
+     case wgpu::FeatureName::SharedBufferMemoryD3D12Resource:
+     case wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix:
+       return safety_level() == webgpu::SafetyLevel::kUnsafe;
+@@ -1359,6 +1364,32 @@ WGPUFuture WebGPUDecoderImpl::RequestAdapterImpl(
+     options = &default_options;
+   }
+ 
++  // The adapter's toggles depend on who is asking, so wait until the browser
++  // process has answered. RequestDevice needs the isolation key as well.
++  if (!isolation_key_) {
++    DCHECK_NE(isolation_key_provider_, nullptr);
++    WGPURequestAdapterOptions deferred_options = *options;
++    deferred_options.nextInChain = nullptr;
++    deferred_request_adapter_callbacks_.emplace_back(base::BindOnce(
++        [](WebGPUDecoderImpl* self, WGPURequestAdapterOptions options,
++           CallbackInfo callback_info, bool run) {
++          // Set parent_decoder so that the callback can call into webgpu procs.
++          const auto resetter = ScopedParentDecoder(self);
++          if (run) {
++            self->RequestAdapterImpl(nullptr, &options, callback_info);
++          } else {
++            callback_info.callback(
++                WGPURequestAdapterStatus_CallbackCancelled, nullptr,
++                MakeStringView("Deferred request adapter callback cancelled."),
++                callback_info.userdata1, callback_info.userdata2);
++          }
++        },
++        // Note that it is ok to bind the decoder as unretained in this case
++        // because the decoder's dtor explicitly resolves all these callbacks.
++        base::Unretained(this), deferred_options, callback_info));
++    return {};
++  }
++
+   bool force_fallback_adapter = force_fallback_adapter_;
+   if (use_webgpu_adapter_ == WebGPUAdapterName::kSwiftShader) {
+     force_fallback_adapter = true;
+@@ -1387,37 +1418,9 @@ WGPUFuture WebGPUDecoderImpl::RequestAdapterImpl(
+     return {};
+   }
+ 
+-  if (isolation_key_) {
+-    callback_info.callback(WGPURequestAdapterStatus_Success,
+-                           adapter.MoveToCHandle(), MakeStringView(),
+-                           callback_info.userdata1, callback_info.userdata2);
+-  } else {
+-    // We can't RequestDevice until we have an isolation key. Defer the
+-    // RequestAdapter callback until we do. (This is simpler than deferring
+-    // RequestDevice.)
+-    DCHECK_NE(isolation_key_provider_, nullptr);
+-    deferred_request_adapter_callbacks_.emplace_back(base::BindOnce(
+-        [](WebGPUDecoderImpl* self, wgpu::Adapter adapter,
+-           CallbackInfo callback_info, bool run) {
+-          // Set parent_decoder so that the callback can call into webgpu procs.
+-          const auto resetter = ScopedParentDecoder(self);
+-          if (run) {
+-            callback_info.callback(WGPURequestAdapterStatus_Success,
+-                                   adapter.MoveToCHandle(), MakeStringView(),
+-                                   callback_info.userdata1,
+-                                   callback_info.userdata2);
+-          } else {
+-            callback_info.callback(
+-                WGPURequestAdapterStatus_CallbackCancelled, nullptr,
+-                MakeStringView("Deferred request adapter callback cancelled."),
+-                callback_info.userdata1, callback_info.userdata2);
+-          }
+-        },
+-        // Note that it is ok to bind the decoder as unretained in this case
+-        // because the decoder's dtor explicitly resolves all these callbacks.
+-        base::Unretained(this), adapter, callback_info));
+-    return {};
+-  }
++  callback_info.callback(WGPURequestAdapterStatus_Success,
++                         adapter.MoveToCHandle(), MakeStringView(),
++                         callback_info.userdata1, callback_info.userdata2);
+   return {};
+ }
+ 
+@@ -1741,6 +1744,11 @@ wgpu::Adapter WebGPUDecoderImpl::CreatePreferredAdapter(
+   for (const std::string& toggles : require_disabled_toggles_) {
+     require_adapter_disabled_toggles.push_back(toggles.c_str());
+   }
++  // Dawn guards experimental features with this toggle. What a page really
++  // gets is still limited by IsFeatureExposed().
++  if (game_tier_) {
++    require_adapter_enabled_toggles.push_back("allow_unsafe_apis");
++  }
+   dawn_adapter_toggles.enabledToggles = require_adapter_enabled_toggles.data();
+   dawn_adapter_toggles.enabledToggleCount =
+       require_adapter_enabled_toggles.size();
+@@ -2580,6 +2588,7 @@ bool WebGPUDecoderImpl::ClearSharedImageWithSkia(const Mailbox& mailbox) {
+ void WebGPUDecoderImpl::OnGetIsolationKey(const std::string& isolation_key) {
+   DCHECK(!isolation_key_.has_value());
+   isolation_key_ = isolation_key;
++  game_tier_ = isolation_key.starts_with(kIgnisGameTierKeyPrefix);
+ 
+   for (auto& callback : deferred_request_adapter_callbacks_) {
+     std::move(callback).Run(true);
+diff --git a/gpu/config/BUILD.gn b/gpu/config/BUILD.gn
+index d780ec1a7a..65368ccf80 100644
+--- a/gpu/config/BUILD.gn
++++ b/gpu/config/BUILD.gn
+@@ -110,6 +110,7 @@ component("config") {
+     "gpu_preferences.h",
+     "gpu_switches.cc",
+     "gpu_switches.h",
++    "ignis_game_tier.h",
+     "gpu_test_config.cc",
+     "gpu_test_config.h",
+     "gpu_test_expectations_parser.cc",
+diff --git a/gpu/config/ignis_game_tier.h b/gpu/config/ignis_game_tier.h
+new file mode 100644
+index 0000000000..e1a3151132
+--- /dev/null
++++ b/gpu/config/ignis_game_tier.h
+@@ -0,0 +1,17 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef GPU_CONFIG_IGNIS_GAME_TIER_H_
++#define GPU_CONFIG_IGNIS_GAME_TIER_H_
++
++#include <string_view>
++
++namespace gpu {
++
++// Prefix the browser process puts on a WebGPU isolation key to say "this page
++// may use the game graphics tier". A page cannot forge it: keys are made only
++// in the browser process and otherwise start with a site such as "https://".
++inline constexpr std::string_view kIgnisGameTierKeyPrefix = "ignis-game|";
++
++}  // namespace gpu
++
++#endif  // GPU_CONFIG_IGNIS_GAME_TIER_H_
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker.cc b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+index 93b6fbf7a8..e7ecef61da 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+@@ -584,6 +584,9 @@ DedicatedWorker::CreateGlobalScopeCreationParams(
+       origin_ ? origin_->IsolatedCopy() : nullptr,
+       std::move(coep_reporting_observer), std::move(dip_reporting_observer));
+   params->dedicated_worker_start_time = start_time_;
++  params->ignis_game_tier_in_parent =
++      execution_context->GetRuntimeFeatureStateOverrideContext()
++          ->IsWebGPUExperimentalFeaturesForceEnabled();
+ 
+   // Store the creator's document policy for inheritance by local-scheme
+   // workers.
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
+index 229d1470ea..9cf8159e9a 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
+@@ -132,6 +132,8 @@ DedicatedWorkerGlobalScope::ParseCreationParams(
+       creation_params->parent_is_isolated_context;
+   parsed_creation_params.direct_sockets_force_enabled_in_parent =
+       creation_params->direct_sockets_force_enabled_in_parent;
++  parsed_creation_params.ignis_game_tier_in_parent =
++      creation_params->ignis_game_tier_in_parent;
+   parsed_creation_params.creator_document_policy =
+       std::move(creation_params->creator_document_policy);
+   parsed_creation_params.dedicated_worker_script_initiator_url =
+@@ -206,6 +208,12 @@ DedicatedWorkerGlobalScope::DedicatedWorkerGlobalScope(
+   if (parsed_creation_params.direct_sockets_force_enabled_in_parent) {
+     GetRuntimeFeatureStateOverrideContext()->SetDirectSocketsForceEnabled();
+   }
++  if (parsed_creation_params.ignis_game_tier_in_parent) {
++    GetRuntimeFeatureStateOverrideContext()
++        ->SetWebGPUExperimentalFeaturesForceEnabled();
++    GetRuntimeFeatureStateOverrideContext()
++        ->SetWebGPUExperimentalResourceTableForceEnabled();
++  }
+ 
+   // Dedicated workers don't need to pause after script fetch.
+   ReadyToRunWorkerScript();
+@@ -299,6 +307,14 @@ void DedicatedWorkerGlobalScope::Initialize(
+     // TODO(mkwst): This needs a spec.
+     is_isolated_context_ = false;
+     GetRuntimeFeatureStateOverrideContext()->SetDirectSocketsForceDisabled();
++    // Only take back what the parent handed down, not a switch for everybody.
++    if (GetRuntimeFeatureStateOverrideContext()
++            ->IsWebGPUExperimentalFeaturesForceEnabled()) {
++      GetRuntimeFeatureStateOverrideContext()
++          ->SetWebGPUExperimentalFeaturesForceDisabled();
++      GetRuntimeFeatureStateOverrideContext()
++          ->SetWebGPUExperimentalResourceTableForceDisabled();
++    }
+   }
+ 
+   // Clear inherited Storage Access API status when the worker has an opaque
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h
+index 037432147a..68c085e3c5 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h
+@@ -205,6 +205,7 @@ class CORE_EXPORT DedicatedWorkerGlobalScope final : public WorkerGlobalScope {
+     DocumentPolicy::DocumentPolicyBundle creator_document_policy;
+     bool parent_is_isolated_context = false;
+     bool direct_sockets_force_enabled_in_parent = false;
++    bool ignis_game_tier_in_parent = false;
+     KURL dedicated_worker_script_initiator_url;
+   };
+ 
+diff --git a/third_party/blink/renderer/core/workers/global_scope_creation_params.h b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
+index 676e95ed3f..1b63ce2f34 100644
+--- a/third_party/blink/renderer/core/workers/global_scope_creation_params.h
++++ b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
+@@ -266,6 +266,9 @@ struct CORE_EXPORT GlobalScopeCreationParams final {
+   // i.e. when DedicatedWorkerStart() was called.
+   std::optional<base::TimeTicks> dedicated_worker_start_time;
+ 
++  // Ignis: the creator is a game tier page (experimental WebGPU names).
++  bool ignis_game_tier_in_parent = false;
++
+   // Initiator URL for the dedicated worker script's ResourceTiming entry.
+   // Shared and service worker scripts have no ResourceTiming entry.
+   KURL dedicated_worker_script_initiator_url;
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 1ecb4016cb..56228f254f 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -7802,12 +7802,14 @@
+       // eventually land in the WebGPU spec.
+       name: "WebGPUExperimentalFeatures",
+       status: "experimental",
++      browser_process_read_write_access: true,
+       public: true,
+     },
+     {
+       // Enables "chromium-experimental-sampling-resource-table".
+       name: "WebGPUExperimentalResourceTable",
+       status: "experimental",
++      browser_process_read_write_access: true,
+       implied_by: ["WebGPUExperimentalFeatures"],
+       public: true,
+     },

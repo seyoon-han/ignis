@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>running</title><body></body>
+<script src="common.js"></script>
+<script src="absent.js"></script><script src="shader-math.js"></script>
+<script>runPage('absent', async (r) => {
+  await testAbsent(navigator.gpu, r); await testShaderMath(navigator.gpu, r, false);
+  const w = await new Promise((ok, no) => { const w = new Worker('absent-worker.js'); w.onmessage = (e) => ok(e.data); w.onerror = (e) => no(new Error('worker: ' + e.message)); });
+  r.checks.push(...w.checks); if (w.status !== 'pass') throw new Error('worker: ' + (w.reason || w.failed));
+});</script>

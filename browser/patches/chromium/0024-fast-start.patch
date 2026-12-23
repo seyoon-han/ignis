@@ -1,0 +1,2221 @@
+Ignis 0024: fast start for game starts, behind features::kIgnisFastStart (gpu/config/gpu_finch_features.h).
+Goes on top of the series up to 0023. Needs Dawn's 0019 first: AskUpscaleSupport.
+
+Only game starts change; the normal browser (no --app, no sealed runtime) runs the same code as before, except for 8 to 10.
+1. Sealed game (--ignis-app), usual start: the installed copy is checked with web_app::CheckTrustAndSignatures (trust list,
+   app id, signatures: the same first step SignedWebBundleMetadata::Create runs) and its integrity block compared with the
+   stored one, as before. Dropped: loading the copy into a hidden page in a renderer of its own for a manifest and icons
+   this start never used (PrepareInstallInfoJob). Content is still checked per read against the signed block table.
+2. --app start: a spare renderer is started right after the profile exists, so the renderer launch overlaps the window.
+   A sealed game cannot use a spare (isolated apps have their own storage partition), so it does not ask for one.
+3. Sealed game: its own profile keeps 256 MB of translated shaders (Dawn blob cache) instead of 6 MB, in the browser's
+   disk cache and the GPU process' memory cache (both call GetDefaultGpuDiskCacheSize; children carry --ignis-sealed).
+   --gpu-disk-cache-size-kb still wins.
+Windows only:
+4. The graphics driver starts on a second thread of the GPU process while the first one loads chrome.dll
+   (chrome/app/ignis_driver_warmup_win.*). The main thread waits for it before the sandbox closes.
+5. Sealed game: what NVIDIA's upscalers can do on this card is asked early, on a second thread, and a full yes is kept in
+   the game's data folder ("Ignis Upscaler Answer": cards, drivers, sizes and dates of the libraries). The library computes
+   for 0.6 s to answer, before the first requestAdapter() can end. The graphics process may not write files, so the text
+   goes to the browser process (GPUInfo::ignis_upscale_question), which writes it (at most 1024 ASCII characters, fixed
+   name). NVIDIA's library still checks card, driver and signatures when a game makes an upscaler; after a no the built-in
+   one takes over (gpu/config/ignis_fast_start_win.*).
+6. chrome.dll is read ahead on a second thread, and nobody waits for the crash handler's start (a crash does).
+7. The ten shaders of the window's own first picture are made early, three at a time, and without FXC's optimisation
+   (gpu/command_buffer/service/ignis_start_shaders.*; the table is checked against Skia's labels and has to be made again
+   when Skia changes).
+8. Every page: a burst of createRenderPipelineAsync uses at most half of the processors for its first 500 ms, so that the
+   game's pictures go on (BurstLimiter in gpu/command_buffer/service/dawn_platform.cc).
+9. Every page: the process that fills the kernel store (0018: no pages, no sandbox, once in a
+   session) asks NVIDIA's library for all cards and keeps a full yes beside the store ("<store>.answer"). Each graphics
+   process reads it before its sandbox closes, so the first requestAdapter() waits for nothing. No process with pages
+   writes it. As long as it is not known, the first requestAdapter() asks as before, and sealed games have 5.
+Every platform:
+10. Origins with the game tier have a shader cache of their own (GpuDiskCacheType::kIgnisGameWebGPU, folder
+   IgnisGameShaderCache, 256 MB on the disk and in memory). The browser process decides with its mark on the WebGPU
+   isolation key. All other pages share the usual 6 MB, and a profile without games has no such folder.
+Windows, when the process of 9 starts (content/browser/ignis/upscaler_kernels.*; as in Chromium 120 s after the browser):
+11. At once when a game gets installed: as soon as its package was found good, in the install window and in the install
+   command (GpuDataManager::PrepareIgnisUpscalers()). Only with an NVIDIA GPU, and not in a stand-alone game, which
+   installs itself in its first start.
+
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+index 326bdab3a3bdb466802a3e016166e6526f451b2e..5a9c3dae8c5f340930f8071631e8405e4c51b1d1 100644
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -199,6 +199,8 @@ if (!is_android && !is_mac) {
+         "app/chrome_exe_main_win.cc",
+         "app/delay_load_failure_hook_win.cc",
+         "app/delay_load_failure_hook_win.h",
++        "app/ignis_driver_warmup_win.cc",
++        "app/ignis_driver_warmup_win.h",
+         "app/llvm_profile_util.cc",
+         "app/llvm_profile_util.h",
+         "app/main_dll_loader_win.cc",
+@@ -235,6 +237,7 @@ if (!is_android && !is_mac) {
+         "//components/version_info:channel",
+         "//content:sandbox_helper_win",
+         "//content/public/common:static_switches",
++        "//gpu/config:ignis_start_adapter",
+         "//sandbox",
+         "//sandbox/policy",
+         "//sandbox/policy/mojom",
+diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.cc
+index b56a574d8bc99cc3e52ae15f47b5a803c4d495ff..fab41f1403fc51579cf7901e39820b9058086fe4 100644
+--- a/chrome/app/chrome_exe_main_win.cc
++++ b/chrome/app/chrome_exe_main_win.cc
+@@ -38,6 +38,7 @@
+ #include "base/win/windows_version.h"
+ #include "build/build_config.h"
+ #include "chrome/app/delay_load_failure_hook_win.h"
++#include "chrome/app/ignis_driver_warmup_win.h"
+ #include "chrome/app/exit_code_watcher_win.h"
+ #include "chrome/app/main_dll_loader_win.h"
+ #include "chrome/browser/policy/policy_path_parser.h"
+@@ -287,6 +288,8 @@ int main() {
+   const std::string process_type =
+       command_line->GetSwitchValueASCII(switches::kProcessType);
+ 
++  ignis::MaybeStartDriverWarmup(*command_line);
++
+ #if !defined(COMPONENT_BUILD) && DCHECK_IS_ON()
+   // In non-component mode, chrome.exe contains its own base::FeatureList
+   // instance pointer, which remains nullptr. Attempts to access feature state
+diff --git a/chrome/app/ignis_driver_warmup_win.cc b/chrome/app/ignis_driver_warmup_win.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..99b8ef6a2a21405b5d8e2c1d4d95be5e7f488887
+--- /dev/null
++++ b/chrome/app/ignis_driver_warmup_win.cc
+@@ -0,0 +1,102 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/app/ignis_driver_warmup_win.h"
++
++#include <windows.h>
++
++#include <d3d12.h>
++#include <wrl/client.h>
++
++#include <string>
++#include <utility>
++
++#include "base/command_line.h"
++#include "components/ignis/lockdown/app_switches.h"
++#include "content/public/common/content_switches.h"
++#include "gpu/config/ignis_start_adapter_win.h"
++
++namespace ignis {
++
++namespace {
++
++// The browser process gives this to the GPU process of an --app window
++// (chrome_content_browser_client.cc). That of a stand-alone game has
++// --ignis-sealed anyway.
++constexpr char kGameStartSwitch[] = "ignis-game-start";
++// switches::kUseANGLE, switches::kGpuRecentCrashCount, and the name of the
++// driver workaround that patch 0009 sets. chrome.exe does not link their files.
++constexpr char kUseAngleSwitch[] = "use-angle";
++constexpr char kCrashCountSwitch[] = "gpu-recent-crash-count";
++constexpr char kStrongGpuSwitch[] = "force_high_performance_gpu";
++
++HANDLE g_thread = nullptr;
++// Written by the second thread, read after its end.
++ID3D12Device* g_device = nullptr;
++bool g_strong = false;
++
++DWORD WINAPI Warmup(void* token) {
++  if (token) {
++    // This thread has the narrow token of the process otherwise, and the
++    // driver would start with other rights than it has on the main thread.
++    const bool has_token = ::SetThreadToken(nullptr, token);
++    ::CloseHandle(token);
++    if (!has_token) {
++      return 0;
++    }
++  }
++  Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter =
++      gpu::GetIgnisStartAdapter(g_strong);
++  HMODULE d3d12 =
++      ::LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++  auto create_device = reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(
++      d3d12 ? ::GetProcAddress(d3d12, "D3D12CreateDevice") : nullptr);
++  if (adapter && create_device) {
++    create_device(adapter.Get(), D3D_FEATURE_LEVEL_11_0,
++                  IID_PPV_ARGS(&g_device));
++  }
++  return 0;
++}
++
++}  // namespace
++
++void MaybeStartDriverWarmup(const base::CommandLine& command_line) {
++  if (command_line.GetSwitchValueASCII(switches::kProcessType) !=
++          switches::kGpuProcess ||
++      (!command_line.HasSwitch(kGameStartSwitch) &&
++       !command_line.HasSwitch(kIgnisSealedSwitch))) {
++    return;
++  }
++  // Not when the driver may be what does not work: after a crash of the GPU
++  // process, or if the browser has fallen back to drawing in software.
++  const std::string crashes =
++      command_line.GetSwitchValueASCII(kCrashCountSwitch);
++  if ((!crashes.empty() && crashes != "0") ||
++      command_line.HasSwitch(kUseAngleSwitch)) {
++    return;
++  }
++  g_strong = command_line.HasSwitch(kStrongGpuSwitch) &&
++             command_line.GetSwitchValueASCII(kStrongGpuSwitch) != "0";
++  HANDLE token = nullptr;
++  ::OpenThreadToken(::GetCurrentThread(), TOKEN_IMPERSONATE | TOKEN_QUERY,
++                    /*OpenAsSelf=*/TRUE, &token);
++  g_thread = ::CreateThread(nullptr, 0, &Warmup, token, 0, nullptr);
++  if (!g_thread && token) {
++    ::CloseHandle(token);
++  }
++}
++
++}  // namespace ignis
++
++// Waits for the second thread, whose token ends with it. The caller owns the
++// device, which can be null.
++extern "C" __declspec(dllexport) ID3D12Device* IgnisFinishDriverWarmup() {
++  if (!ignis::g_thread) {
++    return nullptr;
++  }
++  ::WaitForSingleObject(ignis::g_thread, INFINITE);
++  ::CloseHandle(ignis::g_thread);
++  ignis::g_thread = nullptr;
++  return std::exchange(ignis::g_device, nullptr);
++}
+diff --git a/chrome/app/ignis_driver_warmup_win.h b/chrome/app/ignis_driver_warmup_win.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2eadc0b57495ba2347799a9020d42e361889c15
+--- /dev/null
++++ b/chrome/app/ignis_driver_warmup_win.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_APP_IGNIS_DRIVER_WARMUP_WIN_H_
++#define CHROME_APP_IGNIS_DRIVER_WARMUP_WIN_H_
++
++namespace base {
++class CommandLine;
++}
++
++namespace ignis {
++
++// In the GPU process of a game window: makes a Direct3D 12
++// device on a second thread while the main thread loads chrome.dll. The first
++// device of a process takes 200 ms, most of it in the graphics driver, which
++// checks its own files. ANGLE and WebGPU find the driver ready afterwards.
++// Does nothing in other processes. chrome.dll waits for the thread with
++// gpu::FinishIgnisFastStart() before the sandbox closes.
++void MaybeStartDriverWarmup(const base::CommandLine& command_line);
++
++}  // namespace ignis
++
++#endif  // CHROME_APP_IGNIS_DRIVER_WARMUP_WIN_H_
+diff --git a/chrome/app/main_dll_loader_win.cc b/chrome/app/main_dll_loader_win.cc
+index 460f158438f38bb495c7499a0227c53653ff15f3..1b9eff8f62b531cfffd26b6c59ebb2cc338d4436 100644
+--- a/chrome/app/main_dll_loader_win.cc
++++ b/chrome/app/main_dll_loader_win.cc
+@@ -228,7 +228,12 @@ HMODULE LoadModuleWithDirectory(const base::FilePath& module,
+                                 base::TimeTicks& preread_begin_ticks,
+                                 base::TimeTicks& preread_end_ticks) {
+   ::SetCurrentDirectoryW(module.DirName().value().c_str());
+-  const bool preread_asynchronously = ShouldPreReadFileAsynchronously();
++  // Ignis fast start: a game window does not wait for the read-ahead, which
++  // takes 35 ms even if Windows has the whole file in memory. After a restart
++  // of the computer it is needed: a start without it takes twice as long.
++  const bool preread_asynchronously = cmd_line.HasSwitch("app") ||
++                                      cmd_line.HasSwitch("ignis-app") ||
++                                      ShouldPreReadFileAsynchronously();
+   const bool synchronous_preread =
+       is_browser ? !preread_asynchronously
+                  : !cmd_line.HasSwitch(switches::kNoPreReadMainDll);
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+index 8b5067831b21d51295f38ca0ba114275c3d4aa84..dcb347f6773de6284cfe01f52e7c1701f2b76d0b 100644
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -130,10 +130,12 @@
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/network_service_instance.h"
+ #include "content/public/browser/network_service_util.h"
++#include "content/public/browser/spare_render_process_host_manager.h"
+ #include "content/public/browser/synthetic_trial_syncer.h"
+ #include "content/public/browser/web_ui_controller_factory.h"
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
++#include "gpu/config/gpu_finch_features.h"
+ #include "media/audio/audio_manager.h"
+ #include "media/base/localized_strings.h"
+ #include "net/base/data_url.h"
+@@ -1974,6 +1976,18 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+     return content::RESULT_CODE_NORMAL_EXIT;
+   }
+ 
++  // Ignis fast start: an --app game window gets its renderer process
++  // now, while the window is made, instead of at its first navigation. A spare
++  // is an ordinary sandboxed renderer that is locked to the site that takes it.
++  // Only the default storage partition can take a spare, so a sealed game
++  // (isolated app, a partition of its own) does not ask for one.
++  if (profile_info.profile &&
++      base::FeatureList::IsEnabled(features::kIgnisFastStart) &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kApp)) {
++    content::SpareRenderProcessHostManager::Get().WarmupSpare(
++        profile_info.profile);
++  }
++
+ #if !BUILDFLAG(IS_ANDROID)
+   // The first run sentinel must be created after the process singleton was
+   // grabbed (where enabled) and no early return paths were otherwise hit above.
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index fcbdf2b38f291655b1448d10279ae0331fa79464..178b3a4e74b55ccb604586ffe566e40e0de65114 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -417,6 +417,7 @@
+ #include "extensions/common/switches.h"
+ #include "google_apis/gaia/gaia_urls.h"
+ #include "google_apis/google_api_keys.h"
++#include "gpu/config/gpu_finch_features.h"
+ #include "gpu/config/gpu_switches.h"
+ #include "ipc/ipc_channel_proxy.h"
+ #include "media/base/media_switches.h"
+@@ -3335,6 +3336,13 @@ void ChromeContentBrowserClient::AppendExtraCommandLineSwitches(
+ #if !BUILDFLAG(IS_ANDROID)
+     web_app::MaybeUseStrongGpuForIgnisGame(
+         browser_command_line, g_browser_process->local_state(), command_line);
++#endif
++#if BUILDFLAG(IS_WIN)
++    // Ignis fast start: see chrome/app/ignis_driver_warmup_win.h.
++    if (browser_command_line.HasSwitch(switches::kApp) &&
++        base::FeatureList::IsEnabled(features::kIgnisFastStart)) {
++      command_line->AppendSwitch("ignis-game-start");
++    }
+ #endif
+   }
+ 
+diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
+index 1fe3b1647dc2afe19e9a2c618f5bd26088846b40..bc9f0e6c6840241e81e90323c9d0236145837e86 100644
+--- a/chrome/browser/ui/ignis/BUILD.gn
++++ b/chrome/browser/ui/ignis/BUILD.gn
+@@ -37,6 +37,7 @@ source_set("ignis") {
+     "//components/web_package/ignis:bundle_block_table",
+     "//components/webapps/isolated_web_apps",
+     "//content/public/browser",
++    "//gpu/config",
+     "//services/network/public/mojom",
+     "//ui/base",
+     "//ui/gfx",
+diff --git a/chrome/browser/ui/ignis/standalone_launch.cc b/chrome/browser/ui/ignis/standalone_launch.cc
+index 637af16a6e00cae14fa45a8ddf870db53217d106..e8b2b19cca725d7fdc7081181f0b4fb4026bfdce 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.cc
++++ b/chrome/browser/ui/ignis/standalone_launch.cc
+@@ -14,6 +14,7 @@
+ 
+ #include "base/barrier_closure.h"
+ #include "base/callback_list.h"
++#include "base/feature_list.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+@@ -52,6 +53,7 @@
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_user_installed_manager.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/signed_web_bundle_metadata.h"
++#include "chrome/browser/web_applications/isolated_web_apps/trust_and_signature_verifier.h"
+ #include "chrome/browser/web_applications/model/integrity_block_data.h"
+ #include "chrome/browser/web_applications/model/isolation_data.h"
+ #include "chrome/browser/web_applications/web_app.h"
+@@ -71,6 +73,7 @@
+ #include "content/public/browser/dom_storage_context.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/storage_usage_info.h"
++#include "gpu/config/gpu_finch_features.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "services/network/public/mojom/cookie_manager.mojom.h"
+ #include "ui/base/base_window.h"
+@@ -269,12 +272,41 @@ class StandaloneLauncher {
+       ReadPackage();
+       return;
+     }
++    const IwaSourceBundleProdMode copy(bundle->GetPath(profile_->GetPath()));
++    if (base::FeatureList::IsEnabled(::features::kIgnisFastStart)) {
++      // The same trust and signature check of the installed copy that
++      // SignedWebBundleMetadata::Create starts with, without its second half:
++      // loading the copy into a hidden page, in a renderer of its own, for a
++      // manifest and icons that this start does not use.
++      web_app::CheckTrustAndSignatures(
++          url_info_.web_bundle_id(), copy,
++          web_app::IwaMetadataReadingOperation{}, profile_.get(),
++          base::BindOnce(&StandaloneLauncher::OnInstalledCopyChecked,
++                         GetWeak()));
++      return;
++    }
+     web_app::SignedWebBundleMetadata::Create(
+-        profile_.get(), provider(), url_info_,
+-        IwaSourceBundleProdMode(bundle->GetPath(profile_->GetPath())),
++        profile_.get(), provider(), url_info_, copy,
+         base::BindOnce(&StandaloneLauncher::OnInstalledCopyRead, GetWeak()));
+   }
+ 
++  void OnInstalledCopyChecked(
++      base::expected<std::optional<web_package::SignedWebBundleIntegrityBlock>,
++                     std::string> block) {
++    const web_app::WebApp* const app = provider() ? installed() : nullptr;
++    if (app && block.has_value() && block->has_value() &&
++        web_app::IntegrityBlockData::FromIntegrityBlock(**block) ==
++            app->isolation_data()->integrity_block_data()) {
++      Launch();
++      return;
++    }
++    LOG(WARNING) << "Stand-alone game: the installed copy is damaged and will "
++                    "be replaced"
++                 << (block.has_value() ? std::string() : ": " + block.error());
++    copy_is_damaged_ = true;
++    ReadPackage();
++  }
++
+   void OnInstalledCopyRead(
+       base::expected<web_app::SignedWebBundleMetadata, std::string> metadata) {
+     const web_app::WebApp* const app = provider() ? installed() : nullptr;
+diff --git a/chrome/browser/ui/views/web_apps/isolated_web_apps/isolated_web_app_installer_view_controller.cc b/chrome/browser/ui/views/web_apps/isolated_web_apps/isolated_web_app_installer_view_controller.cc
+index 243ef73b3e9c11f78e311d0067de4f2dedd33f04..9859f13c90536914e1d47817fc940da070139ef2 100644
+--- a/chrome/browser/ui/views/web_apps/isolated_web_apps/isolated_web_app_installer_view_controller.cc
++++ b/chrome/browser/ui/views/web_apps/isolated_web_apps/isolated_web_app_installer_view_controller.cc
+@@ -40,6 +40,7 @@
+ #include "components/prefs/pref_service.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "components/webapps/common/web_app_id.h"
++#include "content/public/browser/gpu_data_manager.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/mojom/ui_base_types.mojom-shared.h"
+@@ -446,6 +447,9 @@ void IsolatedWebAppInstallerViewController::Close() {
+ }
+ 
+ void IsolatedWebAppInstallerViewController::LoadChannelsAndShowMetadata() {
++  // The package is good. While the person reads about the game there is time.
++  content::GpuDataManager::GetInstance()->PrepareIgnisUpscalers();
++
+   if (!base::FeatureList::IsEnabled(kIwaUpdateChannelsInInstaller)) {
+     model_->SetStep(IsolatedWebAppInstallerModel::Step::kShowMetadata);
+     return;
+diff --git a/chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.cc b/chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.cc
+index a2a7af2161d22eeba534387e33a88b4959ed94ec..506f1bd2771c8f5bdf610d0a4a489cff914a5aa8 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/commands/install_isolated_web_app_command.cc
+@@ -60,6 +60,7 @@
+ #include "components/webapps/isolated_web_apps/key_distribution/iwa_runtime_data_provider.h"
+ #include "components/webapps/isolated_web_apps/types/storage_location.h"
+ #include "content/public/browser/browser_context.h"
++#include "content/public/browser/gpu_data_manager.h"
+ #include "content/public/browser/storage_partition.h"
+ 
+ namespace web_app {
+@@ -332,6 +333,10 @@ void InstallIsolatedWebAppCommand::OnTrustAndSignaturesChecked(
+ 
+ void InstallIsolatedWebAppCommand::CreateStoragePartition(
+     base::OnceClosure next_step_callback) {
++  // The package is good. For an install that has no window (the one that has
++  // began with this earlier).
++  content::GpuDataManager::GetInstance()->PrepareIgnisUpscalers();
++
+   profile().GetStoragePartition(url_info_.storage_partition_config(&profile()),
+                                 /*can_create=*/true);
+   std::move(next_step_callback).Run();
+diff --git a/components/crash/core/app/crashpad_win.cc b/components/crash/core/app/crashpad_win.cc
+index 65b116ce03be8ce28bb87202f25f45e2f58a5977..890d18585345465c4f18be4864e1740ee143b644 100644
+--- a/components/crash/core/app/crashpad_win.cc
++++ b/components/crash/core/app/crashpad_win.cc
+@@ -10,6 +10,7 @@
+ #include <optional>
+ #include <set>
+ #include <string>
++#include <string_view>
+ #include <utility>
+ 
+ #include "base/debug/crash_logging.h"
+@@ -173,10 +174,17 @@ bool PlatformCrashpadInitialization(
+     internal::AppendSharedMemoryUserStreamArgs(user_streams, &arguments,
+                                                &preserve_handles);
+ 
++    // Ignis fast start: a game window does not wait 25 ms for the handler to
++    // run. A crash in that time does (crashpad_client_win.cc), so none is lost.
++    // This is chrome_elf.dll, which has no base::CommandLine yet.
++    const std::wstring_view command_line(::GetCommandLineW());
++    const bool is_game_start = command_line.contains(L"--app=") ||
++                               command_line.contains(L"--ignis-app=");
++
+     initialized = GetCrashpadClient().StartHandler(
+         exe_file, *database_path, metrics_path, url, process_annotations,
+-        arguments, /*restartable=*/false, /*asynchronous_start=*/false,
+-        attachments, preserve_handles);
++        arguments, /*restartable=*/false,
++        /*asynchronous_start=*/is_game_start, attachments, preserve_handles);
+ 
+     if (initialized) {
+       // If we're the browser, push the pipe name into the environment so child
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index ee2ba91e47e21250021f060e505639dafd55f3a5..be7d8fbfbc204af29ac2a13113e4bd052a6eb128 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -1135,6 +1135,8 @@ source_set("browser") {
+     "ignis/game_tier.h",
+     "ignis/input_document_check.cc",
+     "ignis/input_document_check.h",
++    "ignis/upscaler_kernels.cc",
++    "ignis/upscaler_kernels.h",
+     "image_capture/image_capture_impl.cc",
+     "image_capture/image_capture_impl.h",
+     "indexed_db/indexed_db_internals_ui.cc",
+diff --git a/content/browser/gpu/gpu_data_manager_impl.cc b/content/browser/gpu/gpu_data_manager_impl.cc
+index f5a66cd0f04110dade8536420466c3e4be065ef9..76272fafacdb0ce77e5922b80ba51cf441a95b78 100644
+--- a/content/browser/gpu/gpu_data_manager_impl.cc
++++ b/content/browser/gpu/gpu_data_manager_impl.cc
+@@ -113,6 +113,11 @@ void GpuDataManagerImpl::RequestGpuInfoIfNeeded(GpuInfoRequest request,
+   private_->RequestGpuInfoIfNeeded(request, delayed);
+ }
+ 
++void GpuDataManagerImpl::PrepareIgnisUpscalers() {
++  base::AutoLock auto_lock(lock_);
++  private_->PrepareIgnisUpscalers();
++}
++
+ bool GpuDataManagerImpl::IsEssentialGpuInfoAvailable() {
+   base::AutoLock auto_lock(lock_);
+   return private_->IsEssentialGpuInfoAvailable();
+diff --git a/content/browser/gpu/gpu_data_manager_impl.h b/content/browser/gpu/gpu_data_manager_impl.h
+index 47c11a5d3f3b823b5efc7aba66415e935534c892..cfe66ead0e14ae0904d70f3f2bbaf1cb767ef0bd 100644
+--- a/content/browser/gpu/gpu_data_manager_impl.h
++++ b/content/browser/gpu/gpu_data_manager_impl.h
+@@ -91,6 +91,7 @@ class CONTENT_EXPORT GpuDataManagerImpl : public GpuDataManager,
+   void BlocklistWebGLForTesting() override;
+   void SetSkiaGraphiteEnabledForTesting(bool enabled) override;
+   void SetInitializedForTesting(bool initialized) override;
++  void PrepareIgnisUpscalers() override;
+ 
+   // Start a timer that occasionally reports UMA metrics. This is explicitly
+   // started because unit tests may create and use a GpuDataManager but they do
+diff --git a/content/browser/gpu/gpu_data_manager_impl_private.cc b/content/browser/gpu/gpu_data_manager_impl_private.cc
+index 3f109c63999a9322341fd5e30a3ff8cfcb6437fc..34885aaea0150c613bb9fc68afa1caeec9130d87 100644
+--- a/content/browser/gpu/gpu_data_manager_impl_private.cc
++++ b/content/browser/gpu/gpu_data_manager_impl_private.cc
+@@ -44,6 +44,7 @@
+ #include "cc/base/switches.h"
+ #include "components/viz/common/features.h"
+ #include "content/browser/gpu/gpu_process_host.h"
++#include "content/browser/ignis/upscaler_kernels.h"
+ #include "content/browser/media/frameless_media_interface_proxy.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -637,6 +638,13 @@ void GpuDataManagerImplPrivate::RequestGpuInfoIfNeeded(
+   }
+ }
+ 
++void GpuDataManagerImplPrivate::PrepareIgnisUpscalers() {
++  if (ignis::CanPrepareUpscalerKernels(*base::CommandLine::ForCurrentProcess(),
++                                       gpu_info_)) {
++    RequestGpuSupportedDirectXVersion(/*delayed=*/false);
++  }
++}
++
+ void GpuDataManagerImplPrivate::RequestGpuSupportedDirectXVersion(
+     bool delayed) {
+ #if BUILDFLAG(IS_WIN)
+diff --git a/content/browser/gpu/gpu_data_manager_impl_private.h b/content/browser/gpu/gpu_data_manager_impl_private.h
+index 8075f081ce3ca4e2b84a5e8e42423fe2e880aa09..a03b6611c9e45807e212c4c7218afc3dae4275b2 100644
+--- a/content/browser/gpu/gpu_data_manager_impl_private.h
++++ b/content/browser/gpu/gpu_data_manager_impl_private.h
+@@ -54,6 +54,7 @@ class CONTENT_EXPORT GpuDataManagerImplPrivate {
+   bool GpuAccessAllowedForHardwareGpu(std::string* reason) const;
+   void RequestGpuInfoIfNeeded(GpuDataManagerImpl::GpuInfoRequest request,
+                               bool delayed);
++  void PrepareIgnisUpscalers();
+   bool IsEssentialGpuInfoAvailable() const;
+   bool IsDx12VulkanVersionAvailable() const;
+   bool IsGpuFeatureInfoAvailable() const;
+diff --git a/content/browser/gpu/gpu_process_host.cc b/content/browser/gpu/gpu_process_host.cc
+index 4e6fbc188f38e50189bd026a268cf09a5eacaee5..9a72b49667f993df3dbdc4b0a5505de9386f0ecb 100644
+--- a/content/browser/gpu/gpu_process_host.cc
++++ b/content/browser/gpu/gpu_process_host.cc
+@@ -117,6 +117,7 @@
+ #include "base/win/access_token.h"
+ #include "base/win/security_descriptor.h"
+ #include "base/win/win_util.h"
++#include "gpu/config/ignis_fast_start_win.h"
+ #include "components/app_launch_prefetch/app_launch_prefetch.h"
+ #include "sandbox/policy/win/sandbox_win.h"
+ #include "sandbox/win/src/sandbox_policy.h"
+@@ -1092,6 +1093,15 @@ void GpuProcessHost::DidInitialize(
+     gpu_data_manager->UpdateGpuExtraInfo(gpu_extra_info);
+     // The GPU process might change the actual GpuMode after initialization.
+     mode_ = gpu_data_manager->GetGpuMode();
++#if BUILDFLAG(IS_WIN)
++    if (!ignis_upscale_answer_.empty() &&
++        !gpu_info.ignis_upscale_question.empty()) {
++      base::ThreadPool::PostTask(
++          FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++          base::BindOnce(&gpu::KeepIgnisUpscaleAnswer, ignis_upscale_answer_,
++                         gpu_info.ignis_upscale_question));
++    }
++#endif
+   }
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -1440,6 +1450,10 @@ bool GpuProcessHost::LaunchGpuProcess() {
+   GpuDataManagerImpl::GetInstance()->AppendGpuCommandLine(cmd_line.get(),
+                                                           kind_);
+ 
++#if BUILDFLAG(IS_WIN)
++  ignis_upscale_answer_ = gpu::GetIgnisUpscaleAnswerFile(*cmd_line);
++#endif
++
+   // If specified, prepend a launcher program to the command line.
+   if (!gpu_launcher.empty())
+     cmd_line->PrependWrapper(gpu_launcher);
+diff --git a/content/browser/gpu/gpu_process_host.h b/content/browser/gpu/gpu_process_host.h
+index 7e1e15d87a205d5c6c65d5e8faf0f43db24bb233..39329b8b268f7ceaf52c39d393828d2132a54086 100644
+--- a/content/browser/gpu/gpu_process_host.h
++++ b/content/browser/gpu/gpu_process_host.h
+@@ -12,6 +12,7 @@
+ #include <string>
+ 
+ #include "base/atomicops.h"
++#include "base/files/file_path.h"
+ #include "base/functional/callback.h"
+ #include "base/location.h"
+ #include "base/memory/weak_ptr.h"
+@@ -230,6 +231,12 @@ class GpuProcessHost final : public BrowserChildProcessHostDelegate,
+ 
+   gpu::GpuMode mode_ = gpu::GpuMode::UNKNOWN;
+ 
++#if BUILDFLAG(IS_WIN)
++  // Ignis: where the answer about the upscalers is kept, see
++  // gpu/config/ignis_fast_start_win.h. Empty if it is not.
++  base::FilePath ignis_upscale_answer_;
++#endif
++
+   // Whether we actually launched a GPU process.
+   bool process_launched_;
+ 
+diff --git a/content/browser/ignis/game_tier.cc b/content/browser/ignis/game_tier.cc
+index 976abd34984c41a1c6136cc65783bddbb7bcccb9..153a7cdb4f1784e3f5e916959c670bc285ce493a 100644
+--- a/content/browser/ignis/game_tier.cc
++++ b/content/browser/ignis/game_tier.cc
+@@ -9,6 +9,7 @@
+ #include "base/no_destructor.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_split.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "gpu/config/ignis_game_tier.h"
+ #include "services/network/public/cpp/is_potentially_trustworthy.h"
+ #include "url/gurl.h"
+@@ -37,6 +38,12 @@ std::vector<url::Origin> ParseGameOrigins() {
+   return origins;
+ }
+ 
++const std::vector<url::Origin>& ListedOrigins() {
++  static const base::NoDestructor<std::vector<url::Origin>> listed(
++      ParseGameOrigins());
++  return *listed;
++}
++
+ }  // namespace
+ 
+ bool IsGameOrigin(const url::Origin& origin) {
+@@ -46,9 +53,7 @@ bool IsGameOrigin(const url::Origin& origin) {
+   if (origin.scheme() == kIsolatedAppScheme) {
+     return true;
+   }
+-  static const base::NoDestructor<std::vector<url::Origin>> listed(
+-      ParseGameOrigins());
+-  for (const url::Origin& game : *listed) {
++  for (const url::Origin& game : ListedOrigins()) {
+     if (origin.IsSameOriginWith(game)) {
+       return true;
+     }
+@@ -63,4 +68,9 @@ std::string TagIsolationKey(std::string key, const url::Origin& origin) {
+   return base::StrCat({gpu::kIgnisGameTierKeyPrefix, key});
+ }
+ 
++bool MayHoldGames(const StoragePartitionConfig& storage) {
++  // An isolated app has a storage of its own, never the usual one.
++  return !storage.is_default() || !ListedOrigins().empty();
++}
++
+ }  // namespace content::ignis
+diff --git a/content/browser/ignis/game_tier.h b/content/browser/ignis/game_tier.h
+index 9bff71528f9d0515635a710808c9c185c9fd4d26..ec14226eb89112fe2daa5f4e04dbf72fb639a89b 100644
+--- a/content/browser/ignis/game_tier.h
++++ b/content/browser/ignis/game_tier.h
+@@ -4,11 +4,16 @@
+ #define CONTENT_BROWSER_IGNIS_GAME_TIER_H_
+ 
+ #include <string>
++#include "content/common/content_export.h"
+ 
+ namespace url {
+ class Origin;
+ }
+ 
++namespace content {
++class StoragePartitionConfig;
++}
++
+ namespace content::ignis {
+ 
+ // Comma separated list of origins that get the game tier (development).
+@@ -22,6 +27,10 @@ bool IsGameOrigin(const url::Origin& origin);
+ // (opaque origins, frames already gone) stay empty.
+ std::string TagIsolationKey(std::string key, const url::Origin& origin);
+ 
++// Whether an origin with the game tier can use this storage: only then its
++// pages have the large shader cache, and the folder for it is made.
++CONTENT_EXPORT bool MayHoldGames(const StoragePartitionConfig& storage);
++
+ }  // namespace content::ignis
+ 
+ #endif  // CONTENT_BROWSER_IGNIS_GAME_TIER_H_
+diff --git a/content/browser/ignis/game_tier_unittest.cc b/content/browser/ignis/game_tier_unittest.cc
+index 6090759894b8239846b7f069bb41f04bde64b75c..7e121299a2b85a836bbd88a08e4db97c85988f62 100644
+--- a/content/browser/ignis/game_tier_unittest.cc
++++ b/content/browser/ignis/game_tier_unittest.cc
+@@ -9,12 +9,15 @@
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "url/gurl.h"
+ #include "url/origin.h"
++#include "url/url_util.h"
+ 
+ namespace content::ignis {
+ namespace {
+ 
+ // The key decides whose shaders go into the large cache.
+ TEST(IgnisGameTierTest, OnlyGamesGetTheKey) {
++  url::ScopedSchemeRegistryForTests schemes;
++  url::AddStandardScheme("isolated-app", url::SCHEME_WITH_HOST);
+   EXPECT_EQ("key", TagIsolationKey(
+                        "key", url::Origin::Create(GURL("https://a.test"))));
+   EXPECT_EQ(std::string(gpu::kIgnisGameTierKeyPrefix) + "key",
+diff --git a/content/browser/ignis/upscaler_kernels.cc b/content/browser/ignis/upscaler_kernels.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c48e6154a933ac920ce60bf76ec702c847eb70b
+--- /dev/null
++++ b/content/browser/ignis/upscaler_kernels.cc
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/upscaler_kernels.h"
++
++#include <algorithm>
++
++#include "base/command_line.h"
++#include "components/ignis/lockdown/app_switches.h"
++#include "gpu/config/gpu_info.h"
++
++namespace content::ignis {
++
++bool CanPrepareUpscalerKernels(const base::CommandLine& command_line,
++                               const gpu::GPUInfo& gpu_info) {
++  const auto is_nvidia = [](const gpu::GPUInfo::GPUDevice& gpu) {
++    return gpu.vendor_id == 0x10de;
++  };
++  return !command_line.HasSwitch(::ignis::kIgnisAppSwitch) &&
++         (is_nvidia(gpu_info.gpu) ||
++          std::ranges::any_of(gpu_info.secondary_gpus, is_nvidia));
++}
++
++}  // namespace content::ignis
+diff --git a/content/browser/ignis/upscaler_kernels.h b/content/browser/ignis/upscaler_kernels.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7061b88e72c77e3800e117b060fa2cad22683f21
+--- /dev/null
++++ b/content/browser/ignis/upscaler_kernels.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CONTENT_BROWSER_IGNIS_UPSCALER_KERNELS_H_
++#define CONTENT_BROWSER_IGNIS_UPSCALER_KERNELS_H_
++
++#include "content/common/content_export.h"
++
++namespace base {
++class CommandLine;
++}
++
++namespace gpu {
++struct GPUInfo;
++}
++
++// The process that compiles the kernels of NVIDIA's upscalers
++// (gpu/config/ignis_upscale_preload.h) runs once in a session, two minutes
++// after the start of the browser, and takes a second if nothing is missing.
++namespace content::ignis {
++
++// Whether the install of a game can start it at once. Only if there is a GPU
++// that has such kernels, also the second one of a laptop: false as long as the
++// GPUs are not known. A stand-alone game installs itself in its first start,
++// and is about to play.
++CONTENT_EXPORT bool CanPrepareUpscalerKernels(
++    const base::CommandLine& command_line,
++    const gpu::GPUInfo& gpu_info);
++
++}  // namespace content::ignis
++
++#endif  // CONTENT_BROWSER_IGNIS_UPSCALER_KERNELS_H_
+diff --git a/content/browser/ignis/upscaler_kernels_unittest.cc b/content/browser/ignis/upscaler_kernels_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0127efd1c9ecafd7a9798c446ed60628feadbc0
+--- /dev/null
++++ b/content/browser/ignis/upscaler_kernels_unittest.cc
+@@ -0,0 +1,69 @@
++// Copyright 2026 The Ignis Authors
++
++#include "content/browser/ignis/upscaler_kernels.h"
++
++#include "base/command_line.h"
++#include "base/run_loop.h"
++#include "base/test/scoped_command_line.h"
++#include "build/build_config.h"
++#include "content/browser/gpu/gpu_data_manager_impl.h"
++#include "content/public/browser/gpu_data_manager.h"
++#include "content/public/test/browser_task_environment.h"
++#include "gpu/config/gpu_info.h"
++#include "gpu/config/gpu_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content::ignis {
++namespace {
++
++gpu::GPUInfo WithGpus(uint32_t first, uint32_t second) {
++  gpu::GPUInfo gpu_info;
++  gpu_info.gpu.vendor_id = first;
++  if (second) {
++    gpu_info.secondary_gpus.emplace_back().vendor_id = second;
++  }
++  return gpu_info;
++}
++
++TEST(IgnisUpscalerKernelsTest, OnlyNvidiaHasSome) {
++  const base::CommandLine browser(base::CommandLine::NO_PROGRAM);
++  EXPECT_FALSE(CanPrepareUpscalerKernels(browser, gpu::GPUInfo()));
++  EXPECT_FALSE(CanPrepareUpscalerKernels(browser, WithGpus(0x8086, 0x1002)));
++  EXPECT_TRUE(CanPrepareUpscalerKernels(browser, WithGpus(0x10de, 0)));
++  EXPECT_TRUE(CanPrepareUpscalerKernels(browser, WithGpus(0x8086, 0x10de)));
++}
++
++// It would otherwise happen in the first second of its first start.
++TEST(IgnisUpscalerKernelsTest, StandaloneGameInstallsWithoutThem) {
++  base::CommandLine game(base::CommandLine::NO_PROGRAM);
++  game.AppendSwitchASCII("ignis-app", "game.swbn");
++  EXPECT_FALSE(CanPrepareUpscalerKernels(game, WithGpus(0x10de, 0)));
++}
++
++#if BUILDFLAG(IS_WIN)
++// A game gets installed: see PrepareIgnisUpscalers().
++TEST(IgnisUpscalerKernelsTest, InstallStartsThemAtOnce) {
++  BrowserTaskEnvironment task_environment;
++  base::test::ScopedCommandLine command_line;
++  // Asks for the process, but does not get one.
++  command_line.GetProcessCommandLine()->AppendSwitch(
++      switches::kDisableGpuProcessForDX12InfoCollection);
++  GpuDataManagerImpl* manager = GpuDataManagerImpl::GetInstance();
++  const gpu::GPUInfo real = manager->GetGPUInfo();
++
++  manager->UpdateGpuInfo(WithGpus(0x1002, 0), std::nullopt);
++  GpuDataManager::GetInstance()->PrepareIgnisUpscalers();
++  base::RunLoop().RunUntilIdle();
++  EXPECT_FALSE(manager->DirectXRequested());
++
++  manager->UpdateGpuInfo(WithGpus(0x10de, 0), std::nullopt);
++  GpuDataManager::GetInstance()->PrepareIgnisUpscalers();
++  base::RunLoop().RunUntilIdle();
++  EXPECT_TRUE(manager->DirectXRequested());
++
++  manager->UpdateGpuInfo(real, std::nullopt);
++}
++#endif  // BUILDFLAG(IS_WIN)
++
++}  // namespace
++}  // namespace content::ignis
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index a9e732228000e5e08649263f1c4474506bce7aa7..3ee463ea33a17fd33b4e1dd19a86d8f73543d0b1 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -110,6 +110,7 @@
+ #include "content/browser/gpu/gpu_data_manager_impl.h"
+ #include "content/browser/gpu/gpu_disk_cache_factory.h"
+ #include "content/browser/gpu/gpu_process_host.h"
++#include "content/browser/ignis/game_tier.h"
+ #include "content/browser/locks/lock_manager.h"
+ #include "content/browser/media/frameless_media_interface_proxy.h"
+ #include "content/browser/media/media_internals.h"
+@@ -2034,6 +2035,10 @@ bool RenderProcessHostImpl::Init() {
+           base::CommandLine::ForCurrentProcess())) {
+     if (auto* cache_factory = GetGpuDiskCacheFactorySingleton()) {
+       for (const gpu::GpuDiskCacheType type : gpu::kGpuDiskCacheTypes) {
++        if (type == gpu::GpuDiskCacheType::kIgnisGameWebGPU &&
++            !ignis::MayHoldGames(storage_partition_impl_->GetConfig())) {
++          continue;
++        }
+         auto handle = cache_factory->GetCacheHandle(
+             type, storage_partition_impl_->GetPath().Append(
+                       gpu::GetGpuDiskCacheSubdir(type)));
+diff --git a/content/gpu/gpu_main.cc b/content/gpu/gpu_main.cc
+index 6790cbe509009906b40da1851b4f9734d4aacda1..568fa275175213e9024a4bf58ec5b05ce34e3600 100644
+--- a/content/gpu/gpu_main.cc
++++ b/content/gpu/gpu_main.cc
+@@ -115,6 +115,7 @@
+ #include "base/win/scoped_com_initializer.h"
+ #include "base/win/win_util.h"
+ #include "base/win/windows_version.h"
++#include "gpu/config/ignis_fast_start_win.h"
+ #include "gpu/config/ignis_upscale_preload.h"
+ #include "media/base/win/mf_initializer.h"
+ #include "sandbox/policy/win/sandbox_warmup.h"
+@@ -206,6 +207,7 @@ class ContentSandboxHelper : public gpu::GpuSandboxHelper {
+ #if BUILDFLAG(IS_WIN)
+     media::PreSandboxMediaFoundationInitialization();
+     gpu::PreloadIgnisUpscalers(*gpu_info);
++    gpu::StartIgnisUpscaleQuestion(*gpu_info);
+ #endif
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
+     webnn::PreSandboxWebNNInitialization(/*is_gpu_process=*/true);
+@@ -679,6 +681,7 @@ bool StartSeccompSandboxAndroid() {
+ 
+ #if BUILDFLAG(IS_WIN)
+ bool StartSandboxWindows(const sandbox::SandboxInterfaceInfo* sandbox_info) {
++  gpu::FinishIgnisFastStart();
+   TRACE_EVENT("gpu,startup", "Lower token");
+ 
+   // Set up DirectReceiver before the sandbox is enabled.
+diff --git a/content/public/browser/gpu_data_manager.h b/content/public/browser/gpu_data_manager.h
+index 1ebd6bd4ac698eddc5f8f857091cfc3eb1865f48..09270c8bcb50e163f7f97e28ae7b2205b61406f0 100644
+--- a/content/public/browser/gpu_data_manager.h
++++ b/content/public/browser/gpu_data_manager.h
+@@ -88,6 +88,12 @@ class GpuDataManager {
+   // This is only called by chrome feedback tests.
+   virtual void SetInitializedForTesting(bool initialized) = 0;
+ 
++  // A game is being installed: compiles what is missing of the kernels of
++  // NVIDIA's upscalers now, and not two minutes after the start of the browser.
++  // Does nothing if that has already happened, without such a GPU, or in a
++  // stand-alone game.
++  virtual void PrepareIgnisUpscalers() = 0;
++
+  protected:
+   virtual ~GpuDataManager() {}
+ };
+diff --git a/content/test/BUILD.gn b/content/test/BUILD.gn
+index 7aeac0a8c24e2485413e62ef0888b6054d836b9d..3348c6e2aab557d6464af3d77ccd45f278c34655 100644
+--- a/content/test/BUILD.gn
++++ b/content/test/BUILD.gn
+@@ -2724,7 +2724,9 @@ test("content_unittests") {
+     "../browser/idle/idle_manager_unittest.cc",
+     "../browser/ignis/agent_clipboard_unittest.cc",
+     "../browser/ignis/canvas_output_name_unittest.cc",
++    "../browser/ignis/game_tier_unittest.cc",
+     "../browser/ignis/input_document_check_unittest.cc",
++    "../browser/ignis/upscaler_kernels_unittest.cc",
+     "../browser/image_capture/image_capture_impl_unittest.cc",
+     "../browser/installedapp/installed_app_provider_impl_unittest.cc",
+     "../browser/loader/connection_allowlist_unittest.cc",
+diff --git a/gpu/BUILD.gn b/gpu/BUILD.gn
+index c088ef4a387c1d3c02f030bce3eabae0a3fbee38..d1eefcadcec23b09abaf37f7c237ce6dc08c7058 100644
+--- a/gpu/BUILD.gn
++++ b/gpu/BUILD.gn
+@@ -623,7 +623,10 @@ test("gpu_unittests") {
+     sources += [ "command_buffer/service/graphite_shared_context_unittest.cc" ]
+ 
+     if (is_win) {
+-      sources += [ "ipc/service/dawn_texture_solid_color_pool_unittest.cc" ]
++      sources += [
++        "config/ignis_fast_start_win_unittest.cc",
++        "ipc/service/dawn_texture_solid_color_pool_unittest.cc",
++      ]
+     }
+   }
+ 
+diff --git a/gpu/command_buffer/service/BUILD.gn b/gpu/command_buffer/service/BUILD.gn
+index 914181b4660889b78807663b27e4c2a2149be393..852ba505c3fd4b1a39e87c2e7adcda6a30b1ccb4 100644
+--- a/gpu/command_buffer/service/BUILD.gn
++++ b/gpu/command_buffer/service/BUILD.gn
+@@ -632,6 +632,8 @@ target(link_target_type, "gles2_sources") {
+     sources += [
+       "dxgi_shared_handle_manager.cc",
+       "dxgi_shared_handle_manager.h",
++      "ignis_start_shaders.cc",
++      "ignis_start_shaders.h",
+       "shared_image/d3d11_image_same_adapter_copy_strategy.cc",
+       "shared_image/d3d11_image_same_adapter_copy_strategy.h",
+       "shared_image/d3d_access_object.h",
+diff --git a/gpu/command_buffer/service/dawn_caching_interface.cc b/gpu/command_buffer/service/dawn_caching_interface.cc
+index 645a1eb5b1e732157a985b8550a40b5176ccaf64..998984e0c88f1de467a397ce7c0cd9848851e42c 100644
+--- a/gpu/command_buffer/service/dawn_caching_interface.cc
++++ b/gpu/command_buffer/service/dawn_caching_interface.cc
+@@ -18,6 +18,7 @@
+ #include "base/trace_event/memory_dump_request_args.h"
+ #include "base/trace_event/trace_event.h"
+ #include "gpu/config/gpu_preferences.h"
++#include "gpu/config/ignis_game_tier.h"
+ #include "net/base/io_buffer.h"
+ 
+ namespace wgpu::detail {
+@@ -111,6 +112,15 @@ void DawnInMemoryCache::StoreData(std::string_view key,
+   }
+ }
+ 
++std::unique_ptr<DawnCachingInterface> ChooseIgnisCache(
++    std::string_view isolation_key,
++    std::unique_ptr<DawnCachingInterface> usual,
++    std::unique_ptr<DawnCachingInterface> game) {
++  return game && isolation_key.starts_with(kIgnisGameTierKeyPrefix)
++             ? std::move(game)
++             : std::move(usual);
++}
++
+ DawnCachingInterfaceFactory::DawnCachingInterfaceFactory(BackendFactory factory)
+     : backend_factory_(factory) {
+   if (base::SingleThreadTaskRunner::HasCurrentDefault()) {
+@@ -142,14 +152,17 @@ DawnCachingInterfaceFactory::CreateInstance() {
+ 
+ scoped_refptr<MemoryCache> DawnCachingInterfaceFactory::GetOrCreateMemoryCache(
+     const gpu::GpuDiskCacheHandle& handle) {
+-  DCHECK(gpu::GetHandleType(handle) == gpu::GpuDiskCacheType::kDawnWebGPU ||
+-         gpu::GetHandleType(handle) == gpu::GpuDiskCacheType::kDawnGraphite);
++  DCHECK(gpu::GetHandleType(handle) != gpu::GpuDiskCacheType::kGlShaders);
+ 
+   if (const auto it = backends_.find(handle); it != backends_.end()) {
+     return it->second;
+   }
+ 
+-  scoped_refptr<MemoryCache> backend = backend_factory_.Run();
++  scoped_refptr<MemoryCache> backend =
++      gpu::GetHandleType(handle) == gpu::GpuDiskCacheType::kIgnisGameWebGPU
++          ? base::MakeRefCounted<MemoryCache>(GetIgnisGameDiskCacheSize(),
++                                              "DawnCachingInterface::CacheHit")
++          : backend_factory_.Run();
+   if (backend != nullptr) {
+     backend->OnUpdateMemoryLimit(current_memory_limit_);
+     backends_[handle] = backend;
+@@ -160,8 +173,7 @@ scoped_refptr<MemoryCache> DawnCachingInterfaceFactory::GetOrCreateMemoryCache(
+ 
+ void DawnCachingInterfaceFactory::ReleaseHandle(
+     const gpu::GpuDiskCacheHandle& handle) {
+-  DCHECK(gpu::GetHandleType(handle) == gpu::GpuDiskCacheType::kDawnWebGPU ||
+-         gpu::GetHandleType(handle) == gpu::GpuDiskCacheType::kDawnGraphite);
++  DCHECK(gpu::GetHandleType(handle) != gpu::GpuDiskCacheType::kGlShaders);
+ 
+   backends_.erase(handle);
+ }
+@@ -179,7 +191,8 @@ void DawnCachingInterfaceFactory::OnReleaseMemory(
+   current_memory_limit_ = memory_limit;
+   for (auto& [key, backend] : backends_) {
+     CHECK(std::holds_alternative<GpuDiskCacheDawnGraphiteHandle>(key) ||
+-          std::holds_alternative<GpuDiskCacheDawnWebGPUHandle>(key));
++          std::holds_alternative<GpuDiskCacheDawnWebGPUHandle>(key) ||
++          std::holds_alternative<GpuDiskCacheIgnisGameHandle>(key));
+     backend->OnReleaseMemory(memory_limit);
+   }
+ }
+diff --git a/gpu/command_buffer/service/dawn_caching_interface.h b/gpu/command_buffer/service/dawn_caching_interface.h
+index 260cf205aaf77dab385e5021f2bbf4d74834305e..76de3c4c9eb619b2b4355eee9a311a8f551b3616 100644
+--- a/gpu/command_buffer/service/dawn_caching_interface.h
++++ b/gpu/command_buffer/service/dawn_caching_interface.h
+@@ -101,6 +101,14 @@ class GPU_GLES2_EXPORT DawnInMemoryCache : public DawnCachingInterface {
+   CacheBlobCallback cache_blob_callback_;
+ };
+ 
++// Which cache a page gets: `game` only if its isolation key says that it has
++// Ignis' game tier. The browser process makes the key, and it has the same
++// limit as the cache on disk. `game` is null if this can be no page of a game.
++GPU_GLES2_EXPORT std::unique_ptr<DawnCachingInterface> ChooseIgnisCache(
++    std::string_view isolation_key,
++    std::unique_ptr<DawnCachingInterface> usual,
++    std::unique_ptr<DawnCachingInterface> game);
++
+ // Factory class for producing and managing DawnInMemoryCaches.
+ // Creating/using caching interfaces through the factory guarantees that we will
+ // not run into issues where backends are being initialized with the same
+diff --git a/gpu/command_buffer/service/dawn_context_provider.cc b/gpu/command_buffer/service/dawn_context_provider.cc
+index 33fffd969c826b0d0f199b579912ecc7a24d7e84..88ab6ba811fb7378e23bbaea92bdb84d0cdb7ef3 100644
+--- a/gpu/command_buffer/service/dawn_context_provider.cc
++++ b/gpu/command_buffer/service/dawn_context_provider.cc
+@@ -40,6 +40,7 @@
+ #include "components/crash/core/common/crash_key.h"
+ #include "gpu/command_buffer/service/dawn_instance.h"
+ #include "gpu/command_buffer/service/dawn_platform.h"
++#include "gpu/command_buffer/service/ignis_start_shaders.h"
+ #include "gpu/command_buffer/service/skia_utils.h"
+ #include "gpu/config/gpu_driver_bug_workaround_type.h"
+ #include "gpu/config/gpu_finch_features.h"
+@@ -275,7 +276,11 @@ std::vector<const char*> GetEnabledToggles(
+ 
+   if (backend_type == wgpu::BackendType::D3D11 ||
+       backend_type == wgpu::BackendType::D3D12) {
+-    if (features::SkiaGraphiteDawnDisableD3DShaderOptimizations()) {
++    // Ignis fast start: a game start does not wait for the optimiser of the old
++    // Direct3D compiler. Only the browser's own drawing; the graphics driver
++    // still optimises what it gets.
++    if (features::SkiaGraphiteDawnDisableD3DShaderOptimizations() ||
++        IsIgnisGameStart()) {
+       enabled_toggles.push_back("d3d_skip_shader_optimizations");
+     }
+   }
+diff --git a/gpu/command_buffer/service/dawn_platform.cc b/gpu/command_buffer/service/dawn_platform.cc
+index d8d80ed343d857ac62825c31aa311969a5934dae..b7ea1a39cfc7004727bec922a565147f1abea4ab 100644
+--- a/gpu/command_buffer/service/dawn_platform.cc
++++ b/gpu/command_buffer/service/dawn_platform.cc
+@@ -4,19 +4,27 @@
+ 
+ #include "gpu/command_buffer/service/dawn_platform.h"
+ 
++#include <algorithm>
++#include <limits>
+ #include <mutex>
+ #include <string_view>
+ 
+ #include "base/compiler_specific.h"
++#include "base/containers/circular_deque.h"
+ #include "base/containers/fixed_flat_map.h"
++#include "base/feature_list.h"
++#include "base/memory/ref_counted.h"
+ #include "base/metrics/histogram.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/rand_util.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_util.h"
++#include "base/synchronization/lock.h"
+ #include "base/synchronization/waitable_event.h"
++#include "base/system/sys_info.h"
+ #include "base/task/post_job.h"
+ #include "base/task/thread_pool.h"
++#include "base/thread_annotations.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #include "gpu/config/gpu_finch_features.h"
+@@ -91,10 +99,80 @@ class AsyncJobHandle : public dawn::platform::JobHandle {
+   base::JobHandle job_handle_;
+ };
+ 
++#if BUILDFLAG(IS_WIN)
++// Ignis: a game that asks for 50 pipelines at once fills
++// every processor with the shader compiler. The threads of the graphics driver
++// that send the pictures out then wait 50 ms and more for a processor, and the
++// game stands still. So the first half second of such a burst leaves half of
++// the processors free. A longer one is a loading screen and gets them all.
++// Not done with a lower priority: on a busy computer such threads can get no
++// time at all.
++//
++// Tasks start in the order in which they were posted. A task can wait for an
++// earlier one (a pipeline for its shader module), which then runs already.
++class BurstLimiter : public base::RefCountedThreadSafe<BurstLimiter> {
++ public:
++  BurstLimiter() = default;
++
++  void Post(base::OnceClosure task) {
++    base::AutoLock lock(lock_);
++    const base::TimeTicks now = base::TimeTicks::Now();
++    if (running_ == 0 && now - last_end_ > kPauseBetweenBursts) {
++      burst_start_ = now;
++    }
++    waiting_.push_back(std::move(task));
++    StartWaiting(now);
++  }
++
++ private:
++  friend class base::RefCountedThreadSafe<BurstLimiter>;
++  ~BurstLimiter() = default;
++
++  static constexpr base::TimeDelta kLimitedTime = base::Milliseconds(500);
++  static constexpr base::TimeDelta kPauseBetweenBursts =
++      base::Milliseconds(250);
++
++  void StartWaiting(base::TimeTicks now) EXCLUSIVE_LOCKS_REQUIRED(lock_) {
++    const size_t most =
++        now - burst_start_ < kLimitedTime
++            ? std::max<size_t>(1, base::SysInfo::NumberOfProcessors() / 2)
++            : std::numeric_limits<size_t>::max();
++    while (!waiting_.empty() && running_ < most) {
++      ++running_;
++      base::ThreadPool::PostTask(
++          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++          base::BindOnce(&BurstLimiter::Run, this,
++                         std::move(waiting_.front())));
++      waiting_.pop_front();
++    }
++  }
++
++  void Run(base::OnceClosure task) {
++    std::move(task).Run();
++    base::AutoLock lock(lock_);
++    --running_;
++    last_end_ = base::TimeTicks::Now();
++    StartWaiting(last_end_);
++  }
++
++  base::Lock lock_;
++  base::circular_deque<base::OnceClosure> waiting_ GUARDED_BY(lock_);
++  size_t running_ GUARDED_BY(lock_) = 0;
++  base::TimeTicks burst_start_ GUARDED_BY(lock_);
++  base::TimeTicks last_end_ GUARDED_BY(lock_);
++};
++#endif  // BUILDFLAG(IS_WIN)
++
+ class AsyncWorkerTaskPool : public dawn::platform::WorkerTaskPool {
+  public:
+-  explicit AsyncWorkerTaskPool(gl::ProgressReporter* progress_reporter)
+-      : progress_reporter_(progress_reporter) {}
++  AsyncWorkerTaskPool(gl::ProgressReporter* progress_reporter, bool for_pages)
++      : progress_reporter_(progress_reporter) {
++#if BUILDFLAG(IS_WIN)
++    if (for_pages && base::FeatureList::IsEnabled(features::kIgnisFastStart)) {
++      limiter_ = base::MakeRefCounted<BurstLimiter>();
++    }
++#endif
++  }
+   ~AsyncWorkerTaskPool() override = default;
+ 
+   std::unique_ptr<dawn::platform::WaitableEvent> PostWorkerTask(
+@@ -102,6 +180,14 @@ class AsyncWorkerTaskPool : public dawn::platform::WorkerTaskPool {
+       void* user_data) override {
+     std::unique_ptr<AsyncWaitableEvent> waitable_event =
+         std::make_unique<AsyncWaitableEvent>();
++#if BUILDFLAG(IS_WIN)
++    if (limiter_) {
++      limiter_->Post(base::BindOnce(&RunWorkerTask, callback, user_data,
++                                    progress_reporter_,
++                                    waitable_event->GetWaitableEventImpl()));
++      return waitable_event;
++    }
++#endif
+     base::ThreadPool::PostTask(
+         FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
+         base::BindOnce(&RunWorkerTask, callback, user_data, progress_reporter_,
+@@ -147,6 +233,11 @@ class AsyncWorkerTaskPool : public dawn::platform::WorkerTaskPool {
+   }
+ 
+   const raw_ptr<gl::ProgressReporter> progress_reporter_;
++#if BUILDFLAG(IS_WIN)
++  // Null for the browser's own drawing, which has few pipelines and needs them
++  // for the next picture.
++  scoped_refptr<BurstLimiter> limiter_;
++#endif
+ };
+ 
+ void RecordDelayedUMA(scoped_refptr<DawnPlatform::CacheCountsMap> cache_map,
+@@ -318,7 +409,8 @@ void DawnPlatform::HistogramBoolean(const char* name, bool sample) {
+ 
+ std::unique_ptr<dawn::platform::WorkerTaskPool>
+ DawnPlatform::CreateWorkerTaskPool() {
+-  return std::make_unique<AsyncWorkerTaskPool>(progress_reporter_);
++  return std::make_unique<AsyncWorkerTaskPool>(
++      progress_reporter_, /*for_pages=*/uma_prefix_ == "GPU.WebGPU.");
+ }
+ 
+ bool DawnPlatform::IsFeatureEnabled(dawn::platform::Features feature) {
+diff --git a/gpu/command_buffer/service/ignis_start_shaders.cc b/gpu/command_buffer/service/ignis_start_shaders.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5690c7f9a5087583065b441a1d851272d258a3eb
+--- /dev/null
++++ b/gpu/command_buffer/service/ignis_start_shaders.cc
+@@ -0,0 +1,133 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "gpu/command_buffer/service/ignis_start_shaders.h"
++
++#include <functional>
++#include <iterator>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/feature_list.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "gpu/command_buffer/service/graphite_shared_context.h"
++#include "gpu/config/gpu_finch_features.h"
++#include "third_party/skia/include/core/SkData.h"
++#include "third_party/skia/include/gpu/graphite/PrecompileContext.h"
++
++namespace gpu {
++namespace {
++
++// Skia's own keys (skgpu::graphite::ContextOptions::fPipelineCachingCallback)
++// of the pipelines a game window's first picture uses, the slowest first. Skia
++// refuses a key of another version; the label is compared too, so that a key
++// that means something else after an update is left out. How to print them
++// again.
++struct StartShader {
++  const char* label;
++  const char* key;
++};
++constexpr StartShader kStartShaders[] = {
++    {"RP((BGRA8+D24_S8 x4->1).rgba) + AnalyticRRectRenderStep + SolidColor "
++     "SrcOver ",
++     "736B696170697065030000000200000004000000FFFFFFFF02000000FEFFFFFF3D000000"
++     "0401011A0100021A0401013210320420646E65"},
++    {"RP((BGRA8+D24_S8 x4->1).rgba) + TessellateStrokesRenderStep[Fill] + "
++     "SolidColor Src ",
++     "736B696170697065030000001300000004000000FFFFFFFF02000000FEFFFFFF3B000000"
++     "0401011A0100021A0401013210320420646E65"},
++    {"RP((BGRA8+D16 x1).rgba) + PerEdgeAAQuadRenderStep + "
++     "LocalMatrix[CoordNormalize[HardwareImage(0)]+PreAlpha] SrcOver ",
++     "736B696170697065030000000500000009000000FFFFFFFF150000003600000020000000"
++     "1A000000FFFFFFFF29000000FEFFFFFF3D0000000100001A010000000101013010320120"
++     "646E65"},
++    {"RP((BGRA8+D24_S8 x4->1).rgba) + CoverBoundsRenderStep[NonAAFill] + "
++     "LocalMatrix[CoordNormalize[HardwareImage(0)]+PreAlpha] SrcOver ",
++     "736B696170697065030000000600000009000000FFFFFFFF150000003600000020000000"
++     "1A000000FFFFFFFF29000000FEFFFFFF3D0000000401011A0100021A0401013210320420"
++     "646E65"},
++    {"RP((BGRA8+D24_S8 x4->1).rgba) + BitmapTextRenderStep[Mask] + SolidColor "
++     "SrcOver ",
++     "736B696170697065030000000A00000004000000FFFFFFFF02000000FEFFFFFF3D000000"
++     "0401011A0100021A0401013210320420646E65"},
++    {"RP((BGRA8+D16 x1).rgba) + CoverBoundsRenderStep[NonAAFill] + SolidColor "
++     "Src ",
++     "736B696170697065030000000600000004000000FFFFFFFF02000000FEFFFFFF3B000000"
++     "0100001A010000000101013010320120646E65"},
++    {"RP((BGRA8+D24_S8 x4->1).rgba) + CoverBoundsRenderStep[NonAAFill] + "
++     "SolidColor Src ",
++     "736B696170697065030000000600000004000000FFFFFFFF02000000FEFFFFFF3B000000"
++     "0401011A0100021A0401013210320420646E65"},
++    {"RP((BGRA8+D16 x1).rgba) + CoverBoundsRenderStep[NonAAFill] + "
++     "LocalMatrix[CoordNormalize[HardwareImage(0)]+PreAlpha] Src ",
++     "736B696170697065030000000600000009000000FFFFFFFF150000003600000020000000"
++     "1A000000FFFFFFFF29000000FEFFFFFF3B0000000100001A010000000101013010320120"
++     "646E65"},
++    {"RP((BGRA8+D16 x1).rgba) + CoverBoundsRenderStep[NonAAFill] + "
++     "LocalMatrix[CoordNormalize[HardwareImage(0)]+PreAlpha] SrcOver ",
++     "736B696170697065030000000600000009000000FFFFFFFF150000003600000020000000"
++     "1A000000FFFFFFFF29000000FEFFFFFF3D0000000100001A010000000101013010320120"
++     "646E65"},
++    {"RP((BGRA8+D16 x1).rgba) + BitmapTextRenderStep[Mask] + SolidColor "
++     "SrcOver ",
++     "736B696170697065030000000A00000004000000FFFFFFFF02000000FEFFFFFF3D000000"
++     "0100001A010000000101013010320120646E65"},
++};
++
++// Skia allows a PrecompileContext on one thread at a time only, so each shader
++// has its own.
++void PrepareOne(std::unique_ptr<skgpu::graphite::PrecompileContext> context,
++                const StartShader& shader) {
++  std::vector<uint8_t> key;
++  CHECK(base::HexStringToBytes(shader.key, &key));
++  sk_sp<SkData> data = SkData::MakeWithCopy(key.data(), key.size());
++  const std::string label = context->getPipelineLabel(data);
++  const bool fits = label == shader.label;
++  VLOG(1) << "Ignis start shader " << (fits ? "made: " : "LEFT OUT: ")
++          << shader.label << (fits ? "" : " is now ") << (fits ? "" : label);
++  if (fits) {
++    context->precompile(std::move(data));
++  }
++}
++
++}  // namespace
++
++bool IsIgnisGameStart() {
++  const base::CommandLine* line = base::CommandLine::ForCurrentProcess();
++  return base::FeatureList::IsEnabled(features::kIgnisFastStart) &&
++         (line->HasSwitch("ignis-game-start") ||
++          line->HasSwitch("ignis-sealed"));
++}
++
++void PrepareIgnisStartShaders(GraphiteSharedContext* context) {
++  static bool done = false;
++  if (done || !IsIgnisGameStart()) {
++    return;
++  }
++  done = true;
++  // Three at a time: all ten at once took the processor away from the start
++  // itself.
++  scoped_refptr<base::SequencedTaskRunner> chains[3];
++  for (auto& chain : chains) {
++    chain = base::ThreadPool::CreateSequencedTaskRunner(
++        {base::TaskPriority::USER_VISIBLE,
++         base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN});
++  }
++  size_t n = 0;
++  for (const StartShader& shader : kStartShaders) {
++    chains[n++ % std::size(chains)]->PostTask(
++        FROM_HERE, base::BindOnce(&PrepareOne, context->makePrecompileContext(),
++                                  std::cref(shader)));
++  }
++}
++
++}  // namespace gpu
+diff --git a/gpu/command_buffer/service/ignis_start_shaders.h b/gpu/command_buffer/service/ignis_start_shaders.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..08c001163481df21ce0a0ab06b60e5d500a748ca
+--- /dev/null
++++ b/gpu/command_buffer/service/ignis_start_shaders.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef GPU_COMMAND_BUFFER_SERVICE_IGNIS_START_SHADERS_H_
++#define GPU_COMMAND_BUFFER_SERVICE_IGNIS_START_SHADERS_H_
++
++namespace gpu {
++
++class GraphiteSharedContext;
++
++// Ignis fast start. On the first start of a game the
++// graphics process translates the shaders of the browser's own drawing (title
++// bar, page into the window), and the page's first request to the graphics card
++// waits behind that.
++
++// True in the graphics process of a game start: an --app window or the sealed
++// runtime.
++bool IsIgnisGameStart();
++
++// Starts those translations on helper threads as soon as Graphite's context
++// exists, not when the first picture is drawn. Once for each graphics process,
++// only for a game start. A drawing that needs a shader which is under way waits
++// for it; Skia never makes the same one twice.
++void PrepareIgnisStartShaders(GraphiteSharedContext* context);
++
++}  // namespace gpu
++
++#endif  // GPU_COMMAND_BUFFER_SERVICE_IGNIS_START_SHADERS_H_
+diff --git a/gpu/command_buffer/service/shared_context_state.cc b/gpu/command_buffer/service/shared_context_state.cc
+index 17f1eb2c76f9e62c549cd842f5f2cbd72d3231c6..350a4c7745dc32c59921596d79ed2ba3bbb44bc4 100644
+--- a/gpu/command_buffer/service/shared_context_state.cc
++++ b/gpu/command_buffer/service/shared_context_state.cc
+@@ -32,6 +32,7 @@
+ #include "gpu/command_buffer/service/graphite_cache_controller.h"
+ #include "gpu/command_buffer/service/graphite_image_provider.h"
+ #include "gpu/command_buffer/service/graphite_precompile.h"
++#include "gpu/command_buffer/service/ignis_start_shaders.h"
+ #include "gpu/command_buffer/service/service_transfer_cache.h"
+ #include "gpu/command_buffer/service/service_utils.h"
+ #include "gpu/command_buffer/service/skia_utils.h"
+@@ -651,6 +652,10 @@ bool SharedContextState::InitializeGraphite(
+     return false;
+   }
+ 
++#if BUILDFLAG(IS_WIN)
++  PrepareIgnisStartShaders(graphite_shared_context);
++#endif
++
+   if (gpu_preferences.perform_graphite_precompilation) {
+     InitiatePrecompilation(graphite_shared_context);
+ 
+diff --git a/gpu/command_buffer/service/webgpu_decoder.h b/gpu/command_buffer/service/webgpu_decoder.h
+index 25bc1a9dc305f842b2e5d2d23cd9914d36e2a27a..7df513352fde3de6166efce1421109e2f00f6bea 100644
+--- a/gpu/command_buffer/service/webgpu_decoder.h
++++ b/gpu/command_buffer/service/webgpu_decoder.h
+@@ -35,6 +35,8 @@ class DawnCachingInterfaceFactory;
+ struct DawnCacheOptions {
+   raw_ptr<DawnCachingInterfaceFactory> caching_interface_factory = nullptr;
+   std::optional<GpuDiskCacheHandle> handle = {};
++  // Of the type kIgnisGameWebGPU: ChooseIgnisCache().
++  std::optional<GpuDiskCacheHandle> game_handle = {};
+ };
+ 
+ class GPU_GLES2_EXPORT WebGPUDecoder : public DecoderContext,
+diff --git a/gpu/command_buffer/service/webgpu_decoder_impl.cc b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+index 0b5403b01dfc372d6fc97fc78ce106c146ed75c4..59f4620f51c72ea555f247c42302d4416ae9af87 100644
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -165,6 +165,7 @@ class WebGPUDecoderImpl final : public WebGPUDecoder {
+       const GpuPreferences& gpu_preferences,
+       scoped_refptr<SharedContextState> shared_context_state,
+       std::unique_ptr<DawnCachingInterface> dawn_caching_interface,
++      std::unique_ptr<DawnCachingInterface> game_caching_interface,
+       scoped_refptr<DawnInstance> dawn_instance,
+       IsolationKeyProvider* isolation_key_provider);
+ 
+@@ -443,6 +444,8 @@ class WebGPUDecoderImpl final : public WebGPUDecoder {
+       shared_image_representation_factory_;
+ 
+   std::unique_ptr<DawnCachingInterface> dawn_caching_interface_;
++  // Until the isolation key is known: ChooseIgnisCache().
++  std::unique_ptr<DawnCachingInterface> game_caching_interface_;
+   scoped_refptr<DawnInstance> dawn_instance_;
+   std::unique_ptr<DawnServiceMemoryTransferService> memory_transfer_service_;
+ 
+@@ -1109,6 +1112,7 @@ std::unique_ptr<WebGPUDecoder> CreateWebGPUDecoderImpl(
+   // writing to disk is enabled. Otherwise pass an incognito in-memory version.
+   std::unique_ptr<webgpu::DawnCachingInterface> dawn_caching_interface =
+       nullptr;
++  std::unique_ptr<webgpu::DawnCachingInterface> game_caching_interface;
+   if (auto* caching_interface_factory =
+           dawn_cache_options.caching_interface_factory.get()) {
+     if (dawn_cache_options.handle) {
+@@ -1121,13 +1125,21 @@ std::unique_ptr<WebGPUDecoder> CreateWebGPUDecoderImpl(
+     } else {
+       dawn_caching_interface = caching_interface_factory->CreateInstance();
+     }
++    if (dawn_cache_options.game_handle) {
++      game_caching_interface = caching_interface_factory->CreateInstance(
++          *dawn_cache_options.game_handle,
++          base::BindRepeating(&DecoderClient::CacheBlob,
++                              base::Unretained(client),
++                              gpu::GpuDiskCacheType::kIgnisGameWebGPU));
++    }
+   }
+ 
+   return std::make_unique<WebGPUDecoderImpl>(
+       client, command_buffer_service, shared_image_manager,
+       std::move(memory_tracker), outputter, gpu_preferences,
+       std::move(shared_context_state), std::move(dawn_caching_interface),
+-      std::move(dawn_instance), isolation_key_provider);
++      std::move(game_caching_interface), std::move(dawn_instance),
++      isolation_key_provider);
+ }
+ 
+ WebGPUDecoderImpl::WebGPUDecoderImpl(
+@@ -1139,6 +1151,7 @@ WebGPUDecoderImpl::WebGPUDecoderImpl(
+     const GpuPreferences& gpu_preferences,
+     scoped_refptr<SharedContextState> shared_context_state,
+     std::unique_ptr<DawnCachingInterface> dawn_caching_interface,
++    std::unique_ptr<DawnCachingInterface> game_caching_interface,
+     scoped_refptr<DawnInstance> dawn_instance,
+     IsolationKeyProvider* isolation_key_provider)
+     : WebGPUDecoder(client, command_buffer_service, outputter),
+@@ -1151,6 +1164,10 @@ WebGPUDecoderImpl::WebGPUDecoderImpl(
+           base::FeatureList::IsEnabled(features::kWebGPUBlobCache)
+               ? std::move(dawn_caching_interface)
+               : nullptr),
++      game_caching_interface_(
++          base::FeatureList::IsEnabled(features::kWebGPUBlobCache)
++              ? std::move(game_caching_interface)
++              : nullptr),
+       dawn_instance_(std::move(dawn_instance)),
+       memory_transfer_service_(new DawnServiceMemoryTransferService(this)),
+       wire_serializer_(new DawnServiceSerializer(client)),
+@@ -2602,6 +2619,9 @@ void WebGPUDecoderImpl::OnGetIsolationKey(const std::string& isolation_key) {
+   DCHECK(!isolation_key_.has_value());
+   isolation_key_ = isolation_key;
+   game_tier_ = isolation_key.starts_with(kIgnisGameTierKeyPrefix);
++  dawn_caching_interface_ =
++      ChooseIgnisCache(isolation_key, std::move(dawn_caching_interface_),
++                       std::move(game_caching_interface_));
+ 
+   for (auto& callback : deferred_request_adapter_callbacks_) {
+     std::move(callback).Run(true);
+diff --git a/gpu/config/BUILD.gn b/gpu/config/BUILD.gn
+index aa4948314a645e482c371aac32403b7478b0d85f..0d674f0ab0163d814e57fdb7b13ce5e1a1a508a3 100644
+--- a/gpu/config/BUILD.gn
++++ b/gpu/config/BUILD.gn
+@@ -79,6 +79,13 @@ action("workaround_list") {
+   }
+ }
+ 
++if (is_win) {
++  # Also for chrome.exe, which cannot link the component.
++  source_set("ignis_start_adapter") {
++    sources = [ "ignis_start_adapter_win.h" ]
++  }
++}
++
+ component("config") {
+   sources = [
+     "device_perf_info.cc",
+@@ -187,10 +194,15 @@ component("config") {
+   if (is_win) {
+     sources += [
+       "gpu_info_collector_win.cc",
++      "ignis_fast_start_win.cc",
++      "ignis_fast_start_win.h",
+       "ignis_upscale_preload.cc",
+       "ignis_upscale_preload.h",
+     ]
+-    deps += [ "//third_party/microsoft_dxheaders:dxguids" ]
++    deps += [
++      ":ignis_start_adapter",
++      "//third_party/microsoft_dxheaders:dxguids",
++    ]
+     libs = [ "dxgi.lib" ]
+   }
+   if (is_mac) {
+diff --git a/gpu/config/gpu_finch_features.cc b/gpu/config/gpu_finch_features.cc
+index b94375c3eabfd6ddecca74717fc11638c6ff4bf2..f6a67e233ff90c4c0172be91f71069d44182a1c2 100644
+--- a/gpu/config/gpu_finch_features.cc
++++ b/gpu/config/gpu_finch_features.cc
+@@ -879,6 +879,8 @@ BASE_FEATURE(kSendGPUChannelEarly, base::FEATURE_DISABLED_BY_DEFAULT);
+ const base::FeatureParam<bool> kSendGPUChannelEarlyTopChromeOnly{
+     &kSendGPUChannelEarly, "for_topchrome_webui_only", false};
+ 
++BASE_FEATURE(kIgnisFastStart, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ // Enables Ganesh/Vulkan MSAA support on Imagination (PowerVR) GPUs.
+ BASE_FEATURE(kVulkanImaginationMSAA, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+diff --git a/gpu/config/gpu_finch_features.h b/gpu/config/gpu_finch_features.h
+index a9f4a463280205c242a38d60f6808444cc216eea..0e26e12622888a5b1b48d071b13e19ad79cd0411 100644
+--- a/gpu/config/gpu_finch_features.h
++++ b/gpu/config/gpu_finch_features.h
+@@ -284,6 +284,19 @@ GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSendGPUChannelEarly);
+ GPU_CONFIG_EXPORT extern const base::FeatureParam<bool>
+     kSendGPUChannelEarlyTopChromeOnly;
+ 
++// Ignis: a game's first picture sooner.
++// For game starts: an --app window, and the sealed runtime (--ignis-app,
++// children: --ignis-sealed). The installed copy of a sealed game is checked
++// without loading it into a hidden page, a renderer starts next to the window,
++// and a sealed game's own profile keeps 256 MB of translated shaders instead of
++// 6 MB. On Windows the graphics driver, the upscaler's question to it and the
++// shaders of the window's own picture start early on other threads.
++// For every page on Windows: many pipelines made at once leave processors free
++// for the pictures (BurstLimiter in dawn_platform.cc). Otherwise the normal
++// browser is unchanged.
++GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kIgnisFastStart);
++inline constexpr size_t kIgnisGameShaderCacheBytes = 256 * 1024 * 1024;
++
+ GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kVulkanImaginationMSAA);
+ 
+ GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kWrappedSkiaBackingExclusiveAccess);
+diff --git a/gpu/config/gpu_info.cc b/gpu/config/gpu_info.cc
+index 3a8c6620495807e88fb0eebaf39a4b21a72cde4e..10da4d9f7ab34bd4dba85de6fe5ffc3091b50fac 100644
+--- a/gpu/config/gpu_info.cc
++++ b/gpu/config/gpu_info.cc
+@@ -279,6 +279,9 @@ void GPUInfo::EnumerateFields(Enumerator* enumerator) const {
+     bool in_process_gpu;
+     bool passthrough_cmd_decoder;
+     bool can_support_threaded_texture_mailbox;
++#if BUILDFLAG(IS_WIN)
++    std::string ignis_upscale_question;
++#endif
+     bool is_asan;
+     bool is_clang_coverage;
+     uint32_t target_cpu_bits;
+diff --git a/gpu/config/gpu_info.h b/gpu/config/gpu_info.h
+index b82f39697fd4823a8db2143d7741225c58b6f5d3..9851af7d5029eb321dd2d6f9eb23073ae6dcfc82 100644
+--- a/gpu/config/gpu_info.h
++++ b/gpu/config/gpu_info.h
+@@ -410,6 +410,11 @@ struct GPU_CONFIG_EXPORT GPUInfo {
+   // is only implemented on Android.
+   bool can_support_threaded_texture_mailbox = false;
+ 
++#if BUILDFLAG(IS_WIN)
++  // Ignis: see TakeIgnisUpscaleQuestion() in ignis_fast_start_win.h.
++  std::string ignis_upscale_question;
++#endif
++
+ // Whether the browser was built with ASAN or not.
+ #if defined(ADDRESS_SANITIZER)
+   bool is_asan = true;
+diff --git a/gpu/config/gpu_preferences.cc b/gpu/config/gpu_preferences.cc
+index 24d1c35938d33324da550010870cb1dd18fe6384..6b0dba37019396279b96cbd6673ff72b7d138326 100644
+--- a/gpu/config/gpu_preferences.cc
++++ b/gpu/config/gpu_preferences.cc
+@@ -44,6 +44,18 @@ size_t GetDefaultGpuDiskCacheSize() {
+       GetCustomGpuCacheSizeBytesIfExists(switches::kGpuDiskCacheSizeKB);
+   if (custom_cache_size) {
+     cache_size = custom_cache_size;
++  } else if (base::FeatureList::GetInstance() &&
++             base::FeatureList::IsEnabled(features::kIgnisFastStart) &&
++             (base::CommandLine::ForCurrentProcess()->HasSwitch("ignis-app") ||
++              base::CommandLine::ForCurrentProcess()->HasSwitch(
++                  "ignis-sealed"))) {
++    // A sealed game runs in a profile of its own (components/ignis/lockdown):
++    // no other site shares or evicts this cache, and a big game's translated
++    // shaders do not fit into 6 MB. The browser (disk) and the GPU process
++    // (memory) both ask here: the sealed runtime passes --ignis-sealed to
++    // every child. Switch names as in components/ignis/lockdown, which gpu/
++    // cannot include.
++    cache_size = features::kIgnisGameShaderCacheBytes;
+   } else {
+     cache_size = kDefaultMaxProgramCacheMemoryBytes;
+   }
+@@ -59,6 +71,16 @@ size_t GetDefaultGpuDiskCacheSize() {
+   return cache_size;
+ }
+ 
++size_t GetIgnisGameDiskCacheSize() {
++#if !BUILDFLAG(IS_ANDROID)
++  if (const size_t custom =
++          GetCustomGpuCacheSizeBytesIfExists(switches::kGpuDiskCacheSizeKB)) {
++    return custom;
++  }
++#endif
++  return features::kIgnisGameShaderCacheBytes;
++}
++
+ std::string GrContextTypeToString(GrContextType type) {
+   switch (type) {
+     case GrContextType::kNone:
+diff --git a/gpu/config/gpu_preferences.h b/gpu/config/gpu_preferences.h
+index 9b3c33b7f38395ee996a6e41816de4ecfcb7497a..5975d521df52a22ea5de5c533f706015dcbde7c5 100644
+--- a/gpu/config/gpu_preferences.h
++++ b/gpu/config/gpu_preferences.h
+@@ -31,6 +31,9 @@ const size_t kLowEndMaxProgramCacheMemoryBytes = 128 * 1024;
+ 
+ GPU_CONFIG_EXPORT size_t GetDefaultGpuDiskCacheSize();
+ 
++// For GpuDiskCacheType::kIgnisGameWebGPU, on disk and in memory.
++GPU_CONFIG_EXPORT size_t GetIgnisGameDiskCacheSize();
++
+ enum class VulkanImplementationName : uint32_t {
+   kNone = 0,
+   kNative = 1,
+diff --git a/gpu/config/ignis_start_adapter_win.h b/gpu/config/ignis_start_adapter_win.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2965ba11c47d92e878faa513ea7b1aac75954495
+--- /dev/null
++++ b/gpu/config/ignis_start_adapter_win.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef GPU_CONFIG_IGNIS_START_ADAPTER_WIN_H_
++#define GPU_CONFIG_IGNIS_START_ADAPTER_WIN_H_
++
++#include <windows.h>
++
++#include <dxgi1_6.h>
++#include <wrl/client.h>
++
++// For chrome.exe and for chrome.dll, so it depends on nothing.
++namespace gpu {
++
++// The graphics card that this browser will draw on: the first one of the
++// system, or with `strong` the fastest one, as //ui/gl chooses them. Null if
++// that is Microsoft's software.
++inline Microsoft::WRL::ComPtr<IDXGIAdapter1> GetIgnisStartAdapter(bool strong) {
++  Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
++  HMODULE dxgi =
++      ::LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++  auto create_factory = reinterpret_cast<decltype(&::CreateDXGIFactory1)>(
++      dxgi ? ::GetProcAddress(dxgi, "CreateDXGIFactory1") : nullptr);
++  Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
++  if (!create_factory || FAILED(create_factory(IID_PPV_ARGS(&factory)))) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDXGIFactory6> factory6;
++  if (strong && SUCCEEDED(factory.As(&factory6))) {
++    factory6->EnumAdapterByGpuPreference(
++        0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter));
++  } else {
++    factory->EnumAdapters1(0, &adapter);
++  }
++  DXGI_ADAPTER_DESC1 desc = {};
++  if (!adapter || FAILED(adapter->GetDesc1(&desc)) ||
++      (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
++    return nullptr;
++  }
++  return adapter;
++}
++
++}  // namespace gpu
++
++#endif  // GPU_CONFIG_IGNIS_START_ADAPTER_WIN_H_
+diff --git a/gpu/config/ignis_upscale_preload.cc b/gpu/config/ignis_upscale_preload.cc
+index 51a564e19f1dec93545fd2483e37e42c9fbf3014..ccb6181d46996f6dd179aaae982910a912654baa 100644
+--- a/gpu/config/ignis_upscale_preload.cc
++++ b/gpu/config/ignis_upscale_preload.cc
+@@ -66,6 +66,7 @@
+ #include "gpu/config/gpu_info.h"
+ #include "gpu/config/gpu_info_collector.h"
+ #include "gpu/config/gpu_switches.h"
++#include "gpu/config/ignis_fast_start_win.h"
+ 
+ namespace gpu {
+ 
+@@ -84,6 +85,12 @@ base::FilePath& GetStore() {
+   return *store;
+ }
+ 
++// The GPUs that the store is for.
++GPUInfo& GetGpus() {
++  static base::NoDestructor<GPUInfo> gpus;
++  return *gpus;
++}
++
+ // The folder of this process for a copy. Empty if it has no sandbox.
+ base::FilePath& GetCopy() {
+   static base::NoDestructor<base::FilePath> copy;
+@@ -727,6 +734,7 @@ void PreloadIgnisUpscalers(const GPUInfo& known_gpu_info) {
+           CopyKernels));
+   if (has_nvidia_gpu && *libraries) {
+     FindStore(gpu_info, folder);
++    GetGpus() = gpu_info;
+     MakeCopyFolder();
+   }
+ }
+@@ -764,6 +772,10 @@ void IgnisWebGpuDevice::Count(int change) {
+   }
+ }
+ 
++base::FilePath GetIgnisKernelStore() {
++  return GetStore();
++}
++
+ void FillIgnisKernelStoreForTesting(
+     const base::FilePath& store,
+     base::FunctionRef<bool(IgnisSaveKernels)> make_small,
+@@ -789,7 +801,10 @@ void FillIgnisKernelStore() {
+   // Somebody may be at work, or play.
+   RunBehindOthers();
+   const bool can_start_libraries = ForbidPrograms();
+-  SetKernelFolder(GetStore());
++  if (can_start_libraries) {
++    SetKernelFolder(GetStore());
++    LearnIgnisUpscaleAnswer(GetGpus());
++  }
+   std::optional<KernelCompiler> compiler;
+   FillStore(
+       GetStore(),
+diff --git a/gpu/config/ignis_upscale_preload.h b/gpu/config/ignis_upscale_preload.h
+index b860b1e384dc292d3cdc7c8e008cb3c3575b667c..62ae9a8017b5afaadb4fcb3e8643b5c0c2857ee5 100644
+--- a/gpu/config/ignis_upscale_preload.h
++++ b/gpu/config/ignis_upscale_preload.h
+@@ -48,6 +48,10 @@ GPU_CONFIG_EXPORT void PreloadIgnisUpscalers(const GPUInfo& gpu_info);
+ // Those for the usual outputs wait for as long as a page has a WebGPU device.
+ GPU_CONFIG_EXPORT void FillIgnisKernelStore();
+ 
++// The folder of the kernels for this PC. Empty before PreloadIgnisUpscalers()
++// and without a GPU of NVIDIA.
++GPU_CONFIG_EXPORT base::FilePath GetIgnisKernelStore();
++
+ // Exists for each WebGPU device that a page has: see above. For the main thread
+ // of the GPU process.
+ class GPU_CONFIG_EXPORT IgnisWebGpuDevice {
+diff --git a/gpu/ipc/common/gpu_disk_cache_type.cc b/gpu/ipc/common/gpu_disk_cache_type.cc
+index 07fbc119ae221d33beae2640302b5860aacedcaa..355a0fb370607113410b69563302e9306133d339 100644
+--- a/gpu/ipc/common/gpu_disk_cache_type.cc
++++ b/gpu/ipc/common/gpu_disk_cache_type.cc
+@@ -21,6 +21,9 @@ std::ostream& operator<<(std::ostream& s, const GpuDiskCacheType& type) {
+     case GpuDiskCacheType::kDawnGraphite:
+       s << "gpu::GpuDiskCacheType::kDawnGraphite";
+       break;
++    case GpuDiskCacheType::kIgnisGameWebGPU:
++      s << "gpu::GpuDiskCacheType::kIgnisGameWebGPU";
++      break;
+   }
+   return s;
+ }
+@@ -36,6 +39,9 @@ std::ostream& operator<<(std::ostream& s, const GpuDiskCacheHandle& handle) {
+     case GpuDiskCacheType::kDawnGraphite:
+       s << "DawnGraphiteHandle(" << GetHandleValue(handle) << ")";
+       break;
++    case GpuDiskCacheType::kIgnisGameWebGPU:
++      s << "IgnisGameHandle(" << GetHandleValue(handle) << ")";
++      break;
+   }
+   return s;
+ }
+@@ -48,6 +54,8 @@ base::FilePath::StringType GetGpuDiskCacheSubdir(GpuDiskCacheType type) {
+       return FILE_PATH_LITERAL("DawnWebGPUCache");
+     case GpuDiskCacheType::kDawnGraphite:
+       return FILE_PATH_LITERAL("DawnGraphiteCache");
++    case GpuDiskCacheType::kIgnisGameWebGPU:
++      return FILE_PATH_LITERAL("IgnisGameShaderCache");
+   }
+   NOTREACHED();
+ }
+@@ -59,6 +67,9 @@ GpuDiskCacheType GetHandleType(const GpuDiskCacheHandle& handle) {
+   if (std::holds_alternative<gpu::GpuDiskCacheDawnWebGPUHandle>(handle)) {
+     return GpuDiskCacheType::kDawnWebGPU;
+   }
++  if (std::holds_alternative<gpu::GpuDiskCacheIgnisGameHandle>(handle)) {
++    return GpuDiskCacheType::kIgnisGameWebGPU;
++  }
+   DCHECK(std::holds_alternative<gpu::GpuDiskCacheDawnGraphiteHandle>(handle));
+   return GpuDiskCacheType::kDawnGraphite;
+ }
+@@ -70,6 +81,9 @@ int32_t GetHandleValue(const GpuDiskCacheHandle& handle) {
+   if (std::holds_alternative<gpu::GpuDiskCacheDawnWebGPUHandle>(handle)) {
+     return std::get<gpu::GpuDiskCacheDawnWebGPUHandle>(handle).value();
+   }
++  if (std::holds_alternative<gpu::GpuDiskCacheIgnisGameHandle>(handle)) {
++    return std::get<gpu::GpuDiskCacheIgnisGameHandle>(handle).value();
++  }
+   DCHECK(std::holds_alternative<gpu::GpuDiskCacheDawnGraphiteHandle>(handle));
+   return std::get<gpu::GpuDiskCacheDawnGraphiteHandle>(handle).value();
+ }
+diff --git a/gpu/ipc/common/gpu_disk_cache_type.h b/gpu/ipc/common/gpu_disk_cache_type.h
+index 4c8d9c74df2bc9dc91f61f6256e9fee4a67a1fdb..a6ef82630bca91fb7a29182dc090d9b35b992c5c 100644
+--- a/gpu/ipc/common/gpu_disk_cache_type.h
++++ b/gpu/ipc/common/gpu_disk_cache_type.h
+@@ -28,16 +28,20 @@ enum class GpuDiskCacheType {
+   kGlShaders,
+   kDawnWebGPU,
+   kDawnGraphite,
++  // WebGPU of the pages with Ignis' game tier (gpu/config/ignis_game_tier.h).
++  // It has more room, which other pages must not be able to fill or empty.
++  kIgnisGameWebGPU,
+ };
+ 
+ // Stream operator implemented for GpuDiskCacheType for debugging.
+ GPU_IPC_COMMON_EXPORT std::ostream& operator<<(std::ostream& s,
+                                                const GpuDiskCacheType& type);
+ 
+-static constexpr std::array<GpuDiskCacheType, 3> kGpuDiskCacheTypes = {
++static constexpr std::array<GpuDiskCacheType, 4> kGpuDiskCacheTypes = {
+     GpuDiskCacheType::kGlShaders,
+     GpuDiskCacheType::kDawnWebGPU,
+     GpuDiskCacheType::kDawnGraphite,
++    GpuDiskCacheType::kIgnisGameWebGPU,
+ };
+ GPU_IPC_COMMON_EXPORT base::FilePath::StringType GetGpuDiskCacheSubdir(
+     GpuDiskCacheType type);
+@@ -71,13 +75,21 @@ using GpuDiskCacheDawnGraphiteHandle =
+                  int32_t,
+                  std::numeric_limits<int32_t>::min(),
+                  1>;
++
++// Ignis game cache handles (1:1 per profile or installed app).
++using GpuDiskCacheIgnisGameHandle =
++    base::IdType<class GpuDiskCacheIgnisGame,
++                 int32_t,
++                 std::numeric_limits<int32_t>::min(),
++                 1>;
+ //
+ // Variant handle that encompasses all possible handles, and utilities.
+ //
+ using GpuDiskCacheHandle = std::variant<std::monostate,
+                                         GpuDiskCacheGlShaderHandle,
+                                         GpuDiskCacheDawnWebGPUHandle,
+-                                        GpuDiskCacheDawnGraphiteHandle>;
++                                        GpuDiskCacheDawnGraphiteHandle,
++                                        GpuDiskCacheIgnisGameHandle>;
+ GPU_IPC_COMMON_EXPORT GpuDiskCacheType
+ GetHandleType(const GpuDiskCacheHandle& handle);
+ GPU_IPC_COMMON_EXPORT int32_t GetHandleValue(const GpuDiskCacheHandle& handle);
+diff --git a/gpu/ipc/common/gpu_disk_cache_type.mojom b/gpu/ipc/common/gpu_disk_cache_type.mojom
+index a2dffc4b33d93b9702eeaa9bce1b39e2aeea3a96..3d76fb3d857ed19c2877150fd23b00c40148f100 100644
+--- a/gpu/ipc/common/gpu_disk_cache_type.mojom
++++ b/gpu/ipc/common/gpu_disk_cache_type.mojom
+@@ -9,6 +9,7 @@ enum GpuDiskCacheType {
+   kGlShaders,
+   kDawnWebGPU,
+   kDawnGraphite,
++  kIgnisGameWebGPU,
+ };
+ 
+ //
+@@ -30,6 +31,11 @@ struct GpuDiskCacheDawnGraphiteHandle {
+   int32 value;
+ };
+ 
++// Corresponds to C++ type gpu::GpuDiskCacheIgnisGameHandle
++struct GpuDiskCacheIgnisGameHandle {
++  int32 value;
++};
++
+ //
+ // Union handle
+ //
+@@ -39,4 +45,5 @@ union GpuDiskCacheHandle {
+   GpuDiskCacheGlShaderHandle gl_shader_handle;
+   GpuDiskCacheDawnWebGPUHandle dawn_webgpu_handle;
+   GpuDiskCacheDawnGraphiteHandle dawn_graphite_handle;
++  GpuDiskCacheIgnisGameHandle ignis_game_handle;
+ };
+\ No newline at end of file
+diff --git a/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.cc b/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.cc
+index b755033d3b2a393b9a329093c49e7046ed57f131..d1a737a0cdd9e63337cf011001ddb0cffc95a89a 100644
+--- a/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.cc
++++ b/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.cc
+@@ -21,6 +21,8 @@ EnumTraits<gpu::mojom::GpuDiskCacheType, gpu::GpuDiskCacheType>::ToMojom(
+       return gpu::mojom::GpuDiskCacheType::kDawnWebGPU;
+     case gpu::GpuDiskCacheType::kDawnGraphite:
+       return gpu::mojom::GpuDiskCacheType::kDawnGraphite;
++    case gpu::GpuDiskCacheType::kIgnisGameWebGPU:
++      return gpu::mojom::GpuDiskCacheType::kIgnisGameWebGPU;
+   }
+ 
+   NOTREACHED() << "Invalid gpu::GpuDiskCacheType: " << gpu_disk_cache_type;
+@@ -37,6 +39,8 @@ EnumTraits<gpu::mojom::GpuDiskCacheType, gpu::GpuDiskCacheType>::FromMojom(
+       return gpu::GpuDiskCacheType::kDawnWebGPU;
+     case gpu::mojom::GpuDiskCacheType::kDawnGraphite:
+       return gpu::GpuDiskCacheType::kDawnGraphite;
++    case gpu::mojom::GpuDiskCacheType::kIgnisGameWebGPU:
++      return gpu::GpuDiskCacheType::kIgnisGameWebGPU;
+     default:
+       break;
+   }
+@@ -81,6 +85,12 @@ bool UnionTraits<
+       *output = handle;
+       return ret;
+     }
++    case Tag::kIgnisGameHandle: {
++      gpu::GpuDiskCacheIgnisGameHandle handle;
++      bool ret = input.ReadIgnisGameHandle(&handle);
++      *output = handle;
++      return ret;
++    }
+   }
+   return false;
+ }
+@@ -96,6 +106,9 @@ gpu::mojom::GpuDiskCacheHandleDataView::Tag UnionTraits<
+   if (std::holds_alternative<gpu::GpuDiskCacheDawnWebGPUHandle>(handle)) {
+     return Tag::kDawnWebgpuHandle;
+   }
++  if (std::holds_alternative<gpu::GpuDiskCacheIgnisGameHandle>(handle)) {
++    return Tag::kIgnisGameHandle;
++  }
+   DCHECK(std::holds_alternative<gpu::GpuDiskCacheDawnGraphiteHandle>(handle));
+   return Tag::kDawnGraphiteHandle;
+ }
+@@ -121,4 +134,11 @@ UnionTraits<gpu::mojom::GpuDiskCacheHandleDataView, gpu::GpuDiskCacheHandle>::
+   return std::get<gpu::GpuDiskCacheDawnGraphiteHandle>(handle);
+ }
+ 
++// static
++gpu::GpuDiskCacheIgnisGameHandle
++UnionTraits<gpu::mojom::GpuDiskCacheHandleDataView, gpu::GpuDiskCacheHandle>::
++    ignis_game_handle(const gpu::GpuDiskCacheHandle& handle) {
++  return std::get<gpu::GpuDiskCacheIgnisGameHandle>(handle);
++}
++
+ }  // namespace mojo
+diff --git a/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.h b/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.h
+index 1d96a3319ab1eca9fb5692b6ee8e6d5c7fee35df..be2ecc7fdfa0041762850cabb7796ffb666a24bf 100644
+--- a/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.h
++++ b/gpu/ipc/common/gpu_disk_cache_type_mojom_traits.h
+@@ -12,8 +12,8 @@
+ namespace mojo {
+ 
+ template <>
+-struct GPU_IPC_COMMON_EXPORT
+-    EnumTraits<gpu::mojom::GpuDiskCacheType, gpu::GpuDiskCacheType> {
++struct GPU_IPC_COMMON_EXPORT EnumTraits<gpu::mojom::GpuDiskCacheType,
++                                        gpu::GpuDiskCacheType> {
+   static gpu::mojom::GpuDiskCacheType ToMojom(gpu::GpuDiskCacheType support);
+   static gpu::GpuDiskCacheType FromMojom(gpu::mojom::GpuDiskCacheType input);
+ };
+@@ -57,6 +57,13 @@ struct StructTraits<gpu::mojom::GpuDiskCacheDawnGraphiteHandleDataView,
+           gpu::mojom::GpuDiskCacheDawnGraphiteHandleDataView,
+           gpu::GpuDiskCacheDawnGraphiteHandle> {};
+ 
++template <>
++struct StructTraits<gpu::mojom::GpuDiskCacheIgnisGameHandleDataView,
++                    gpu::GpuDiskCacheIgnisGameHandle>
++    : public internal::GpuDiskCacheHandleMojomTraitsHelper<
++          gpu::mojom::GpuDiskCacheIgnisGameHandleDataView,
++          gpu::GpuDiskCacheIgnisGameHandle> {};
++
+ template <>
+ struct GPU_IPC_COMMON_EXPORT UnionTraits<gpu::mojom::GpuDiskCacheHandleDataView,
+                                          gpu::GpuDiskCacheHandle> {
+@@ -73,6 +80,8 @@ struct GPU_IPC_COMMON_EXPORT UnionTraits<gpu::mojom::GpuDiskCacheHandleDataView,
+       const gpu::GpuDiskCacheHandle& handle);
+   static gpu::GpuDiskCacheDawnGraphiteHandle dawn_graphite_handle(
+       const gpu::GpuDiskCacheHandle& handle);
++  static gpu::GpuDiskCacheIgnisGameHandle ignis_game_handle(
++      const gpu::GpuDiskCacheHandle& handle);
+ };
+ 
+ }  // namespace mojo
+diff --git a/gpu/ipc/common/gpu_info.mojom b/gpu/ipc/common/gpu_info.mojom
+index a6ed8a54f0a8128e5fb0dc5d133697037cbfb301..efaa095885fc0ff53015fc265ad091898d9217a0 100644
+--- a/gpu/ipc/common/gpu_info.mojom
++++ b/gpu/ipc/common/gpu_info.mojom
+@@ -176,6 +176,9 @@ struct GpuInfo {
+   bool passthrough_cmd_decoder;
+   bool can_support_threaded_texture_mailbox;
+ 
++  [EnableIf=is_win]
++  string ignis_upscale_question;
++
+   [EnableIf=is_win]
+   uint32 directml_feature_level;
+ 
+diff --git a/gpu/ipc/common/gpu_info_mojom_traits.cc b/gpu/ipc/common/gpu_info_mojom_traits.cc
+index 93c9cb222e388c31ed21c92aaf0fcf035eaccd77..924c398cde39d62a8eba1835a674b82cfdca0c73 100644
+--- a/gpu/ipc/common/gpu_info_mojom_traits.cc
++++ b/gpu/ipc/common/gpu_info_mojom_traits.cc
+@@ -429,6 +429,7 @@ bool StructTraits<gpu::mojom::GpuInfoDataView, gpu::GPUInfo>::Read(
+          data.ReadGlImplementationParts(&out->gl_implementation_parts) &&
+          data.ReadDirectRenderingVersion(&out->direct_rendering_version) &&
+ #if BUILDFLAG(IS_WIN)
++         data.ReadIgnisUpscaleQuestion(&out->ignis_upscale_question) &&
+          data.ReadOverlayInfo(&out->overlay_info) &&
+ #endif
+          data.ReadVideoDecodeAcceleratorSupportedProfiles(
+diff --git a/gpu/ipc/common/gpu_info_mojom_traits.h b/gpu/ipc/common/gpu_info_mojom_traits.h
+index 306c47c6834b4d4ffcd91a1177dd275e1f21553d..156e51a39bc21cdf2e40ed86f5cc6bac46a5ab82 100644
+--- a/gpu/ipc/common/gpu_info_mojom_traits.h
++++ b/gpu/ipc/common/gpu_info_mojom_traits.h
+@@ -335,6 +335,10 @@ struct GPU_IPC_COMMON_EXPORT StructTraits<gpu::mojom::GpuInfoDataView,
+   }
+ 
+ #if BUILDFLAG(IS_WIN)
++  static const std::string& ignis_upscale_question(const gpu::GPUInfo& input) {
++    return input.ignis_upscale_question;
++  }
++
+   static uint32_t directml_feature_level(const gpu::GPUInfo& input) {
+     return input.directml_feature_level;
+   }
+diff --git a/gpu/ipc/host/gpu_disk_cache.h b/gpu/ipc/host/gpu_disk_cache.h
+index e8a0c55598da280f2f64113d55e1f9ebee048533..4e63fcc6de1d1debc8e59a5e3d91c90d668e69fa 100644
+--- a/gpu/ipc/host/gpu_disk_cache.h
++++ b/gpu/ipc/host/gpu_disk_cache.h
+@@ -86,7 +86,8 @@ class GpuDiskCache : public base::RefCounted<GpuDiskCache> {
+                base::OnceClosure cache_destroyed_cb);
+   ~GpuDiskCache();
+ 
+-  void Init(disk_cache::ResetHandling reset_handling =
++  void Init(size_t max_bytes,
++            disk_cache::ResetHandling reset_handling =
+                 disk_cache::ResetHandling::kResetOnError);
+   void CacheCreatedCallback(disk_cache::BackendResult rv);
+ 
+@@ -190,6 +191,7 @@ class GpuDiskCacheFactory {
+ 
+   scoped_refptr<GpuDiskCache> GetOrCreateByPath(
+       const base::FilePath& path,
++      size_t max_bytes,
+       const GpuDiskCache::BlobLoadedCallback& blob_loaded_cb,
+       base::OnceClosure cache_destroyed_cb,
+       disk_cache::ResetHandling reset_handling);
+diff --git a/gpu/ipc/host/gpu_disk_cache_unittest.cc b/gpu/ipc/host/gpu_disk_cache_unittest.cc
+index 9a4fe7851a745d5eb782e6b0d0b24b93c2059481..a08e23198ba60ea5d76abdfe910540f7b6ff3c03 100644
+--- a/gpu/ipc/host/gpu_disk_cache_unittest.cc
++++ b/gpu/ipc/host/gpu_disk_cache_unittest.cc
+@@ -182,32 +182,38 @@ TEST_F(GpuDiskCacheTest, ClearByPathWithNoExistingCache) {
+   EXPECT_EQ(0, base::ComputeDirectorySize(cache_path()));
+ }
+ 
+-// The shaders of a game stay: they don't fit into the cache of all other pages,
+-// which must not grow for that.
++// The shaders of a game don't fit into the cache of all other pages, which must
++// not grow for that. One entry can take an eighth of its cache, or 5 MB.
+ TEST_F(GpuDiskCacheTest, IgnisGamesHaveMoreRoom) {
+   ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
+-  constexpr int32_t kEntries = 24;
+-  const std::string blob(512 * 1024, 'x');
++  const std::string blob(8 * 1024 * 1024, 'x');
+   for (const auto type :
+        {GpuDiskCacheType::kDawnWebGPU, GpuDiskCacheType::kIgnisGameWebGPU}) {
+-    scoped_refptr<GpuDiskCache> cache =
+-        factory()->Create(factory()->GetCacheHandle(
+-            type, temp_dir_.GetPath().Append(GetGpuDiskCacheSubdir(type))));
+-    ASSERT_TRUE(cache);
+-    net::TestCompletionCallback available_cb;
+-    ASSERT_EQ(net::OK, available_cb.GetResult(cache->SetAvailableCallback(
+-                           available_cb.callback())));
+-    for (int i = 0; i < kEntries; ++i) {
+-      cache->Cache(base::NumberToString(i), blob);
+-      net::TestCompletionCallback complete_cb;
+-      ASSERT_EQ(net::OK, complete_cb.GetResult(cache->SetCacheCompleteCallback(
+-                             complete_cb.callback())));
+-    }
+-    if (type == GpuDiskCacheType::kIgnisGameWebGPU) {
+-      EXPECT_EQ(kEntries, GetCacheSize(cache.get()));
+-    } else {
+-      EXPECT_GT(kEntries, GetCacheSize(cache.get()));
++    const GpuDiskCacheHandle handle = factory()->GetCacheHandle(
++        type, temp_dir_.GetPath().Append(GetGpuDiskCacheSubdir(type)));
++    size_t loaded = 0;
++    for (const bool is_first_start : {true, false}) {
++      scoped_refptr<GpuDiskCache> cache = factory()->Create(
++          handle,
++          base::BindLambdaForTesting(
++              [&](const GpuDiskCacheHandle&, const std::string&,
++                  const std::string& value) { loaded = value.size(); }));
++      ASSERT_TRUE(cache);
++      net::TestCompletionCallback available_cb;
++      ASSERT_EQ(net::OK, available_cb.GetResult(cache->SetAvailableCallback(
++                             available_cb.callback())));
++      if (is_first_start) {
++        cache->Cache(kCacheKey, blob);
++        net::TestCompletionCallback complete_cb;
++        ASSERT_EQ(net::OK,
++                  complete_cb.GetResult(
++                      cache->SetCacheCompleteCallback(complete_cb.callback())));
++      }
++      cache.reset();
++      FlushCacheTasks();
+     }
++    EXPECT_EQ(type == GpuDiskCacheType::kIgnisGameWebGPU ? blob.size() : 0,
++              loaded);
+   }
+ }
+ 
+diff --git a/gpu/ipc/service/gpu_channel_manager.cc b/gpu/ipc/service/gpu_channel_manager.cc
+index 7e3abffe479ad83cba34742d01afe4df8cc33172..b8332b2a7f52e5acfdbcefe3e75d3f0f9d9b5f8d 100644
+--- a/gpu/ipc/service/gpu_channel_manager.cc
++++ b/gpu/ipc/service/gpu_channel_manager.cc
+@@ -602,7 +602,8 @@ void GpuChannelManager::OnDiskCacheHandleDestoyed(
+       break;
+     }
+     case gpu::GpuDiskCacheType::kDawnWebGPU:
+-    case gpu::GpuDiskCacheType::kDawnGraphite: {
++    case gpu::GpuDiskCacheType::kDawnGraphite:
++    case gpu::GpuDiskCacheType::kIgnisGameWebGPU: {
+ #if BUILDFLAG(USE_DAWN)
+       dawn_caching_interface_factory()->ReleaseHandle(handle);
+ #endif
+@@ -639,7 +640,8 @@ void GpuChannelManager::PopulateCache(const gpu::GpuDiskCacheHandle& handle,
+       break;
+     }
+     case gpu::GpuDiskCacheType::kDawnWebGPU:
+-    case gpu::GpuDiskCacheType::kDawnGraphite: {
++    case gpu::GpuDiskCacheType::kDawnGraphite:
++    case gpu::GpuDiskCacheType::kIgnisGameWebGPU: {
+ #if BUILDFLAG(USE_DAWN) || BUILDFLAG(SKIA_USE_DAWN)
+       TRACE_EVENT1("gpu", "GpuChannelManager::PopulateCacheDawn", "handle_type",
+                    gpu::GetHandleType(handle));
+diff --git a/gpu/ipc/service/gpu_init.cc b/gpu/ipc/service/gpu_init.cc
+index 1c728a460bb075d2f6b76db85c208c90db5fb4a8..514e6e9dc9031e709bdcf3870cf07b055ec99ce9 100644
+--- a/gpu/ipc/service/gpu_init.cc
++++ b/gpu/ipc/service/gpu_init.cc
+@@ -69,6 +69,7 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "gpu/config/gpu_driver_bug_workarounds.h"
++#include "gpu/config/ignis_fast_start_win.h"
+ #include "services/on_device_model/ml_internal_buildflags.h"
+ #include "ui/gl/dc_surface_solid_color_pool.h"
+ #include "ui/gl/direct_composition_support.h"
+@@ -972,6 +973,9 @@ bool GpuInitLegacy::InitializeAndStartSandbox(
+     gpu_info_.sandboxed = sandbox_helper_->EnsureSandboxInitialized(
+         watchdog_thread_.get(), &gpu_info_, gpu_preferences_);
+   }
++#if BUILDFLAG(IS_WIN)
++  gpu_info_.ignis_upscale_question = TakeIgnisUpscaleQuestion();
++#endif
+ 
+   InitializeDawnProcs();
+ 
+diff --git a/gpu/ipc/service/webgpu_command_buffer_stub.cc b/gpu/ipc/service/webgpu_command_buffer_stub.cc
+index 2794ea8d715d29341e9f3b4e757acc3911b70262..8d5d85f62e527adcd705c9e6c37b1eb9228d3d59 100644
+--- a/gpu/ipc/service/webgpu_command_buffer_stub.cc
++++ b/gpu/ipc/service/webgpu_command_buffer_stub.cc
+@@ -92,7 +92,9 @@ gpu::ContextResult WebGPUCommandBufferStub::Initialize(
+ 
+   webgpu::DawnCacheOptions dawn_cache_options = {
+       manager->dawn_caching_interface_factory(),
+-      channel_->GetCacheHandleForType(gpu::GpuDiskCacheType::kDawnWebGPU)};
++      channel_->GetCacheHandleForType(gpu::GpuDiskCacheType::kDawnWebGPU),
++      channel_->GetCacheHandleForType(
++          gpu::GpuDiskCacheType::kIgnisGameWebGPU)};
+ 
+   command_buffer_ =
+       std::make_unique<CommandBufferService>(this, memory_tracker_.get());
+diff --git a/skia/BUILD.gn b/skia/BUILD.gn
+index 773cc9ced225aee8b36fbd814453eac14d4dd302..dbb512083befccd8ab09462429c157f32075cd62 100644
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -1272,6 +1272,10 @@ if (skia_support_gpu) {
+     sources = skia_graphite_sources + skia_graphite_precompile_sources +
+               skia_sksl_graphite_modules_sources
+     deps = [ "//gpu/config:workaround_list" ]
++    if (is_win) {
++      # Ignis fast start (gpu/command_buffer/service/ignis_start_shaders.cc).
++      defines = [ "SK_ENABLE_PRECOMPILE" ]
++    }
+     if (skia_use_dawn) {
+       sources += skia_graphite_dawn_sources
+       deps += [ "//third_party/dawn/include/dawn:cpp_headers" ]

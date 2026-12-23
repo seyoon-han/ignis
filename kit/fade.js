@@ -1,0 +1,17 @@
+// From one picture to the next way of drawing it (another route, the browser's upscaler coming in) without a jump: the last picture stays, moves along with what moves in it, and dissolves into the new one.
+// The new route is hidden at first: its light has no history yet and is still noisy.
+import { shader, pipeline, tex, buf } from './gpu.js';
+const TU = GPUTextureUsage, BU = GPUBufferUsage, HOLD = 6; // pictures before the dissolve begins
+export class Fade {
+  constructor(gpu, timer) { this.gpu = gpu; this.timer = timer; this.on = false; }
+  init() { return this._made ||= (async () => { const g = this.gpu, d = g.device, t = (binding, sampleType = 'unfilterable-float') => ({ binding, visibility: 4, texture: { sampleType } }), o = (binding, format) => ({ binding, visibility: 4, storageTexture: { format } }), layout = (entries) => d.createBindGroupLayout({ entries: [{ binding: 0, visibility: 4, buffer: {} }, ...entries, t(8, 'uint')] }), keep = o(6, 'rgba16float');
+    this.layout = layout([t(1), t(2, 'float'), t(3), { binding: 4, visibility: 4, sampler: {} }, o(5, 'rgba8unorm'), keep, t(7), t(9)]); this.layout0 = layout([keep]); this.ub = buf(g, 16, BU.UNIFORM | BU.COPY_DST, 'dissolve', 'picture'); const m = await shader(g, ['fade.wgsl']); [this.p, this.p0] = await Promise.all([pipeline(g, m, 'main', [this.layout]), pipeline(g, m, 'start', [this.layout0])]); })(); }
+  _pass(enc, p, layout, r) { const P = this.P, d = this.gpu.device, all = { 0: { buffer: this.ub }, ...r, 8: P.gA[(P.n - 1) & 1].createView() }, c = enc.beginComputePass({ label: 'dissolve', timestampWrites: p === this.p ? this.timer.tw('dissolve') : undefined }); d.queue.writeBuffer(this.ub, 0, new Float32Array([this.k, P.w, P.h, 0])); c.setPipeline(p); c.setBindGroup(0, d.createBindGroup({ layout, entries: Object.entries(all).map(([b, resource]) => ({ binding: +b, resource })) })); c.dispatchWorkgroups(Math.ceil(P.ow / 8), Math.ceil(P.oh / 8)); c.end(); }
+  // takes the last picture out of the pipeline before it is freed
+  begin(P, seconds = 0.5) { this.end(); if (!this.p0 || !P.ldr || !P.n || !(seconds > 0)) return; const d = this.gpu.device, mk = (format, usage) => tex(this.gpu, { size: [P.ow, P.oh], format, usage: TU.TEXTURE_BINDING | usage, label: 'dissolve' }, 'dissolve'); this.P = P; this.old = mk('rgba8unorm', TU.COPY_DST); this.out = mk('rgba8unorm', TU.STORAGE_BINDING); this.map = [0, 0, 0].map(() => mk('rgba16float', TU.STORAGE_BINDING)); this.n = this.t = this.k = 0; this.len = seconds; this.on = true;
+    const e = d.createCommandEncoder(); e.copyTextureToTexture({ texture: P.ldr }, { texture: this.old }, [P.ow, P.oh]); this._pass(e, this.p0, this.layout0, { 6: this.map[2].createView() }); d.queue.submit([e.finish()]); }
+  end() { if (!this.on) return; this.on = false; for (const t of [this.old, this.out, ...this.map]) t.destroy(); this.old = this.out = this.map = this.P = null; }
+  // the picture to show instead of P.ldr, or null
+  record(enc, P, dt) { if (!this.on) return null; if (this.n++ >= HOLD) this.t += Math.min(Math.max(dt, 0), 0.05) / this.len; if (!(this.t < 1)) { this.end(); return null; } this.k = this.t * this.t * (3 - 2 * this.t); const i = this.n & 1;
+    this._pass(enc, this.p, this.layout, { 1: P.ldr.createView(), 2: this.old.createView(), 3: P.gM.createView(), 4: P.lin, 5: this.out.createView(), 6: this.map[i].createView(), 7: this.map[this.n > 1 ? 1 - i : 2].createView(), 9: this.map[2].createView() }); return this.out; }
+}

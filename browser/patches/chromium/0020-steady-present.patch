@@ -1,0 +1,1620 @@
+diff --git a/components/viz/common/frame_sinks/begin_frame_source.cc b/components/viz/common/frame_sinks/begin_frame_source.cc
+index 9b5c568c31a5b5777c764ff1c17262a81db36710..6606da533916e8641c4fd37dbadecdebba491f0c 100644
+--- a/components/viz/common/frame_sinks/begin_frame_source.cc
++++ b/components/viz/common/frame_sinks/begin_frame_source.cc
+@@ -214,6 +214,10 @@ void BeginFrameSource::AsProtozeroInto(
+ }
+ 
+ #if BUILDFLAG(IS_MAC)
++bool BeginFrameSource::SetIgnisUseCADisplayLink(bool use) {
++  return false;
++}
++
+ void BeginFrameSource::RecordBeginFrameSourceAccuracy(base::TimeDelta delta) {
+   if (base::ShouldRecordSubsampledMetric(0.001)) {
+     UMA_HISTOGRAM_CUSTOM_MICROSECONDS_TIMES(
+diff --git a/components/viz/common/frame_sinks/begin_frame_source.h b/components/viz/common/frame_sinks/begin_frame_source.h
+index 6c80d236d73ea331d9fec085d3752a46cb9e6459..09b62511b59767b0b4212455823ba55576d880cf 100644
+--- a/components/viz/common/frame_sinks/begin_frame_source.h
++++ b/components/viz/common/frame_sinks/begin_frame_source.h
+@@ -248,8 +248,15 @@ class VIZ_COMMON_EXPORT BeginFrameSource {
+   // display configuration changes in the browser process.
+   virtual void UpdateVSyncDisplay(int64_t display_id) {}
+ 
++  // Ignis: take the vsync from CADisplayLink (true) or as usual (false).
++  // Returns whether CADisplayLink is now in use.
++  virtual bool SetIgnisUseCADisplayLink(bool use);
++
+ #endif
+ 
++  // Ignis: no BeginFrame for the next vsync, for anybody. Windows only.
++  virtual void IgnisSkipNextVSync() {}
++
+   virtual void SetUpdateVSyncParametersCallback(
+       UpdateVSyncParametersCallback callback) {}
+ 
+diff --git a/components/viz/service/BUILD.gn b/components/viz/service/BUILD.gn
+index 9bf52aa1a1bcc9beca492dcf35a847566bc3194d..5b03ffd2d114643aedb5963fd22a4da89ab9e72f 100644
+--- a/components/viz/service/BUILD.gn
++++ b/components/viz/service/BUILD.gn
+@@ -101,6 +101,10 @@ viz_component("service") {
+     "display/full_screen_video_util.h",
+     "display/hdr_video_passthrough.cc",
+     "display/hdr_video_passthrough.h",
++    "display/ignis/latency_keeper.cc",
++    "display/ignis/latency_keeper.h",
++    "display/ignis/steady_present.cc",
++    "display/ignis/steady_present.h",
+     "display/null_renderer.cc",
+     "display/null_renderer.h",
+     "display/occlusion_culler.cc",
+@@ -624,6 +628,8 @@ viz_source_set("unit_tests") {
+     "display/frame_interval_matchers_unittest.cc",
+     "display/full_screen_video_util_unittest.cc",
+     "display/hdr_video_passthrough_unittest.cc",
++    "display/ignis/latency_keeper_unittest.cc",
++    "display/ignis/steady_present_unittest.cc",
+     "display/occlusion_culler_unittest.cc",
+     "display/overdraw_tracker_unittest.cc",
+     "display/overlay_candidate_factory_unittest.cc",
+diff --git a/components/viz/service/display/DEPS b/components/viz/service/display/DEPS
+index f17a321d43f7aa0fdf766cf6935cce6fddbe7416..ad5731917c8160aa6ec3bde40dd7ac9cc68aa0b8 100644
+--- a/components/viz/service/display/DEPS
++++ b/components/viz/service/display/DEPS
+@@ -24,6 +24,7 @@ include_rules = [
+   "+gpu/command_buffer/service",
+   "+gpu/GLES2",
+   "+gpu/config/gpu_finch_features.h",
++  "+gpu/config/ignis_latency.h",
+   "+gpu/ipc/client/client_shared_image_interface.h",
+   "+gpu/vulkan",
+   "+media/base",
+diff --git a/components/viz/service/display/display.cc b/components/viz/service/display/display.cc
+index 7302ec325efd6ed9c14a4b9c53f3fab52d66def3..e0b86512ee01f94f41faf697c92f73920f7468e1 100644
+--- a/components/viz/service/display/display.cc
++++ b/components/viz/service/display/display.cc
+@@ -537,6 +537,12 @@ void Display::NotifyMinSupportedVsyncInterval(
+   }
+ }
+ 
++void Display::SetIgnisSteadyPresent(bool enabled) {
++  if (scheduler_) {
++    scheduler_->SetIgnisSteadyPresent(enabled);
++  }
++}
++
+ void Display::InitializeRenderer() {
+   if (skia_output_surface_) {
+     auto resource_provider = std::make_unique<DisplayResourceProviderSkia>();
+@@ -990,6 +996,9 @@ bool Display::DrawAndSwap(const DrawAndSwapParams& params) {
+     overlay_processor_->SetFrameSequenceNumber(frame_sequence_number_);
+     overlay_processor_->SetIsPageFullscreen(frame.page_fullscreen_mode);
+     renderer_->SetIsPageFullscreen(frame.page_fullscreen_mode);
++    if (scheduler_) {
++      scheduler_->SetIgnisPageCoversWindow(frame.page_fullscreen_mode);
++    }
+     renderer_->DrawFrame(&frame.render_pass_list, device_scale_factor_,
+                          current_surface_size, display_color_spaces_,
+                          std::move(frame.surface_damage_rect_list_),
+diff --git a/components/viz/service/display/display.h b/components/viz/service/display/display.h
+index d3d03b15120abc5cd6f335e469c741f5e323adce..b28e145bee9253711dc7509a02f0e3124c930c40 100644
+--- a/components/viz/service/display/display.h
++++ b/components/viz/service/display/display.h
+@@ -151,6 +151,8 @@ class VIZ_SERVICE_EXPORT Display : public DisplaySchedulerClient,
+       const gfx::DisplayColorSpaces& display_color_spaces);
+   void SetOutputIsSecure(bool secure);
+   void NotifyMinSupportedVsyncInterval(base::TimeDelta min_vsync_interval);
++  // Ignis: draw away from the vsync (macOS full-screen Space).
++  void SetIgnisSteadyPresent(bool enabled);
+ 
+   const SurfaceId& CurrentSurfaceId() const;
+ 
+diff --git a/components/viz/service/display/display_damage_tracker.h b/components/viz/service/display/display_damage_tracker.h
+index b3089ab1d8ff3dc1298bacefd5201f23ff4703a4..392765dddab4c25051bc74094ae9c757e0ebaf73 100644
+--- a/components/viz/service/display/display_damage_tracker.h
++++ b/components/viz/service/display/display_damage_tracker.h
+@@ -62,7 +62,7 @@ class VIZ_SERVICE_EXPORT DisplayDamageTracker : public SurfaceObserver {
+   void SetRootSurfaceDamaged();
+ 
+   // Send Surface Acks to damaged surfaces after draw.
+-  void RunDrawCallbacks();
++  virtual void RunDrawCallbacks();
+ 
+   // This returns whether there are pending surfaces. SurfaceIs pending if the
+   // corresponding CompositorFrameSink has received BeginFrame but hasn't
+diff --git a/components/viz/service/display/display_scheduler.cc b/components/viz/service/display/display_scheduler.cc
+index 04aa7962705f87b0ba33127cd6e8dda8af245613..9c0c574c910df46f4d3b0f7d9a5d17cab58ebd26 100644
+--- a/components/viz/service/display/display_scheduler.cc
++++ b/components/viz/service/display/display_scheduler.cc
+@@ -22,7 +22,9 @@
+ #include "components/viz/service/display/display_damage_tracker.h"
+ #include "components/viz/service/display/frame_deadline_decider.h"
+ #include "components/viz/service/performance_hint/hint_session.h"
++#include "gpu/config/ignis_latency.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
++#include "ui/display/display_features.h"
+ #include "ui/gfx/presentation_feedback.h"
+ 
+ namespace viz {
+@@ -170,6 +172,9 @@ void DisplayScheduler::OnRootFrameMissing(bool missing) {
+ void DisplayScheduler::OnDisplayDamaged(SurfaceId surface_id,
+                                         BeginFrameId frame_id) {
+   needs_draw_ = true;
++#if BUILDFLAG(IS_WIN)
++  last_damage_after_ = NowTicks() - current_begin_frame_args_.frame_time;
++#endif
+ 
+   if (allow_multiple_swaps_per_vsync_ && CanDrawForPreviousFrame(frame_id)) {
+     // Post the swap task before`MaybeStartObservingBeginFrames() so that if
+@@ -319,6 +324,31 @@ void DisplayScheduler::NotifyMinSupportedVsyncInterval(
+   decider_.NotifyMinSupportedVsyncInterval(min_vsync_interval);
+ }
+ 
++void DisplayScheduler::SetIgnisSteadyPresent(bool enabled) {
++  if (enabled &&
++      base::FeatureList::IsEnabled(display::features::kIgnisSteadyPresentMac)) {
++    steady_present_ = ignis::SteadyPresentWindow::FromFeature();
++  } else {
++    steady_present_.reset();
++  }
++  TRACE_EVENT_INSTANT("viz", "IgnisSteadyPresent::Set", "enabled",
++                      steady_present_.has_value());
++  ScheduleBeginFrameDeadline();
++}
++
++void DisplayScheduler::SetIgnisPageCoversWindow(bool covers) {
++#if BUILDFLAG(IS_WIN)
++  page_covers_window_ = covers;
++#endif
++}
++
++#if BUILDFLAG(IS_WIN)
++bool DisplayScheduler::KeepsLatencyLow() const {
++  return page_covers_window_ && gpu::IsIgnisGameDrawing(NowTicks()) &&
++         base::FeatureList::IsEnabled(features::kIgnisLatencyKeeperWin);
++}
++#endif
++
+ bool DisplayScheduler::DrawAndSwap(const BeginFrameArgs& begin_frame_args) {
+   TRACE_EVENT0("viz", "DisplayScheduler::DrawAndSwap");
+   DCHECK_LT(pending_swaps_,
+@@ -436,12 +466,35 @@ bool DisplayScheduler::OnBeginFrame(const BeginFrameArgs& args) {
+ void DisplayScheduler::OnBeginFrameContinuation(const BeginFrameArgs& args) {
+   // If we get another BeginFrame before the previous deadline,
+   // synchronously trigger the previous deadline before progressing.
+-  if (inside_begin_frame_deadline_interval_) {
++  if (inside_begin_frame_deadline_interval_ && steady_present_) {
++    // Ignis: a draw now would sit at the vsync. Whatever waits is drawn in the
++    // window of the new refresh.
++    begin_frame_deadline_timer_.Stop();
++    begin_frame_deadline_task_time_ = base::TimeTicks();
++    inside_begin_frame_deadline_interval_ = false;
++    last_undrawn_begin_frame_args_ = std::nullopt;
++    DidFinishFrame(current_begin_frame_args_.frame_id,
++                   DisplaySchedulerDrawResult::kDidNotDraw);
++  } else if (inside_begin_frame_deadline_interval_) {
+     OnBeginFrameDeadline();
+   } else if (!swap_for_previous_frame_task_.IsCancelled()) {
+     AttemptSwapForPreviousFrame();
+   }
+ 
++#if BUILDFLAG(IS_WIN)
++  if (KeepsLatencyLow() &&
++      latency_keeper_.DropWaitingPicture(
++          needs_draw_, last_damage_after_,
++          current_begin_frame_args_.deadline -
++              current_begin_frame_args_.frame_time,
++          NowTicks())) {
++    // The page gets the go now instead of after a draw, and viz waits for the
++    // picture of this refresh.
++    TRACE_EVENT_INSTANT("viz", "IgnisLatencyKeeper::DropWaitingPicture");
++    damage_tracker_->RunDrawCallbacks();
++  }
++#endif
++
+   // Schedule the deadline.
+   current_begin_frame_args_ = args;
+   const auto adpf_target = ComputeAdpfTarget(args);
+@@ -774,6 +827,15 @@ void DisplayScheduler::ScheduleBeginFrameDeadline() {
+   BeginFrameDeadlineMode deadline_mode = AdjustedBeginFrameDeadlineMode();
+   base::TimeTicks desired_deadline =
+       DesiredBeginFrameDeadlineTime(deadline_mode, current_begin_frame_args_);
++  if (steady_present_) {
++    const base::TimeTicks adjusted = steady_present_->Adjust(
++        current_begin_frame_args_, desired_deadline, NowTicks());
++    if (adjusted != desired_deadline) {
++      TRACE_EVENT_INSTANT("viz", "IgnisSteadyPresent::MovedDeadline",
++                          "to_next_begin_frame", adjusted.is_max());
++    }
++    desired_deadline = adjusted;
++  }
+ 
+   // Avoid re-scheduling the deadline if it's already correctly scheduled.
+   if (begin_frame_deadline_timer_.IsRunning() &&
+@@ -829,6 +891,15 @@ void DisplayScheduler::OnBeginFrameDeadline() {
+   DCHECK(inside_begin_frame_deadline_interval_);
+ 
+   bool did_draw = AttemptDrawAndSwap(current_begin_frame_args_);
++#if BUILDFLAG(IS_WIN)
++  if (did_draw && KeepsLatencyLow() &&
++      latency_keeper_.SkipRefresh(gpu::TakeIgnisPicturesInLine(),
++                                  NowTicks())) {
++    // The screen shows one of the pictures in line meanwhile.
++    TRACE_EVENT_INSTANT("viz", "IgnisLatencyKeeper::SkipRefresh");
++    begin_frame_source_->IgnisSkipNextVSync();
++  }
++#endif
+   DisplaySchedulerDrawResult result;
+   if (did_draw) {
+     result = DisplaySchedulerDrawResult::kDrawn;
+diff --git a/components/viz/service/display/display_scheduler.h b/components/viz/service/display/display_scheduler.h
+index 0d0a1c7e6fa3bbd96ef185bac72c6d9a613f6e00..9a8dc1b78de52c348c4f441d30960c36c59cb934 100644
+--- a/components/viz/service/display/display_scheduler.h
++++ b/components/viz/service/display/display_scheduler.h
+@@ -22,6 +22,8 @@
+ #include "components/viz/common/surfaces/surface_id.h"
+ #include "components/viz/service/display/display_scheduler_base.h"
+ #include "components/viz/service/display/frame_deadline_decider.h"
++#include "components/viz/service/display/ignis/latency_keeper.h"
++#include "components/viz/service/display/ignis/steady_present.h"
+ #include "components/viz/service/display/pending_swap_params.h"
+ #include "components/viz/service/viz_service_export.h"
+ #include "ui/gfx/presentation_feedback.h"
+@@ -73,6 +75,8 @@ class VIZ_SERVICE_EXPORT DisplayScheduler
+       std::optional<PossibleDeadline> selected_deadline) override;
+   void NotifyMinSupportedVsyncInterval(
+       base::TimeDelta min_vsync_interval) override;
++  void SetIgnisSteadyPresent(bool enabled) override;
++  void SetIgnisPageCoversWindow(bool covers) override;
+ 
+   // DisplayDamageTracker::Delegate implementation.
+   void OnDisplayDamaged(SurfaceId surface_id, BeginFrameId frame_id) override;
+@@ -214,6 +218,19 @@ class VIZ_SERVICE_EXPORT DisplayScheduler
+ 
+   FrameDeadlineDecider decider_;
+ 
++  // Ignis: set while the window is in the macOS full-screen Space.
++  std::optional<ignis::SteadyPresentWindow> steady_present_;
++
++#if BUILDFLAG(IS_WIN)
++  // Ignis: whether a page of the game tier draws and covers the window.
++  bool KeepsLatencyLow() const;
++
++  ignis::LatencyKeeper latency_keeper_;
++  bool page_covers_window_ = false;
++  // When the last picture came, counted from its BeginFrame.
++  base::TimeDelta last_damage_after_;
++#endif
++
+   base::WeakPtrFactory<DisplayScheduler> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/components/viz/service/display/display_scheduler_base.h b/components/viz/service/display/display_scheduler_base.h
+index 690f1b270b0883807a781703efd2d4f9d0e14c9e..f4924f9b298f76e5859a79aea4751e8be51d7e6f 100644
+--- a/components/viz/service/display/display_scheduler_base.h
++++ b/components/viz/service/display/display_scheduler_base.h
+@@ -82,6 +82,12 @@ class VIZ_SERVICE_EXPORT DisplaySchedulerBase
+       std::optional<PossibleDeadline> selected_deadline) = 0;
+   virtual void NotifyMinSupportedVsyncInterval(
+       base::TimeDelta min_vsync_interval) {}
++  // Ignis: draw only in a window of each refresh, away from the vsync
++  // (ignis/steady_present.h).
++  virtual void SetIgnisSteadyPresent(bool enabled) {}
++  // Ignis: whether the page covers the whole window, from the last draw
++  // (ignis/latency_keeper.h).
++  virtual void SetIgnisPageCoversWindow(bool covers) {}
+ 
+  protected:
+   raw_ptr<DisplaySchedulerClient> client_ = nullptr;
+diff --git a/components/viz/service/display/display_scheduler_unittest.cc b/components/viz/service/display/display_scheduler_unittest.cc
+index a855cd597679affa9a200ad128e8b5d192b0164c..3eb5f8725f60afb62fe36a12de6d26e5afcb622a 100644
+--- a/components/viz/service/display/display_scheduler_unittest.cc
++++ b/components/viz/service/display/display_scheduler_unittest.cc
+@@ -23,13 +23,17 @@
+ #include "components/viz/common/surfaces/surface_info.h"
+ #include "components/viz/service/display/display.h"
+ #include "components/viz/service/display/display_resource_provider_software.h"
++#include "components/viz/service/display/ignis/latency_keeper.h"
++#include "components/viz/service/display/ignis/steady_present.h"
+ #include "components/viz/test/begin_frame_args_test.h"
+ #include "components/viz/test/fake_external_begin_frame_source.h"
+ #include "gpu/command_buffer/service/scheduler.h"
+ #include "gpu/command_buffer/service/shared_image/shared_image_manager.h"
+ #include "gpu/command_buffer/service/sync_point_manager.h"
++#include "gpu/config/ignis_latency.h"
+ #include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
++#include "ui/display/display_features.h"
+ #include "ui/latency/latency_info.h"
+ 
+ namespace viz {
+@@ -66,6 +70,11 @@ class TestDisplayDamageTracker : public DisplayDamageTracker {
+                          latency_info);
+   }
+   void ClearUndrawnSurfaces() { undrawn_surfaces_.clear(); }
++
++  void RunDrawCallbacks() override {
++    DisplayDamageTracker::RunDrawCallbacks();
++    ClearUndrawnSurfaces();
++  }
+   void SetRootFrameMissingForTest(bool missing) {
+     SetRootFrameMissing(missing);
+   }
+@@ -214,6 +223,10 @@ class TestDisplayScheduler : public DisplayScheduler {
+ 
+   bool has_pending_surfaces() { return has_pending_surfaces_; }
+ 
++  base::TimeTicks scheduled_deadline() const {
++    return begin_frame_deadline_task_time_;
++  }
++
+   bool is_swap_throttled() const {
+     return pending_swaps_ >= pending_swap_params_.max_pending_swaps;
+   }
+@@ -1935,5 +1948,181 @@ TEST_F(DisplaySchedulerTest, MaxPendingSwapsTransition) {
+ }
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
++// Ignis: in the macOS full-screen Space the display draws inside a window of
++// each refresh, never at the vsync.
++TEST_F(DisplaySchedulerTest, IgnisSteadyPresentDrawsInsideTheWindow) {
++  base::test::ScopedFeatureList scoped_features;
++  scoped_features.InitAndEnableFeatureWithParameters(
++      display::features::kIgnisSteadyPresentMac,
++      {{"start_percent", "40"}, {"end_percent", "85"}});
++  SurfaceId root_surface_id(
++      kArbitraryFrameSinkId,
++      LocalSurfaceId(1, base::UnguessableToken::Create()));
++  SurfaceId sid1(kArbitraryFrameSinkId,
++                 LocalSurfaceId(2, base::UnguessableToken::Create()));
++
++  scheduler_->SetVisible(true);
++  SetNewRootSurface(root_surface_id);
++  scheduler_->SetIgnisSteadyPresent(true);
++
++  // The page's frame comes 0.5 ms after the vsync: drawn at the start of the
++  // window, not at once.
++  AdvanceTimeAndBeginFrameForTest({sid1});
++  const base::TimeTicks vsync = last_begin_frame_args_.frame_time;
++  const base::TimeTicks start =
++      vsync + last_begin_frame_args_.interval * 40 / 100;
++  now_src().Advance(base::Microseconds(500));
++  SurfaceDamaged(sid1);
++  EXPECT_FALSE(scheduler_->has_pending_surfaces());
++  EXPECT_EQ(start, scheduler_->scheduled_deadline());
++  EXPECT_EQ(0, client_.draw_and_swap_count());
++  now_src().Advance(start - now_src().NowTicks());
++  scheduler_->BeginFrameDeadlineForTest();
++  EXPECT_EQ(1, client_.draw_and_swap_count());
++  EXPECT_EQ(DisplaySchedulerDrawResult::kDrawn, client_.last_result());
++
++  // A frame after the end of the window waits for the next BeginFrame, and
++  // that BeginFrame does not draw it at its vsync either.
++  AdvanceTimeAndBeginFrameForTest({sid1});
++  now_src().Advance(last_begin_frame_args_.interval * 9 / 10);
++  SurfaceDamaged(sid1);
++  EXPECT_TRUE(scheduler_->scheduled_deadline().is_max());
++  AdvanceTimeAndBeginFrameForTest({});
++  EXPECT_EQ(1, client_.draw_and_swap_count());
++  EXPECT_EQ(DisplaySchedulerDrawResult::kDidNotDraw, client_.last_result());
++  EXPECT_EQ(last_begin_frame_args_.frame_time +
++                last_begin_frame_args_.interval * 40 / 100,
++            scheduler_->scheduled_deadline());
++  now_src().Advance(scheduler_->scheduled_deadline() - now_src().NowTicks());
++  scheduler_->BeginFrameDeadlineForTest();
++  EXPECT_EQ(2, client_.draw_and_swap_count());
++
++  // Leaving the full-screen Space: drawn as soon as the frame is there.
++  scheduler_->SetIgnisSteadyPresent(false);
++  AdvanceTimeAndBeginFrameForTest({sid1});
++  now_src().Advance(base::Microseconds(500));
++  SurfaceDamaged(sid1);
++  EXPECT_GE(now_src().NowTicks(), scheduler_->scheduled_deadline());
++}
++
++// Ignis: switched off from the command line, the full-screen Space changes
++// nothing.
++TEST_F(DisplaySchedulerTest, IgnisSteadyPresentFeatureOff) {
++  base::test::ScopedFeatureList scoped_features;
++  scoped_features.InitAndDisableFeature(
++      display::features::kIgnisSteadyPresentMac);
++  SurfaceId root_surface_id(
++      kArbitraryFrameSinkId,
++      LocalSurfaceId(1, base::UnguessableToken::Create()));
++  SurfaceId sid1(kArbitraryFrameSinkId,
++                 LocalSurfaceId(2, base::UnguessableToken::Create()));
++
++  scheduler_->SetVisible(true);
++  SetNewRootSurface(root_surface_id);
++  scheduler_->SetIgnisSteadyPresent(true);
++  AdvanceTimeAndBeginFrameForTest({sid1});
++  now_src().Advance(base::Microseconds(500));
++  SurfaceDamaged(sid1);
++  EXPECT_GE(now_src().NowTicks(), scheduler_->scheduled_deadline());
++}
++
++#if BUILDFLAG(IS_WIN)
++// Ignis: a game that covers its window. Its picture came a moment after the
++// draw of its refresh, so each BeginFrame finds a waiting one.
++class DisplaySchedulerIgnisLatencyTest : public DisplaySchedulerTest {
++ public:
++  void SetUp() override {
++    DisplaySchedulerTest::SetUp();
++    scheduler_->SetVisible(true);
++    SetNewRootSurface(root_surface_id_);
++    scheduler_->SetIgnisPageCoversWindow(true);
++  }
++
++ protected:
++  // One refresh: the BeginFrame, a draw at once if viz wants one, then the
++  // page's picture 1 ms after the BeginFrame. Returns whether it was drawn in
++  // this refresh.
++  bool Refresh() {
++    gpu::NoteIgnisGamePicture(now_src().NowTicks());
++    AdvanceTimeAndBeginFrameForTest({sid1_});
++    if (scheduler_->scheduled_deadline() <= now_src().NowTicks()) {
++      scheduler_->BeginFrameDeadlineForTest();
++    }
++    now_src().Advance(base::Milliseconds(1));
++    const int before = client_.draw_and_swap_count();
++    SurfaceDamaged(sid1_);
++    if (scheduler_->inside_begin_frame_deadline_interval() &&
++        scheduler_->scheduled_deadline() <= now_src().NowTicks()) {
++      scheduler_->BeginFrameDeadlineForTest();
++    }
++    return client_.draw_and_swap_count() > before;
++  }
++
++  // The picture of a refresh misses its draw.
++  void ComeLate() {
++    AdvanceTimeAndBeginFrameForTest({sid1_});
++    scheduler_->BeginFrameDeadlineForTest();
++    SurfaceDamaged(sid1_);
++  }
++
++  int RefreshesUntilInTime(int limit) {
++    for (int i = 1; i <= limit; ++i) {
++      if (Refresh()) {
++        return i;
++      }
++    }
++    return -1;
++  }
++
++  const SurfaceId root_surface_id_{
++      kArbitraryFrameSinkId,
++      LocalSurfaceId(1, base::UnguessableToken::Create())};
++  const SurfaceId sid1_{kArbitraryFrameSinkId,
++                        LocalSurfaceId(2, base::UnguessableToken::Create())};
++};
++
++TEST_F(DisplaySchedulerIgnisLatencyTest, DropsThePictureThatWaits) {
++  ComeLate();
++  const int drawn = client_.draw_and_swap_count();
++  EXPECT_EQ(ignis::LatencyKeeper::kSteady,
++            RefreshesUntilInTime(ignis::LatencyKeeper::kSteady + 5));
++  // No refresh went without a draw.
++  EXPECT_EQ(drawn + ignis::LatencyKeeper::kSteady,
++            client_.draw_and_swap_count());
++  for (int i = 0; i < 100; ++i) {
++    EXPECT_TRUE(Refresh());
++  }
++}
++
++TEST_F(DisplaySchedulerIgnisLatencyTest, OnlyAGameThatCoversItsWindow) {
++  scheduler_->SetIgnisPageCoversWindow(false);
++  ComeLate();
++  EXPECT_EQ(-1, RefreshesUntilInTime(50));
++}
++
++TEST_F(DisplaySchedulerIgnisLatencyTest, SwitchedOff) {
++  base::test::ScopedFeatureList scoped_features;
++  scoped_features.InitAndDisableFeature(features::kIgnisLatencyKeeperWin);
++  ComeLate();
++  EXPECT_EQ(-1, RefreshesUntilInTime(50));
++}
++
++TEST_F(DisplaySchedulerIgnisLatencyTest, SkipsARefreshForTheSwapChain) {
++  EXPECT_TRUE(Refresh());
++  for (int i = 1; i <= ignis::LatencyKeeper::kSteady; ++i) {
++    EXPECT_EQ(0, fake_begin_frame_source_.ignis_skipped());
++    gpu::SetIgnisPicturesInLine(1);
++    EXPECT_TRUE(Refresh());
++  }
++  EXPECT_EQ(1, fake_begin_frame_source_.ignis_skipped());
++  // Nothing waits any more.
++  for (int i = 0; i < 100; ++i) {
++    gpu::SetIgnisPicturesInLine(0);
++    EXPECT_TRUE(Refresh());
++  }
++  EXPECT_EQ(1, fake_begin_frame_source_.ignis_skipped());
++}
++#endif  // BUILDFLAG(IS_WIN)
++
+ }  // namespace
+ }  // namespace viz
+diff --git a/components/viz/service/display/ignis/latency_keeper.cc b/components/viz/service/display/ignis/latency_keeper.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fdf9b1a227778f75f85d7ea7bc1bcf527dc39f3
+--- /dev/null
++++ b/components/viz/service/display/ignis/latency_keeper.cc
+@@ -0,0 +1,65 @@
++// Copyright 2026 The Ignis Authors
++
++#include "components/viz/service/display/ignis/latency_keeper.h"
++
++#include <algorithm>
++
++namespace viz::ignis {
++
++bool LatencyKeeper::Place::Check(bool waits,
++                                 bool last_one_held,
++                                 base::TimeTicks now) {
++  if (!waits) {
++    refreshes = 0;
++    return false;
++  }
++  if (now - last_wait >= kHeld) {
++    pause = kFirstPause;
++    not_before = now;
++  }
++  last_wait = now;
++  if (++refreshes < kSteady ||
++      now < (last_one_held ? last + kFirstPause : not_before)) {
++    return false;
++  }
++  refreshes = 0;
++  last = now;
++  not_before = now + pause;
++  if (!last_one_held) {
++    pause = std::min(pause * 2, kLongestPause);
++  }
++  return true;
++}
++
++bool LatencyKeeper::DropWaitingPicture(bool waits,
++                                       base::TimeDelta came_after,
++                                       base::TimeDelta viz_waits,
++                                       base::TimeTicks now) {
++  return viz_.Check(waits && came_after < viz_waits * 3 / 4,
++                    /*last_one_held=*/false, now);
++}
++
++bool LatencyKeeper::SkipRefresh(int in_line, base::TimeTicks now) {
++  if (in_line >= 0) {
++    always_ = std::min(always_, in_line);
++    least_since_skip_ = std::min(least_since_skip_, in_line);
++  }
++  if (!swap_chain_.Check(
++          in_line > always_,
++          /*last_one_held=*/skipped_at_ != kNever && in_line < skipped_at_,
++          now)) {
++    return false;
++  }
++  if (least_since_skip_ >= skipped_at_) {
++    // The last time did not make the line shorter: so many are always there,
++    // as when Windows composes the window. Do not try again.
++    always_ = skipped_at_;
++    skipped_at_ = kNever;
++    return false;
++  }
++  skipped_at_ = in_line;
++  least_since_skip_ = kNever;
++  return true;
++}
++
++}  // namespace viz::ignis
+diff --git a/components/viz/service/display/ignis/latency_keeper.h b/components/viz/service/display/ignis/latency_keeper.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab130fc40bdd5b9d28942ea1e83a204c513b22b3
+--- /dev/null
++++ b/components/viz/service/display/ignis/latency_keeper.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef COMPONENTS_VIZ_SERVICE_DISPLAY_IGNIS_LATENCY_KEEPER_H_
++#define COMPONENTS_VIZ_SERVICE_DISPLAY_IGNIS_LATENCY_KEEPER_H_
++
++#include "base/time/time.h"
++#include "components/viz/service/viz_service_export.h"
++
++namespace viz::ignis {
++
++// On Windows a picture that comes late once makes all later ones late, in two
++// places, and nothing in Chromium or Windows undoes it:
++//  1. In viz. A page's picture came after the draw of its refresh. At the next
++//     BeginFrame it waits there, so viz draws it at once, and the page's new
++//     picture, which comes a millisecond later, waits for the BeginFrame after.
++//  2. In the swap chain. When there was one picture too many in line once,
++//     every later picture waits behind another one.
++// Each costs a whole refresh, up to three together. The first ends when viz
++// lets one picture go, the second when the page and viz rest for one refresh.
++// This class says when: after the wait was there for kSteady refreshes in a
++// row, and less and less often while it keeps coming back, which is when the
++// computer cannot keep up and it would not help.
++class VIZ_SERVICE_EXPORT LatencyKeeper {
++ public:
++  static constexpr int kSteady = 8;
++  static constexpr base::TimeDelta kFirstPause = base::Milliseconds(250);
++  static constexpr base::TimeDelta kLongestPause = base::Seconds(64);
++  // Without the wait for this long, the pauses begin at the first again.
++  static constexpr base::TimeDelta kHeld = base::Seconds(1);
++
++  // Place 1, at each BeginFrame. `waits`: a picture came since the last draw,
++  // `came_after` its BeginFrame. `viz_waits` is how long viz waits for a
++  // picture. Returns true when viz should let the picture go and wait for the
++  // new one, which comes in time if it is as quick as this one was.
++  bool DropWaitingPicture(bool waits,
++                          base::TimeDelta came_after,
++                          base::TimeDelta viz_waits,
++                          base::TimeTicks now);
++
++  // Place 2, at each draw. `in_line`: pictures that waited in the swap chain
++  // when the last one was added, -1 when that is not known. Returns true when
++  // the next refresh should be left out. Not again when that did not make the
++  // line shorter: where Windows composes the window, one always waits.
++  bool SkipRefresh(int in_line, base::TimeTicks now);
++
++ private:
++  struct Place {
++    // `last_one_held`: the wait got shorter and stayed so, go on soon.
++    bool Check(bool waits, bool last_one_held, base::TimeTicks now);
++
++    int refreshes = 0;
++    base::TimeDelta pause = kFirstPause;
++    base::TimeTicks last;
++    base::TimeTicks not_before;
++    base::TimeTicks last_wait;
++  };
++
++  static constexpr int kNever = 1000;
++
++  Place viz_;
++  Place swap_chain_;
++  // Pictures in line that no skip takes away.
++  int always_ = 0;
++  // Pictures in line at the last skip, and the fewest since.
++  int skipped_at_ = kNever;
++  int least_since_skip_ = kNever;
++};
++
++}  // namespace viz::ignis
++
++#endif  // COMPONENTS_VIZ_SERVICE_DISPLAY_IGNIS_LATENCY_KEEPER_H_
+diff --git a/components/viz/service/display/ignis/latency_keeper_unittest.cc b/components/viz/service/display/ignis/latency_keeper_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..185f8419be8800b9e32c58cba32e5cd795ba8f78
+--- /dev/null
++++ b/components/viz/service/display/ignis/latency_keeper_unittest.cc
+@@ -0,0 +1,120 @@
++// Copyright 2026 The Ignis Authors
++
++#include "components/viz/service/display/ignis/latency_keeper.h"
++
++#include "base/time/time.h"
++#include "gpu/config/ignis_latency.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace viz::ignis {
++namespace {
++
++constexpr base::TimeDelta kRefresh = base::Microseconds(16667);
++constexpr base::TimeDelta kVizWaits = base::Milliseconds(11);
++constexpr base::TimeDelta kSoon = base::Milliseconds(1);
++
++class IgnisLatencyKeeperTest : public testing::Test {
++ protected:
++  // How many refreshes are left out in `time`, with `in_line` pictures waiting.
++  // `helps`: the line is one shorter for one refresh after each.
++  int Skipped(int in_line, base::TimeDelta time, bool helps = true) {
++    int count = 0;
++    bool skipped = false;
++    for (const base::TimeTicks end = now_ + time; now_ < end;
++         now_ += kRefresh) {
++      skipped = keeper_.SkipRefresh(in_line - (skipped && helps), now_);
++      count += skipped;
++    }
++    return count;
++  }
++
++  LatencyKeeper keeper_;
++  base::TimeTicks now_ = base::TimeTicks() + base::Hours(1);
++};
++
++TEST_F(IgnisLatencyKeeperTest, OnlyAWaitThatStays) {
++  for (int i = 1; i < LatencyKeeper::kSteady; ++i) {
++    EXPECT_FALSE(keeper_.SkipRefresh(1, now_ += kRefresh));
++  }
++  // One refresh without it, or without a count: counted from the start.
++  EXPECT_FALSE(keeper_.SkipRefresh(0, now_ += kRefresh));
++  for (int i = 1; i < LatencyKeeper::kSteady; ++i) {
++    EXPECT_FALSE(keeper_.SkipRefresh(2, now_ += kRefresh));
++  }
++  EXPECT_FALSE(keeper_.SkipRefresh(-1, now_ += kRefresh));
++  for (int i = 1; i < LatencyKeeper::kSteady; ++i) {
++    EXPECT_FALSE(keeper_.SkipRefresh(1, now_ += kRefresh));
++  }
++  EXPECT_TRUE(keeper_.SkipRefresh(1, now_ += kRefresh));
++  EXPECT_FALSE(keeper_.SkipRefresh(1, now_ += kRefresh));
++  EXPECT_EQ(0, Skipped(0, base::Seconds(60)));
++}
++
++TEST_F(IgnisLatencyKeeperTest, SeldomWhenItDoesNotHelp) {
++  // 0.13, 0.4, 0.9, 1.9, 3.9, 7.9, 15.9, 31.9, 63.9 s, then every 64 s.
++  EXPECT_EQ(3, Skipped(1, base::Seconds(1)));
++  EXPECT_LE(Skipped(1, base::Seconds(59)), 5);
++  EXPECT_LE(Skipped(1, base::Minutes(10)), 11);
++  // It held for a while: quick again.
++  EXPECT_EQ(0, Skipped(0, LatencyKeeper::kHeld));
++  EXPECT_EQ(3, Skipped(1, base::Seconds(1)));
++}
++
++TEST_F(IgnisLatencyKeeperTest, OnceWhereOneAlwaysWaits) {
++  // Windows composes the window: a skip does not make the line shorter.
++  EXPECT_EQ(1, Skipped(1, base::Minutes(10), false));
++  // One more than always.
++  EXPECT_EQ(1, Skipped(2, base::Milliseconds(200)));
++  EXPECT_EQ(0, Skipped(1, base::Minutes(10), false));
++  // None waited: from now on one is too many again.
++  EXPECT_EQ(0, Skipped(0, base::Milliseconds(100)));
++  EXPECT_EQ(1, Skipped(1, base::Milliseconds(200)));
++}
++
++TEST_F(IgnisLatencyKeeperTest, ALongLineIsGoneWithinASecond) {
++  // The line came back again and again, so the pauses are long. Then it was
++  // empty for a while.
++  Skipped(1, base::Seconds(20));
++  EXPECT_EQ(0, Skipped(0, LatencyKeeper::kHeld + kRefresh * 2));
++  // The page made pipelines, then drew three pictures at once.
++  int in_line = 3;
++  const base::TimeTicks end = now_ + base::Seconds(1);
++  for (; now_ < end; now_ += kRefresh) {
++    in_line -= keeper_.SkipRefresh(in_line, now_);
++  }
++  EXPECT_EQ(0, in_line);
++}
++
++TEST_F(IgnisLatencyKeeperTest, APictureThatNeedsLongIsNotDropped) {
++  // It comes 9 ms after the BeginFrame, viz waits 11: too close.
++  for (int i = 0; i < 100; ++i) {
++    EXPECT_FALSE(keeper_.DropWaitingPicture(true, base::Milliseconds(9),
++                                            kVizWaits, now_ += kRefresh));
++  }
++  for (int i = 1; i < LatencyKeeper::kSteady; ++i) {
++    EXPECT_FALSE(keeper_.DropWaitingPicture(true, kSoon, kVizWaits,
++                                            now_ += kRefresh));
++  }
++  EXPECT_TRUE(
++      keeper_.DropWaitingPicture(true, kSoon, kVizWaits, now_ += kRefresh));
++  EXPECT_FALSE(
++      keeper_.DropWaitingPicture(false, kSoon, kVizWaits, now_ += kRefresh));
++}
++
++TEST(IgnisLatencyTest, WhatTheGpuThreadSays) {
++  const base::TimeTicks now = base::TimeTicks() + base::Hours(1);
++  EXPECT_FALSE(gpu::IsIgnisGameDrawing(now));
++  gpu::NoteIgnisGamePicture(now);
++  EXPECT_TRUE(gpu::IsIgnisGameDrawing(now + base::Milliseconds(100)));
++  EXPECT_FALSE(gpu::IsIgnisGameDrawing(now + base::Milliseconds(300)));
++
++  EXPECT_EQ(-1, gpu::TakeIgnisPicturesInLine());
++  gpu::SetIgnisPicturesInLine(2);
++  gpu::SetIgnisPicturesInLine(1);
++  gpu::SetIgnisPicturesInLine(3);
++  EXPECT_EQ(1, gpu::TakeIgnisPicturesInLine());
++  EXPECT_EQ(-1, gpu::TakeIgnisPicturesInLine());
++}
++
++}  // namespace
++}  // namespace viz::ignis
+diff --git a/components/viz/service/display/ignis/steady_present.cc b/components/viz/service/display/ignis/steady_present.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..296b43c36b1135e50c2d543f9003961132b8c250
+--- /dev/null
++++ b/components/viz/service/display/ignis/steady_present.cc
+@@ -0,0 +1,59 @@
++// Copyright 2026 The Ignis Authors
++
++#include "components/viz/service/display/ignis/steady_present.h"
++
++#include <algorithm>
++
++#include "base/metrics/field_trial_params.h"
++#include "ui/display/display_features.h"
++
++namespace viz::ignis {
++
++namespace {
++const base::FeatureParam<int> kStartPercent{
++    &display::features::kIgnisSteadyPresentMac, "start_percent", 40};
++const base::FeatureParam<int> kEndPercent{
++    &display::features::kIgnisSteadyPresentMac, "end_percent", 85};
++}  // namespace
++
++SteadyPresentWindow::SteadyPresentWindow(int start_percent, int end_percent)
++    : start_percent_(std::clamp(start_percent, 0, 100)),
++      end_percent_(std::clamp(end_percent, start_percent_, 100)) {}
++
++// static
++SteadyPresentWindow SteadyPresentWindow::FromFeature() {
++  return SteadyPresentWindow(kStartPercent.Get(), kEndPercent.Get());
++}
++
++// static
++base::TimeDelta SteadyPresentWindow::Refresh(const BeginFrameArgs& args) {
++  // A throttled BeginFrame spans several refreshes; the window lies in the
++  // first, so the commit never sits near any vsync.
++  if (args.unthrottled_interval.is_positive() &&
++      args.unthrottled_interval < args.interval) {
++    return args.unthrottled_interval;
++  }
++  return args.interval;
++}
++
++base::TimeTicks SteadyPresentWindow::Start(const BeginFrameArgs& args) const {
++  return args.frame_time + Refresh(args) * start_percent_ / 100;
++}
++
++base::TimeTicks SteadyPresentWindow::End(const BeginFrameArgs& args) const {
++  return args.frame_time + Refresh(args) * end_percent_ / 100;
++}
++
++base::TimeTicks SteadyPresentWindow::Adjust(const BeginFrameArgs& args,
++                                            base::TimeTicks desired,
++                                            base::TimeTicks now) const {
++  if (desired.is_max() || !args.IsValid() || !Refresh(args).is_positive()) {
++    return desired;
++  }
++  if (now > End(args)) {
++    return base::TimeTicks::Max();
++  }
++  return std::clamp(desired, Start(args), End(args));
++}
++
++}  // namespace viz::ignis
+diff --git a/components/viz/service/display/ignis/steady_present.h b/components/viz/service/display/ignis/steady_present.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..74c59d95b87cebc34f07be95254296217265b0b3
+--- /dev/null
++++ b/components/viz/service/display/ignis/steady_present.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef COMPONENTS_VIZ_SERVICE_DISPLAY_IGNIS_STEADY_PRESENT_H_
++#define COMPONENTS_VIZ_SERVICE_DISPLAY_IGNIS_STEADY_PRESENT_H_
++
++#include "base/time/time.h"
++#include "components/viz/common/frame_sinks/begin_frame_args.h"
++#include "components/viz/service/viz_service_export.h"
++
++namespace viz::ignis {
++
++// In the macOS full-screen Space, WindowServer takes a CoreAnimation commit
++// only if it lands well before its composite, which follows the vsync by about
++// 2 ms. viz draws the waiting frame right at the vsync callback, so its commit
++// comes about 2 ms before that composite and some pictures miss it: the old
++// picture is shown twice and the next one is skipped. While a window is in
++// that Space, its display draws only inside a window of each refresh that
++// starts after this refresh's composite and ends well before the next vsync.
++// The frame of the page is then drawn in the refresh in which it was made,
++// instead of at the start of the next one, and reaches the same composite as
++// before: no picture is later, and the commit is about 10 ms ahead.
++// The window is counted from the BeginFrame's vsync, so it needs CADisplayLink
++// as the vsync source: CVDisplayLink's callbacks sit at a phase that changes
++// from one session to the next. Feature: display::features::
++// kIgnisSteadyPresentMac, which also gives windows in the full-screen Space a
++// CADisplayLink in the GPU process (ExternalBeginFrameSourceMac).
++
++class VIZ_SERVICE_EXPORT SteadyPresentWindow {
++ public:
++  // Start and end of the window in percent of the display's refresh interval,
++  // counted from the vsync of the BeginFrame.
++  SteadyPresentWindow(int start_percent, int end_percent);
++
++  // The window from the feature's parameters "start_percent" (default 40) and
++  // "end_percent" (default 85).
++  static SteadyPresentWindow FromFeature();
++
++  // The deadline to use instead of `desired` in the refresh of `args`:
++  // `desired` moved into the window, or base::TimeTicks::Max() (wait for the
++  // next BeginFrame) when `now` is past the end of the window. A null
++  // `desired` means "now"; base::TimeTicks::Max() stays.
++  base::TimeTicks Adjust(const BeginFrameArgs& args,
++                         base::TimeTicks desired,
++                         base::TimeTicks now) const;
++
++  base::TimeTicks Start(const BeginFrameArgs& args) const;
++  base::TimeTicks End(const BeginFrameArgs& args) const;
++
++ private:
++  static base::TimeDelta Refresh(const BeginFrameArgs& args);
++
++  int start_percent_;
++  int end_percent_;
++};
++
++}  // namespace viz::ignis
++
++#endif  // COMPONENTS_VIZ_SERVICE_DISPLAY_IGNIS_STEADY_PRESENT_H_
+diff --git a/components/viz/service/display/ignis/steady_present_unittest.cc b/components/viz/service/display/ignis/steady_present_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f360fcd009e203aa148c3e295a51de4b0be9835
+--- /dev/null
++++ b/components/viz/service/display/ignis/steady_present_unittest.cc
+@@ -0,0 +1,94 @@
++// Copyright 2026 The Ignis Authors
++
++#include "components/viz/service/display/ignis/steady_present.h"
++
++#include "base/time/time.h"
++#include "components/viz/common/frame_sinks/begin_frame_args.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/display/display_features.h"
++
++namespace viz::ignis {
++namespace {
++
++constexpr base::TimeDelta kRefresh = base::Microseconds(16000);
++
++BeginFrameArgs ArgsAt(base::TimeTicks vsync,
++                      base::TimeDelta interval = kRefresh,
++                      base::TimeDelta unthrottled = base::TimeDelta()) {
++  return BeginFrameArgs::Create(BEGINFRAME_FROM_HERE, /*source_id=*/1,
++                                /*sequence_number=*/2, vsync, vsync + interval,
++                                interval, BeginFrameArgs::NORMAL, unthrottled);
++}
++
++TEST(IgnisSteadyPresentTest, ImmediateDrawWaitsForTheStartOfTheWindow) {
++  const SteadyPresentWindow window(40, 85);
++  const base::TimeTicks vsync = base::TimeTicks() + base::Seconds(1);
++  const BeginFrameArgs args = ArgsAt(vsync);
++  const base::TimeTicks start = vsync + base::Microseconds(6400);
++
++  EXPECT_EQ(start, window.Start(args));
++  EXPECT_EQ(vsync + base::Microseconds(13600), window.End(args));
++  // "Draw now" at the vsync and just after it: moved to the start.
++  EXPECT_EQ(start, window.Adjust(args, base::TimeTicks(), vsync));
++  EXPECT_EQ(start, window.Adjust(args, base::TimeTicks(),
++                                 vsync + base::Microseconds(500)));
++  // Inside the window "now" stays now.
++  EXPECT_EQ(start, window.Adjust(args, base::TimeTicks(), start));
++  EXPECT_LE(
++      window.Adjust(args, base::TimeTicks(), vsync + base::Milliseconds(9)),
++      vsync + base::Milliseconds(9));
++}
++
++TEST(IgnisSteadyPresentTest, LateDeadlinesEndBeforeTheNextVSync) {
++  const SteadyPresentWindow window(40, 85);
++  const base::TimeTicks vsync = base::TimeTicks() + base::Seconds(1);
++  const BeginFrameArgs args = ArgsAt(vsync);
++  // The "late" deadline is the next vsync itself.
++  EXPECT_EQ(window.End(args), window.Adjust(args, vsync + kRefresh,
++                                            vsync + base::Milliseconds(1)));
++  // A deadline inside the window is kept.
++  EXPECT_EQ(vsync + base::Milliseconds(10),
++            window.Adjust(args, vsync + base::Milliseconds(10), vsync));
++}
++
++TEST(IgnisSteadyPresentTest, PastTheEndWaitsForTheNextBeginFrame) {
++  const SteadyPresentWindow window(40, 85);
++  const base::TimeTicks vsync = base::TimeTicks() + base::Seconds(1);
++  const BeginFrameArgs args = ArgsAt(vsync);
++  const base::TimeTicks late = vsync + base::Microseconds(15000);
++  EXPECT_TRUE(window.Adjust(args, base::TimeTicks(), late).is_max());
++  EXPECT_TRUE(window.Adjust(args, vsync + kRefresh, late).is_max());
++  // "Never" stays never, also inside the window.
++  EXPECT_TRUE(window.Adjust(args, base::TimeTicks::Max(), vsync).is_max());
++}
++
++TEST(IgnisSteadyPresentTest, ThrottledFramesUseTheFirstRefresh) {
++  const SteadyPresentWindow window(40, 85);
++  const base::TimeTicks vsync = base::TimeTicks() + base::Seconds(1);
++  // 30 pictures a second on a 60 Hz display.
++  const BeginFrameArgs args = ArgsAt(vsync, kRefresh * 2, kRefresh);
++  EXPECT_EQ(vsync + base::Microseconds(6400), window.Start(args));
++  EXPECT_EQ(vsync + base::Microseconds(13600), window.End(args));
++}
++
++TEST(IgnisSteadyPresentTest, BadParametersAreClamped) {
++  const base::TimeTicks vsync = base::TimeTicks() + base::Seconds(1);
++  const BeginFrameArgs args = ArgsAt(vsync);
++  const SteadyPresentWindow reversed(90, 10);
++  EXPECT_EQ(reversed.Start(args), reversed.End(args));
++  const SteadyPresentWindow wide(-5, 300);
++  EXPECT_EQ(vsync, wide.Start(args));
++  EXPECT_EQ(vsync + kRefresh, wide.End(args));
++}
++
++TEST(IgnisSteadyPresentTest, FeatureIsOnByDefault) {
++  EXPECT_TRUE(
++      base::FeatureList::IsEnabled(display::features::kIgnisSteadyPresentMac));
++  const BeginFrameArgs args = ArgsAt(base::TimeTicks() + base::Seconds(1));
++  const SteadyPresentWindow window = SteadyPresentWindow::FromFeature();
++  EXPECT_EQ(args.frame_time + base::Microseconds(6400), window.Start(args));
++  EXPECT_EQ(args.frame_time + base::Microseconds(13600), window.End(args));
++}
++
++}  // namespace
++}  // namespace viz::ignis
+diff --git a/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc b/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
+index 712dd44ff642812b9e3ee7cfcc56546c50d2ec91..6eee65e5982595ea0f8fbaa0a1bd7c8bb8563805 100644
+--- a/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
++++ b/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
+@@ -517,9 +517,27 @@ scoped_refptr<ui::DisplayLinkMac> ExternalBeginFrameSourceMac::GetForDisplay(
+   // Directly delegates to ui::DisplayLinkMac::GetForDisplay. Overridden by
+   // ExternalBeginFrameSourceMacWrapper in unit tests to inject a mock
+   // DisplayLink.
++  ignis_has_ca_display_link_ = false;
++  if (ignis_use_ca_display_link_) {
++    if (auto display_link =
++            ui::DisplayLinkMac::GetCADisplayLinkForDisplay(display_id)) {
++      ignis_has_ca_display_link_ = true;
++      return display_link;
++    }
++  }
+   return ui::DisplayLinkMac::GetForDisplay(display_id);
+ }
+ 
++bool ExternalBeginFrameSourceMac::SetIgnisUseCADisplayLink(bool use) {
++  // Ignis: CVDisplayLink calls back at a phase to the real vsync that changes
++  // from one session to the next; steady present needs the real one.
++  if (ignis_use_ca_display_link_ != use) {
++    ignis_use_ca_display_link_ = use;
++    SetVSyncDisplayID(display_id_, /*force_update=*/true);
++  }
++  return ignis_has_ca_display_link_ && display_link_mac_;
++}
++
+ base::TimeDelta ExternalBeginFrameSourceMac::GetMinimumFrameInterval() {
+   base::TimeDelta min_interval;
+ 
+diff --git a/components/viz/service/frame_sinks/external_begin_frame_source_mac.h b/components/viz/service/frame_sinks/external_begin_frame_source_mac.h
+index e1b868e5fce01ae3c0af8756866a6b70d420fe7b..2a13853a2e5fadc9347a2781db9e28f031174312 100644
+--- a/components/viz/service/frame_sinks/external_begin_frame_source_mac.h
++++ b/components/viz/service/frame_sinks/external_begin_frame_source_mac.h
+@@ -46,6 +46,7 @@ class VIZ_COMMON_EXPORT ExternalBeginFrameSourceMac
+   void SetVSyncDisplayID(int64_t display_id, bool force_update) override;
+ 
+   void UpdateVSyncDisplay(int64_t display_id) override;
++  bool SetIgnisUseCADisplayLink(bool use) override;
+ 
+   // ExternalBeginFrameSourceClient implementation.
+   void OnNeedsBeginFrames(bool needs_begin_frames) override;
+@@ -146,6 +147,10 @@ class VIZ_COMMON_EXPORT ExternalBeginFrameSourceMac
+ 
+   base::TimeDelta max_refresh_interval_ = BeginFrameArgs::DefaultInterval();
+ 
++  // Ignis: CADisplayLink asked for (window in the full-screen Space) and got.
++  bool ignis_use_ca_display_link_ = false;
++  bool ignis_has_ca_display_link_ = false;
++
+   base::WeakPtrFactory<ExternalBeginFrameSourceMac> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/components/viz/service/frame_sinks/external_begin_frame_source_mac_unittest.cc b/components/viz/service/frame_sinks/external_begin_frame_source_mac_unittest.cc
+index 5255a0e551caaa06226708e11433b03cbaac0601..8d96a1bc1d336c40efb87a1c696642c1fdb41c75 100644
+--- a/components/viz/service/frame_sinks/external_begin_frame_source_mac_unittest.cc
++++ b/components/viz/service/frame_sinks/external_begin_frame_source_mac_unittest.cc
+@@ -189,6 +189,18 @@ TEST_F(ExternalBeginFrameSourceMacTest, SetVSyncDisplayIDSuccess) {
+ 
+ // Tests that setting preferred intervals on a valid DisplayLink updates the
+ // cached preferred interval accordingly.
++// Ignis: asking for CADisplayLink (full-screen Space) reconnects the vsync
++// source and reports false when the display link is not a CADisplayLink; the
++// BeginFrames go on either way.
++TEST_F(ExternalBeginFrameSourceMacTest, IgnisUseCADisplayLink) {
++  source_->OnNeedsBeginFrames(true);
++  EXPECT_FALSE(source_->SetIgnisUseCADisplayLink(true));
++  EXPECT_TRUE(source_->display_link_mac());
++  EXPECT_TRUE(source_->vsync_callback_mac());
++  EXPECT_FALSE(source_->SetIgnisUseCADisplayLink(false));
++  EXPECT_TRUE(source_->vsync_callback_mac());
++}
++
+ TEST_F(ExternalBeginFrameSourceMacTest, SetPreferredInterval) {
+   EXPECT_TRUE(source_->display_link_mac());
+   EXPECT_FALSE(source_->time_source());
+diff --git a/components/viz/service/frame_sinks/external_begin_frame_source_win.cc b/components/viz/service/frame_sinks/external_begin_frame_source_win.cc
+index bb768e2834d52193b18b3e6ed8ff692d63e8c623..9a9d50d3874da5679c53a2c070bd6bd5167e5733 100644
+--- a/components/viz/service/frame_sinks/external_begin_frame_source_win.cc
++++ b/components/viz/service/frame_sinks/external_begin_frame_source_win.cc
+@@ -106,6 +106,10 @@ void ExternalBeginFrameSourceWin::SetPreferredInterval(
+   skip_next_vsync_ = false;
+ }
+ 
++void ExternalBeginFrameSourceWin::IgnisSkipNextVSync() {
++  skip_next_vsync_ = true;
++}
++
+ void ExternalBeginFrameSourceWin::OnNeedsBeginFrames(bool needs_begin_frames) {
+   if (observing_vsync_ == needs_begin_frames) {
+     return;
+diff --git a/components/viz/service/frame_sinks/external_begin_frame_source_win.h b/components/viz/service/frame_sinks/external_begin_frame_source_win.h
+index df50ef22a553fc6bb9715bb22e93ec0b30570c63..f87e47b5a7d60db37a9f98b3a4e3d83d8386cc16 100644
+--- a/components/viz/service/frame_sinks/external_begin_frame_source_win.h
++++ b/components/viz/service/frame_sinks/external_begin_frame_source_win.h
+@@ -31,6 +31,7 @@ class VIZ_SERVICE_EXPORT ExternalBeginFrameSourceWin
+   // ExternalBeginFrameSource implementation.
+   BeginFrameArgs GetMissedBeginFrameArgs(BeginFrameObserver* obs) override;
+   void SetPreferredInterval(base::TimeDelta interval) override;
++  void IgnisSkipNextVSync() override;
+   void SetVSyncDisplayID(int64_t display_id, bool force_update) override;
+ 
+   // ExternalBeginFrameSourceClient implementation.
+diff --git a/components/viz/service/frame_sinks/frame_sink_manager_impl.cc b/components/viz/service/frame_sinks/frame_sink_manager_impl.cc
+index e6bce9966d999accb8326b277ebde90988d6bdd1..fa0569e3a6ae2f8b1eb7cae6c5bb4d7a9649bc78 100644
+--- a/components/viz/service/frame_sinks/frame_sink_manager_impl.cc
++++ b/components/viz/service/frame_sinks/frame_sink_manager_impl.cc
+@@ -133,7 +133,8 @@ FrameSinkManagerImpl::FrameSinkManagerImpl(const InitParams& params)
+   // event loop. We create a dedicated thread for this purpose. Note: Do not
+   // start WindowServerEventPumpThread in the browser process, as it will
+   // interfere with the standard event loop.
+-  if (ui::DisplayLinkMac::SupportsCADisplayLinkInGPU()) {
++  if (ui::DisplayLinkMac::SupportsCADisplayLinkInGPU() ||
++      ui::DisplayLinkMac::SupportsCADisplayLinkForFullscreenInGPU()) {
+     base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+     bool in_process_or_headless_switch =
+         command_line->HasSwitch("in-process-gpu") ||
+diff --git a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
+index 690de85b801847fc4ed1d43a636380302e232600..f4fd9635a7c37132c0619c070bcab07cf79ec46e 100644
+--- a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
++++ b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
+@@ -50,6 +50,7 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "base/feature_list.h"
+ #include "components/viz/service/frame_sinks/external_begin_frame_source_mac.h"
++#include "ui/display/mac/display_link_mac.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -388,6 +389,16 @@ void RootCompositorFrameSinkImpl::SetDisplayColorSpaces(
+ void RootCompositorFrameSinkImpl::SetVSyncDisplayID(int64_t display_id) {
+   begin_frame_source()->SetVSyncDisplayID(display_id, /*force_update=*/false);
+ }
++
++void RootCompositorFrameSinkImpl::SetFullscreenSpace(bool in_fullscreen_space) {
++  // Ignis: the draw window is counted from the vsync, which only CADisplayLink
++  // reports with its real phase; windows keep their usual vsync source.
++  const bool use_ca_display_link =
++      in_fullscreen_space &&
++      ui::DisplayLinkMac::SupportsCADisplayLinkForFullscreenInGPU();
++  display_->SetIgnisSteadyPresent(
++      begin_frame_source()->SetIgnisUseCADisplayLink(use_ca_display_link));
++}
+ #endif
+ 
+ void RootCompositorFrameSinkImpl::SetOutputIsSecure(bool secure) {
+diff --git a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.h b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.h
+index 639903fbe95c8c68dd3782d220d1e58fa71e99d0..f61c07952b0009b1fa611f0dc6d48510a80a6a29 100644
+--- a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.h
++++ b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.h
+@@ -82,6 +82,7 @@ class VIZ_SERVICE_EXPORT RootCompositorFrameSinkImpl
+       const gfx::DisplayColorSpaces& display_color_spaces) override;
+ #if BUILDFLAG(IS_MAC)
+   void SetVSyncDisplayID(int64_t display_id) override;
++  void SetFullscreenSpace(bool in_fullscreen_space) override;
+ #endif
+   void SetOutputIsSecure(bool secure) override;
+   void SetDisplayVSyncParameters(base::TimeTicks timebase,
+diff --git a/components/viz/test/fake_external_begin_frame_source.cc b/components/viz/test/fake_external_begin_frame_source.cc
+index eb876d6cbf6526814ef09044adf779bd410c8876..0e68d2443b0b02df8156a0c4a12f2aa26b300f2d 100644
+--- a/components/viz/test/fake_external_begin_frame_source.cc
++++ b/components/viz/test/fake_external_begin_frame_source.cc
+@@ -125,6 +125,10 @@ void FakeExternalBeginFrameSource::PostTestOnBeginFrame() {
+   next_begin_frame_number_++;
+ }
+ 
++void FakeExternalBeginFrameSource::IgnisSkipNextVSync() {
++  ++ignis_skipped_;
++}
++
+ bool FakeExternalBeginFrameSource::AllFramesDidFinish() {
+   bool found_pending_frames = false;
+   for (auto const& entry : pending_frames_) {
+diff --git a/components/viz/test/fake_external_begin_frame_source.h b/components/viz/test/fake_external_begin_frame_source.h
+index 7c5fe76b26fa93e5715ac08ae66bda24643efb07..ec38634b12d9ef832db0a20b1a53268a77c87a1f 100644
+--- a/components/viz/test/fake_external_begin_frame_source.h
++++ b/components/viz/test/fake_external_begin_frame_source.h
+@@ -42,6 +42,8 @@ class FakeExternalBeginFrameSource : public BeginFrameSource {
+   void RemoveObserver(BeginFrameObserver* obs) override;
+   void DidFinishFrame(BeginFrameObserver* obs,
+                       DisplaySchedulerDrawResult result) override;
++  void IgnisSkipNextVSync() override;
++  int ignis_skipped() const { return ignis_skipped_; }
+   void OnGpuNoLongerBusy() override {}
+ 
+   BeginFrameArgs CreateBeginFrameArgs(
+@@ -70,6 +72,7 @@ class FakeExternalBeginFrameSource : public BeginFrameSource {
+   const double milliseconds_per_frame_;
+   raw_ptr<Client, DanglingUntriaged> client_ = nullptr;
+   bool paused_ = false;
++  int ignis_skipped_ = 0;
+   BeginFrameArgs current_args_;
+   uint64_t next_begin_frame_number_ = BeginFrameArgs::kStartingFrameNumber;
+   std::set<raw_ptr<BeginFrameObserver, SetExperimental>> observers_;
+diff --git a/gpu/command_buffer/service/shared_image/dxgi_swap_chain_image_backing.cc b/gpu/command_buffer/service/shared_image/dxgi_swap_chain_image_backing.cc
+index ac4fdd3927b6450ccecea63ff22b9aac346e8e7f..9c837ad629dc7a5958e002e973ba3129e4f181dd 100644
+--- a/gpu/command_buffer/service/shared_image/dxgi_swap_chain_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/dxgi_swap_chain_image_backing.cc
+@@ -25,6 +25,7 @@
+ #include "gpu/command_buffer/service/shared_image/shared_image_manager.h"
+ #include "gpu/command_buffer/service/shared_image/skia_gl_image_representation.h"
+ #include "gpu/config/gpu_util.h"
++#include "gpu/config/ignis_latency.h"
+ #include "third_party/skia/include/core/SkAlphaType.h"
+ #include "third_party/skia/include/gpu/ganesh/GrTypes.h"
+ #include "ui/gfx/color_space.h"
+@@ -42,6 +43,30 @@ namespace gpu {
+ 
+ namespace {
+ const char* kDXGISwapChainImageBackingLabel = "DXGISwapChainImageBacking";
++
++// Ignis: tells viz how many pictures wait in this swap chain. The mode is not
++// to be trusted: on an RTX 5090 it changed to COMPOSED in full screen while the
++// pictures still went straight to the screen and the count stayed right.
++void ReportPicturesInLine(IDXGISwapChain3* swap_chain) {
++  Microsoft::WRL::ComPtr<IDXGISwapChainMedia> media;
++  DXGI_FRAME_STATISTICS_MEDIA shown = {};
++  UINT added = 0;
++  HRESULT hr = swap_chain->QueryInterface(IID_PPV_ARGS(&media));
++  if (SUCCEEDED(hr)) {
++    hr = media->GetFrameStatisticsMedia(&shown);
++  }
++  if (SUCCEEDED(hr)) {
++    hr = swap_chain->GetLastPresentCount(&added);
++  }
++  TRACE_EVENT_INSTANT("gpu", "IgnisLatency::PicturesInLine", "hr", hr, "mode",
++                      static_cast<int>(shown.CompositionMode), "added", added,
++                      "shown", shown.PresentCount);
++  if (SUCCEEDED(hr) &&
++      (shown.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_OVERLAY ||
++       shown.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_COMPOSED)) {
++    SetIgnisPicturesInLine(static_cast<int>(added - shown.PresentCount));
++  }
++}
+ }  // anonymous namespace
+ 
+ // static
+@@ -256,6 +281,9 @@ bool DXGISwapChainImageBacking::Present() {
+                pending_swap_rect_->ToString());
+   DXGI_PRESENT_PARAMETERS params = {};
+   RECT dirty_rect = pending_swap_rect_.value().ToRECT();
++  if (IsIgnisGameDrawing(base::TimeTicks::Now())) {
++    ReportPicturesInLine(dxgi_swap_chain_.Get());
++  }
+   params.DirtyRectsCount = 1;
+   params.pDirtyRects = &dirty_rect;
+   hr = dxgi_swap_chain_->Present1(interval, flags, &params);
+diff --git a/gpu/command_buffer/service/webgpu_decoder_impl.cc b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+index 86e72d5ba52a9c0994047b96402b53ddbe168ce7..0b5403b01dfc372d6fc97fc78ce106c146ed75c4 100644
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -54,6 +54,7 @@
+ #include "gpu/config/gpu_finch_features.h"
+ #include "gpu/config/gpu_preferences.h"
+ #include "gpu/config/ignis_game_tier.h"
++#include "gpu/config/ignis_latency.h"
+ #include "gpu/config/webgpu_blocklist_impl.h"
+ #include "gpu/webgpu/callback.h"
+ #include "third_party/blink/public/common/tokens/tokens.h"
+@@ -2378,6 +2379,11 @@ error::Error WebGPUDecoderImpl::HandleDissociateMailboxForPresent(
+   if (!is_initialized && !ClearSharedImageWithSkia(mailbox)) {
+     return error::kInvalidArguments;
+   }
++#if BUILDFLAG(IS_WIN)
++  if (game_tier_) {
++    NoteIgnisGamePicture(base::TimeTicks::Now());
++  }
++#endif
+   return error::kNoError;
+ }
+ 
+diff --git a/gpu/config/BUILD.gn b/gpu/config/BUILD.gn
+index fdd08bc0ced26a7dbe6f7407cb58630d2f67dfc2..aa4948314a645e482c371aac32403b7478b0d85f 100644
+--- a/gpu/config/BUILD.gn
++++ b/gpu/config/BUILD.gn
+@@ -111,6 +111,8 @@ component("config") {
+     "gpu_switches.cc",
+     "gpu_switches.h",
+     "ignis_game_tier.h",
++    "ignis_latency.cc",
++    "ignis_latency.h",
+     "gpu_test_config.cc",
+     "gpu_test_config.h",
+     "gpu_test_expectations_parser.cc",
+diff --git a/gpu/config/ignis_latency.cc b/gpu/config/ignis_latency.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f023df3507f7e8138d87d769168912249e6dae6d
+--- /dev/null
++++ b/gpu/config/ignis_latency.cc
+@@ -0,0 +1,47 @@
++// Copyright 2026 The Ignis Authors
++
++#include "gpu/config/ignis_latency.h"
++
++#include <atomic>
++#include <cstdint>
++
++namespace features {
++
++BASE_FEATURE(kIgnisLatencyKeeperWin, base::FEATURE_ENABLED_BY_DEFAULT);
++
++}  // namespace features
++
++namespace gpu {
++
++namespace {
++
++constexpr base::TimeDelta kStillDrawing = base::Milliseconds(250);
++
++constinit std::atomic<int64_t> g_last_game_picture_us{0};
++constinit std::atomic<int> g_pictures_in_line{-1};
++
++}  // namespace
++
++void NoteIgnisGamePicture(base::TimeTicks now) {
++  g_last_game_picture_us.store(now.since_origin().InMicroseconds(),
++                               std::memory_order_relaxed);
++}
++
++bool IsIgnisGameDrawing(base::TimeTicks now) {
++  const int64_t last = g_last_game_picture_us.load(std::memory_order_relaxed);
++  return last != 0 &&
++         now.since_origin() - base::Microseconds(last) < kStillDrawing;
++}
++
++void SetIgnisPicturesInLine(int count) {
++  const int other = g_pictures_in_line.load(std::memory_order_relaxed);
++  if (other < 0 || count < other) {
++    g_pictures_in_line.store(count, std::memory_order_relaxed);
++  }
++}
++
++int TakeIgnisPicturesInLine() {
++  return g_pictures_in_line.exchange(-1, std::memory_order_relaxed);
++}
++
++}  // namespace gpu
+diff --git a/gpu/config/ignis_latency.h b/gpu/config/ignis_latency.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fb921625a231e79fb5594d86ff91638e7418c3d
+--- /dev/null
++++ b/gpu/config/ignis_latency.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef GPU_CONFIG_IGNIS_LATENCY_H_
++#define GPU_CONFIG_IGNIS_LATENCY_H_
++
++#include "base/feature_list.h"
++#include "base/time/time.h"
++#include "gpu/config/gpu_config_export.h"
++
++namespace features {
++
++// Ignis: in a game that covers its window, take away the pictures that wait in
++// line for the screen (components/viz/service/display/ignis/latency_keeper.h).
++// Off with --disable-features=IgnisLatencyKeeperWin; no effect elsewhere.
++GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kIgnisLatencyKeeperWin);
++
++}  // namespace features
++
++namespace gpu {
++
++// What the main thread of the GPU process tells viz' thread in the same
++// process. Any thread.
++
++// A page of the game tier handed over a picture of a WebGPU canvas.
++GPU_CONFIG_EXPORT void NoteIgnisGamePicture(base::TimeTicks now);
++// Whether one did so in the last quarter of a second.
++GPU_CONFIG_EXPORT bool IsIgnisGameDrawing(base::TimeTicks now);
++
++// How many pictures waited in a swap chain just before the next one was added.
++// With several swap chains the shortest line counts.
++GPU_CONFIG_EXPORT void SetIgnisPicturesInLine(int count);
++// The last such count, once: -1 when there is none since the last call.
++GPU_CONFIG_EXPORT int TakeIgnisPicturesInLine();
++
++}  // namespace gpu
++
++#endif  // GPU_CONFIG_IGNIS_LATENCY_H_
+diff --git a/services/viz/privileged/mojom/compositing/display_private.mojom b/services/viz/privileged/mojom/compositing/display_private.mojom
+index 94528f0b45a81605a84e8e5ba5a1f8cbc3cd80f1..df80ebe327802679ed22d489826e7bec9e390cdd 100644
+--- a/services/viz/privileged/mojom/compositing/display_private.mojom
++++ b/services/viz/privileged/mojom/compositing/display_private.mojom
+@@ -63,6 +63,10 @@ interface DisplayPrivate {
+   [EnableIf=is_mac]
+   SetVSyncDisplayID(int64 display_id);
+ 
++  // Ignis: whether the window is in the macOS full-screen Space.
++  [EnableIf=is_mac]
++  SetFullscreenSpace(bool in_fullscreen_space);
++
+   // Updates vsync parameters used to generate BeginFrames for this display.
+   // This will do nothing if the display is using an external BeginFrame source.
+   SetDisplayVSyncParameters(
+diff --git a/ui/compositor/compositor.cc b/ui/compositor/compositor.cc
+index fb3d79edb6cfe24b73f3522dd3c9113c16d532c7..b22a5903db7c46547d52914597a467d0af1fb48c 100644
+--- a/ui/compositor/compositor.cc
++++ b/ui/compositor/compositor.cc
+@@ -371,6 +371,7 @@ void Compositor::SetLayerTreeFrameSink(
+     display_private_->SetOutputIsSecure(output_is_secure_);
+ #if BUILDFLAG(IS_MAC)
+     display_private_->SetVSyncDisplayID(display_id_);
++    display_private_->SetFullscreenSpace(in_fullscreen_space_);
+ #endif
+     if (has_vsync_params_) {
+       display_private_->SetDisplayVSyncParameters(vsync_timebase_,
+@@ -571,6 +572,18 @@ void Compositor::UpdateRefreshRate(float refresh_rate) {
+   }
+ }
+ 
++void Compositor::SetFullscreenSpace(bool in_fullscreen_space) {
++  if (in_fullscreen_space_ == in_fullscreen_space) {
++    return;
++  }
++
++  in_fullscreen_space_ = in_fullscreen_space;
++
++  if (display_private_) {
++    display_private_->SetFullscreenSpace(in_fullscreen_space);
++  }
++}
++
+ #endif
+ 
+ void Compositor::SetDisplayTransformHint(gfx::OverlayTransform hint) {
+diff --git a/ui/compositor/compositor.h b/ui/compositor/compositor.h
+index da5894c353f3fe55f36c65ecb8e73eb2f0490acd..2249e70cf6623a376513cc23fdadfb56ef2010c3 100644
+--- a/ui/compositor/compositor.h
++++ b/ui/compositor/compositor.h
+@@ -249,6 +249,9 @@ class COMPOSITOR_EXPORT Compositor
+   int64_t display_id() const;
+ 
+   void UpdateRefreshRate(float refresh_rate);
++
++  // Ignis: whether the window is in the macOS full-screen Space.
++  void SetFullscreenSpace(bool in_fullscreen_space);
+ #endif
+ 
+   const gfx::DisplayColorSpaces& display_color_spaces() const {
+@@ -638,6 +641,7 @@ class COMPOSITOR_EXPORT Compositor
+ #if BUILDFLAG(IS_MAC)
+   // Current CGDirectDisplayID for the screen.
+   int64_t display_id_ = display::kInvalidDisplayId;
++  bool in_fullscreen_space_ = false;
+ #endif
+ 
+   // Current vsync refresh rate per second. Initialized to 60hz as a reasonable
+diff --git a/ui/compositor/test/in_process_context_factory.cc b/ui/compositor/test/in_process_context_factory.cc
+index 6b04a616d65b5a7c6b4e84bcab56fcd19be21740..58940b9f99cc9d0ad8e9781c8476c80ced59102e 100644
+--- a/ui/compositor/test/in_process_context_factory.cc
++++ b/ui/compositor/test/in_process_context_factory.cc
+@@ -142,6 +142,7 @@ class InProcessContextFactory::PerCompositorData
+   void SetOutputIsSecure(bool secure) override {}
+ #if BUILDFLAG(IS_MAC)
+   void SetVSyncDisplayID(int64_t display_id) override {}
++  void SetFullscreenSpace(bool in_fullscreen_space) override {}
+ #endif
+   void ForceImmediateDrawAndSwapIfPossible() override {}
+   void AddVSyncParameterObserver(
+diff --git a/ui/display/display_features.cc b/ui/display/display_features.cc
+index 32c7c0a62715ff505e8262945a85df104a40a231..f67581e47e767e3b05ce7372219b7d20e7de56bc 100644
+--- a/ui/display/display_features.cc
++++ b/ui/display/display_features.cc
+@@ -60,6 +60,8 @@ BASE_FEATURE_PARAM(int,
+ BASE_FEATURE(kSkipPostTaskForCallbacks, base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif
+ 
++BASE_FEATURE(kIgnisSteadyPresentMac, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ // Enable display scale factor meant for OLED display.
+ BASE_FEATURE(kOledScaleFactorEnabled, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+diff --git a/ui/display/display_features.h b/ui/display/display_features.h
+index 247b8e640d030a9562863ab078b0d4139b971139..19f925be006955295c02de985f7c50a76478bd65 100644
+--- a/ui/display/display_features.h
++++ b/ui/display/display_features.h
+@@ -45,6 +45,14 @@ COMPONENT_EXPORT(DISPLAY_FEATURES)
+ BASE_DECLARE_FEATURE(kSkipPostTaskForCallbacks);
+ #endif
+ 
++// Ignis: steady pictures in the macOS full-screen Space. Windows there take
++// their vsync from CADisplayLink in the GPU process (same minimum macOS as
++// kCADisplayLinkInGpu) and viz draws away from it (components/viz/service/
++// display/ignis/steady_present.h). Other windows are unchanged.
++// Off with --disable-features=IgnisSteadyPresentMac.
++COMPONENT_EXPORT(DISPLAY_FEATURES)
++BASE_DECLARE_FEATURE(kIgnisSteadyPresentMac);
++
+ COMPONENT_EXPORT(DISPLAY_FEATURES)
+ BASE_DECLARE_FEATURE(kOledScaleFactorEnabled);
+ 
+diff --git a/ui/display/mac/display_link_mac.h b/ui/display/mac/display_link_mac.h
+index 57be6935890fbaef0f9510af003a718e47e0f3ac..3020a406503a9e77487e7b652f513d06e38f5a00 100644
+--- a/ui/display/mac/display_link_mac.h
++++ b/ui/display/mac/display_link_mac.h
+@@ -108,6 +108,13 @@ class DISPLAY_EXPORT DisplayLinkMac : public base::RefCounted<DisplayLinkMac> {
+   static bool SupportsDisplayLinkMacInBrowser();
+   static bool SupportsCADisplayLinkInGPU();
+ 
++  // Ignis: CADisplayLink in the GPU process for windows in the macOS
++  // full-screen Space only (display::features::kIgnisSteadyPresentMac, same
++  // minimum macOS as kCADisplayLinkInGpu). Null if it cannot be created.
++  static bool SupportsCADisplayLinkForFullscreenInGPU();
++  static scoped_refptr<DisplayLinkMac> GetCADisplayLinkForDisplay(
++      int64_t display_id);
++
+   // Register an observer callback.
+   // * The specified callback will be called at every VSync tick, until the
+   //   returned VSyncCallbackMac object is destroyed.
+diff --git a/ui/display/mac/display_link_mac.mm b/ui/display/mac/display_link_mac.mm
+index 9684df87dc187e0e34758128251f7aa508a0e222..4d79a763d401e7679d55d8680aaa74a7db62415c 100644
+--- a/ui/display/mac/display_link_mac.mm
++++ b/ui/display/mac/display_link_mac.mm
+@@ -54,6 +54,30 @@ bool SkipPostTaskForCallbacks() {
+   return base::mac::MacOSMajorVersion() >= min_version;
+ }
+ 
++// static
++bool DisplayLinkMac::SupportsCADisplayLinkForFullscreenInGPU() {
++  if (!@available(macos 14.0, *)) {
++    return false;
++  }
++  return base::FeatureList::IsEnabled(
++             display::features::kIgnisSteadyPresentMac) &&
++         base::mac::MacOSMajorVersion() >=
++             display::features::kCADisplayLinkInGpuMinMacOSMajorVersion.Get();
++}
++
++// static
++scoped_refptr<DisplayLinkMac> DisplayLinkMac::GetCADisplayLinkForDisplay(
++    int64_t vsync_display_id) {
++  if (!SupportsCADisplayLinkForFullscreenInGPU() ||
++      !base::IsValueInRangeForNumericType<CGDirectDisplayID>(
++          vsync_display_id)) {
++    return nullptr;
++  }
++  return CADisplayLinkMac::GetForDisplay(
++      static_cast<CGDirectDisplayID>(vsync_display_id),
++      /*in_gpu_process=*/true);
++}
++
+ // static
+ scoped_refptr<DisplayLinkMac> DisplayLinkMac::GetForDisplay(
+     int64_t vsync_display_id) {
+diff --git a/ui/views/cocoa/native_widget_mac_ns_window_host.mm b/ui/views/cocoa/native_widget_mac_ns_window_host.mm
+index 6df3f0626c4660e284bd17d8ccbf99a7ec8d4735..4c4f3fcc46700e8a14e12be38ed0c4adc2cc7e9a 100644
+--- a/ui/views/cocoa/native_widget_mac_ns_window_host.mm
++++ b/ui/views/cocoa/native_widget_mac_ns_window_host.mm
+@@ -715,6 +715,8 @@ void HandleAccelerator(const ui::Accelerator& accelerator,
+   compositor_->compositor()->SetBackgroundColor(
+       translucent ? SK_ColorTRANSPARENT : SK_ColorWHITE);
+   compositor_->compositor()->SetRootLayer(layer());
++  compositor_->compositor()->SetFullscreenSpace(target_fullscreen_state_ &&
++                                                !in_fullscreen_transition_);
+ 
+   // The compositor is locked (prevented from producing frames) until the widget
+   // is made visible unless the window was created in headless mode in which
+@@ -1684,6 +1686,11 @@ void HandleAccelerator(const ui::Accelerator& accelerator,
+     bool target_fullscreen_state) {
+   target_fullscreen_state_ = target_fullscreen_state;
+   in_fullscreen_transition_ = true;
++  // Ignis: present as in a window from the start of the way out (the
++  // full-screen Space is only told on arrival).
++  if (compositor_ && !target_fullscreen_state) {
++    compositor_->compositor()->SetFullscreenSpace(false);
++  }
+ 
+   // If going into fullscreen, store an answer for GetRestoredBounds().
+   if (target_fullscreen_state) {
+@@ -1701,6 +1708,9 @@ void HandleAccelerator(const ui::Accelerator& accelerator,
+   // `target_fullscreen_state_` might be different from
+   // `actual_fullscreen_state` if the window failed to enter or exit fullscreen.
+   target_fullscreen_state_ = actual_fullscreen_state;
++  if (compositor_) {
++    compositor_->compositor()->SetFullscreenSpace(actual_fullscreen_state);
++  }
+ 
+   // Notify that fullscreen state has changed.
+   native_widget_mac_->OnWindowFullscreenTransitionComplete();

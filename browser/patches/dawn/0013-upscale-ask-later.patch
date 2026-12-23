@@ -1,0 +1,81 @@
+diff --git a/src/dawn/native/d3d12/DeviceD3D12.cpp b/src/dawn/native/d3d12/DeviceD3D12.cpp
+index 45bbbc76e2c632209498b8a5ba6bff1ef6c9ca81..ba3700cf1281470ab4f397f25cbcdd7a52b837c8 100644
+--- a/src/dawn/native/d3d12/DeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/DeviceD3D12.cpp
+@@ -226,7 +226,7 @@ MaybeError Device::Initialize(const UnpackedPtr<DeviceDescriptor>& descriptor) {
+     if (HasFeature(Feature::TemporalUpscale) &&
+         !IsToggleEnabled(Toggle::D3D12DisableVendorUpscalers)) {
+         PhysicalDevice* physicalDevice = ToBackend(GetPhysicalDevice());
+-        const NGXSupport& support = physicalDevice->GetNGXSupport();
++        const NGXSupport support = physicalDevice->GetNGXSupport();
+         if (support.upscale || support.denoise) {
+             // The device waits for its tasks before it drops the physical device.
+             GetAsyncTaskManager()->PostTask<AsyncTask>(
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+index 0ad8df7f2862ed75979911b7ff2db43f74794d10..c6c9932e9aa5fbc768180d0d30c36593fba857c4 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+@@ -146,8 +146,8 @@ bool PhysicalDevice::AreTimestampQueriesSupported() const {
+     return true;
+ }
+ 
+-const NGXSupport& PhysicalDevice::GetNGXSupport() const {
+-    return mNGXSupport;
++NGXSupport PhysicalDevice::GetNGXSupport() const {
++    return d3d12::GetNGXSupport(GetHardwareAdapter());
+ }
+ 
+ std::shared_ptr<NGXRuntime> PhysicalDevice::GetOrStartNGXRuntime() {
+@@ -229,12 +229,11 @@ void PhysicalDevice::InitializeSupportedFeaturesImpl() {
+ 
+     // There is a built-in filter that can do TemporalUpscale on every GPU, UpscalerKind tells which
+     // one is used. Denoising is something that applications can do themselves better than that
+-    // filter, so it is only offered if the GPU vendor's denoiser can be used.
++    // filter, so it is only offered if the GPU vendor's denoiser can be used. The first question to
++    // the vendor's library takes about a second, so ValidateFeatureSupportedWithTogglesImpl asks it,
++    // and only for adapters that may use the feature.
+     EnableFeature(Feature::TemporalUpscale);
+-    mNGXSupport = d3d12::GetNGXSupport(GetHardwareAdapter());
+-    if (mNGXSupport.denoise) {
+-        EnableFeature(Feature::TemporalDenoise);
+-    }
++    EnableFeature(Feature::TemporalDenoise);
+ 
+ #ifdef DAWN_USE_AGILITY_SDK
+     // Note: '70' means SM 6.10
+@@ -571,6 +570,13 @@ FeatureValidationResult PhysicalDevice::ValidateFeatureSupportedWithTogglesImpl(
+             }
+             break;
+         }
++        // Not reached without the toggle AllowUnsafeAPIs, see InitializeSupportedFeaturesImpl.
++        case wgpu::FeatureName::TemporalDenoise:
++            if (!GetNGXSupport().denoise) {
++                return FeatureValidationResult(
++                    absl::StrFormat("There is no denoiser for feature %s.", feature));
++            }
++            break;
+         default:
+             break;
+     }
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.h b/src/dawn/native/d3d12/PhysicalDeviceD3D12.h
+index e1b92c7b8f461b40fc7a7f052eb41b09dd53ebf1..13bdd22876d3131656cf5760759c3e18b8a35551 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.h
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.h
+@@ -63,7 +63,8 @@ class PhysicalDevice : public d3d::PhysicalDevice {
+ 
+     bool SupportsBufferMapExtendedUsages() const;
+ 
+-    const NGXSupport& GetNGXSupport() const;
++    // The first call takes about a second, if the libraries of NGX are loaded.
++    NGXSupport GetNGXSupport() const;
+     // See the function with the same name in UpscaleNGXD3D12.h. Can be called on any thread.
+     std::shared_ptr<NGXRuntime> GetOrStartNGXRuntime();
+ 
+@@ -116,7 +117,6 @@ class PhysicalDevice : public d3d::PhysicalDevice {
+ 
+     D3D12DeviceInfo mDeviceInfo = {};
+ 
+-    NGXSupport mNGXSupport;
+     MutexProtected<std::shared_ptr<NGXRuntime>> mNGXRuntime;
+ };
+ 

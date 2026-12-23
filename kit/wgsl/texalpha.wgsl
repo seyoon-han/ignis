@@ -1,0 +1,27 @@
+// Base colour with alpha (cut-outs, blended surfaces); follows texprep.wgsl in the same module.
+// Colour is averaged by weight of alpha, so that what is cut away does not bleed in. For a cut-out the alpha of every smaller level is scaled until as much
+// of the picture passes the cutoff as in the full image: leaves and fences keep their density far away. pad.x = level, pad.y = cutoff (0..255, 0 = blended: no scaling).
+@group(0) @binding(5) var<storage, read_write> cover: array<atomic<u32>>; // per level: 256 bins, then the scale (1/4096)
+const AW = 1e-3;
+@compute @workgroup_size(8, 8) fn loadA(@builtin(global_invocation_id) id: vec3u) { let d = textureDimensions(dst); if (any(id.xy >= d)) { return; } let t = textureLoad(src, id.xy, 0); textureStore(dst, id.xy, vec4f(toLin(t.rgb) * (t.a + AW), t.a)); }
+// how often each alpha is seen, between the texels too (the sampler filters)
+@compute @workgroup_size(8, 8) fn count(@builtin(global_invocation_id) id: vec3u) { let d = textureDimensions(src); if (any(id.xy >= d)) { return; } let q = (id.xy + 1u) % d; let a = textureLoad(src, id.xy, 0).a; let b = textureLoad(src, vec2u(q.x, id.y), 0).a; let c = textureLoad(src, vec2u(id.x, q.y), 0).a; let e = textureLoad(src, q, 0).a;
+  for (var i = 0u; i < 16u; i++) { let f = (vec2f(f32(i & 3u), f32(i >> 2u)) + 0.5) * 0.25; let v = mix(mix(a, b, f.x), mix(c, e, f.x), f.y); atomicAdd(&cover[U.pad.x * 257u + min(u32(v * 256.0), 255u)], 1u); } }
+@compute @workgroup_size(1) fn solve() { let n = arrayLength(&cover) / 257u; let cut = f32(U.pad.y) / 256.0; var want = 0.0;
+  for (var l = 0u; l < n; l++) { var all = 0.0; var top = 0.0; for (var i = 0u; i < 256u; i++) { let c = f32(atomicLoad(&cover[l * 257u + i])); all += c; if (i >= U.pad.y) { top += c; } } if (all == 0.0) { continue; }
+    if (l == 0u) { want = top / all; } var s = 1.0; if (U.pad.y > 0u && l > 0u && want > 0.002 && want < 0.998) { let goal = want * all; var sum = 0.0; var t = 1.0 / 256.0; for (var i = 255u; i > 0u; i--) { let c = f32(atomicLoad(&cover[l * 257u + i])); if (sum + c >= goal) { t = (f32(i) + 1.0 - (goal - sum) / max(c, 1.0)) / 256.0; break; } sum += c; } s = clamp(cut / max(t, 1.0 / 256.0), 0.125, 8.0); }
+    atomicStore(&cover[l * 257u + 256u], u32(s * 4096.0)); } }
+fn quant4(c: vec4f) -> array<vec4u, 2> { let v = c * 255.0; var best: array<vec4u, 2>; var be = 1e9; for (var p = 0u; p < 2u; p++) { let q = clamp(round((v - f32(p)) * 0.5), vec4f(0.0), vec4f(127.0)); let e = q * 2.0 + f32(p) - v; let r = dot(e, e); if (r < be) { be = r; best = array<vec4u, 2>(vec4u(q), vec4u(p)); } } return best; }
+@compute @workgroup_size(8, 8) fn encodeA(@builtin(global_invocation_id) id: vec3u) { let d = max(textureDimensions(src) / 4u, vec2u(1u)); if (any(id.xy >= d)) { return; } let row = max(64u, d.x * 4u); let sc = f32(atomicLoad(&cover[U.pad.x * 257u + 256u])) / 4096.0; var px: array<vec4f, 16>; var m = vec4f(0.0);
+  for (var i = 0u; i < 16u; i++) { let t = textureLoad(src, min(id.xy * 4u + vec2u(i & 3u, i >> 2u), textureDimensions(src) - 1u), 0); px[i] = vec4f(clamp(toS(t.rgb / (t.a + AW)), vec3f(0.0), vec3f(1.0)), clamp(t.a * sc, 0.0, 1.0)); m += px[i] / 16.0; }
+  var C = mat4x4f(); for (var i = 0; i < 16; i++) { let e = px[i] - m; C += mat4x4f(e * e.x, e * e.y, e * e.z, e * e.w); } var ax = vec4f(0.6, 0.7, 0.5, 1.0); for (var k = 0; k < 6; k++) { ax = C * ax; let l = length(ax); if (l < 1e-9) { ax = vec4f(0.5); break; } ax /= l; }
+  var lo = 1e9; var hi = -1e9; for (var i = 0; i < 16; i++) { let t = dot(px[i] - m, ax); lo = min(lo, t); hi = max(hi, t); } var A = m + ax * lo; var B = m + ax * hi; var idx: array<u32, 16>; var q0: array<vec4u, 2>; var q1: array<vec4u, 2>;
+  for (var n = 0; n < 3; n++) { q0 = quant4(clamp(A, vec4f(0.0), vec4f(1.0))); q1 = quant4(clamp(B, vec4f(0.0), vec4f(1.0))); let a = vec4f(q0[0] * 2u + q0[1]) / 255.0; let b = vec4f(q1[0] * 2u + q1[1]) / 255.0; let dd = max(dot(b - a, b - a), 1e-9); var s00 = 0.0; var s01 = 0.0; var s11 = 0.0; var r0 = vec4f(0.0); var r1 = vec4f(0.0);
+    for (var i = 0; i < 16; i++) { let k = u32(round(clamp(dot(px[i] - a, b - a) / dd, 0.0, 1.0) * 15.0)); idx[i] = k; let w = W4[k] / 64.0; s00 += (1.0 - w) * (1.0 - w); s01 += w * (1.0 - w); s11 += w * w; r0 += px[i] * (1.0 - w); r1 += px[i] * w; }
+    let det = s00 * s11 - s01 * s01; if (n == 2 || abs(det) < 1e-5) { break; } A = (r0 * s11 - r1 * s01) / det; B = (r1 * s00 - r0 * s01) / det; }
+  if (idx[0] > 7u) { let t = q0; q0 = q1; q1 = t; for (var i = 0; i < 16; i++) { idx[i] = 15u - idx[i]; } }
+  bw = array<u32, 4>(0u, 0u, 0u, 0u); bp = 0u; put(64u, 7u); for (var c = 0; c < 4; c++) { put(q0[0][c], 7u); put(q1[0][c], 7u); } put(q0[1].x, 1u); put(q1[1].x, 1u); put(idx[0], 3u); for (var i = 1; i < 16; i++) { put(idx[i], 4u); }
+  let o = id.y * row + id.x * 4u; for (var i = 0u; i < 4u; i++) { outB[o + i] = bw[i]; } }
+// an image the card holds in its own block format (KTX2): to the working size, values as they are in the file
+@compute @workgroup_size(8, 8) fn fit(@builtin(global_invocation_id) id: vec3u) { let d = textureDimensions(dst); if (any(id.xy >= d)) { return; } let s = vec2f(textureDimensions(src)); let p = (vec2f(id.xy) + 0.5) / vec2f(d) * s - 0.5; let f = fract(p); let a = vec2i(floor(p)); let m = vec2i(s) - 1; let z = vec2i(0);
+  textureStore(dst, id.xy, mix(mix(textureLoad(src, clamp(a, z, m), 0), textureLoad(src, clamp(a + vec2i(1, 0), z, m), 0), f.x), mix(textureLoad(src, clamp(a + vec2i(0, 1), z, m), 0), textureLoad(src, clamp(a + vec2i(1, 1), z, m), 0), f.x), f.y)); }

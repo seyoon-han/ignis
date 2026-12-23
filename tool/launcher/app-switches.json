@@ -1,0 +1,32 @@
+{
+  "about": "The one definition of what a stand-alone game start may carry. The same list is in components/ignis/lockdown/app_switches.h (runtime) and src/app_switches.rs (launcher).",
+  "app": [
+    {"name": "ignis-app", "value": "path", "required": true, "from": "launcher", "why": "the one package, absolute path"},
+    {"name": "ignis-app-id", "value": "bundle-id", "required": true, "from": "launcher", "why": "web bundle id of the publisher key; names the profile folder before the package can be read; the browser refuses a package with another id"},
+    {"name": "window-size", "value": "size", "from": "launcher", "why": "first window size"},
+    {"name": "start-fullscreen", "value": "none", "from": "launcher", "why": "first window state"},
+    {"name": "do-not-de-elevate", "value": "none", "from": "runtime", "why": "added by the runtime itself when it restarts without administrator rights; without it that restart could loop"}
+  ],
+  "forced": ["no-experiments", "disable-extensions", "disable-component-update", "disable-background-networking", "disable-default-apps", "disable-sync", "no-first-run", "no-default-browser-check", "enable-aggressive-domstorage-flushing"],
+  "child_marker": "ignis-sealed",
+  "child": [
+    {"group": "every child", "names": ["type", "ignis-sealed", "user-data-dir", "lang", "field-trial-handle", "metrics-shmem-handle", "pseudonymization-salt-handle", "trace-process-track-uuid", "variations-seed-version", "mojo-platform-channel-handle", "disable-mojo-broker", "seatbelt-client", "shared-files", "no-pre-read-main-dll", "force-high-res-timeticks", "metrics-client-id", "crashpad-handler-pid", "enable-crash-reporter", "crash-loop-before", "noerrdialogs", "start-stack-profiler", "subproc-heap-profiling", "child-module-version", "child-module-user-path-component"]},
+    {"group": "renderer", "names": ["renderer-client-id", "renderer-process-security-state-handle", "separate-renderer-binary", "launch-time-ticks", "num-raster-threads", "device-scale-factor", "disallow-v8-feature-flag-overrides", "enable-isolated-web-apps-in-renderer", "extension-process", "top-chrome-webui", "instant-process", "ntp-process", "pdf-renderer", "enable-distillability-service", "enable-main-frame-before-activation", "enable-gpu-memory-buffer-compositor-resources", "enable-zero-copy", "disable-partial-raster", "disable-gpu-compositing", "disable-gpu", "gpu-client-id", "gpu-channel-request-start-time-ticks", "gpu-rasterization-msaa-sample-count", "touch-selection-strategy", "video-capture-use-gpu-memory-buffer", "disable-video-capture-use-gpu-memory-buffer", "autoplay-policy"]},
+    {"group": "gpu-process", "names": ["gpu-preferences", "gpu-recent-crash-count", "use-gl", "use-angle", "use-adapter-luid", "gpu-vendor-id", "gpu-device-id", "gpu-sub-system-id", "gpu-revision", "gpu-driver-version"]},
+    {"group": "utility", "names": ["utility-sub-type", "service-sandbox-type", "message-loop-type-ui", "audio-process-high-priority", "translate-kit-binary-path"]}
+  ],
+  "child_gpu_only": ["disable-gpu-sandbox", "no-sandbox"],
+  "child_js_flags": ["--jitless", "--disable-optimizing-compilers"],
+  "env": {
+    "about": "kind 'system': the runtime sets the value itself and ignores the inherited one; child processes keep what the browser gave them.",
+    "both": [
+      {"name": "LANG", "kind": "language"}, {"name": "LC_ALL", "kind": "language"}, {"name": "LC_CTYPE", "kind": "language"}, {"name": "LC_MESSAGES", "kind": "language"},
+      {"name": "SteamAppId", "kind": "number"}, {"name": "SteamGameId", "kind": "number"}, {"name": "SteamOverlayGameId", "kind": "number"},
+      {"name": "SteamClientLaunch", "kind": "zero-one"}, {"name": "SteamEnv", "kind": "zero-one"}, {"name": "SteamDeck", "kind": "zero-one"}
+    ],
+    "windows": ["SystemRoot", "windir", "SystemDrive", "PATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "TEMP", "TMP"],
+    "macos": ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR"],
+    "windows_child": ["CHROME_CRASHPAD_PIPE_NAME"],
+    "macos_child": ["MACH_PORT_RENDEZVOUS_PEER_VALDATION", "OS_ACTIVITY_MODE"]
+  }
+}
