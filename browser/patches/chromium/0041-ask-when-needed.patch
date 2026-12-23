@@ -1,0 +1,147 @@
+macOS asks about notifications when a page first shows one, not when the program starts.
+
+Chromium starts its notification service with the browser "so we show the permission request to users on the first
+start of Chrome". There are two such requests on a Mac, one for banners and one for alerts, so a person who opens a
+program they have never had gets two questions with no page asking for anything; a finished game asked under its own
+name and under ours. A service now starts with the first notification of its style that is shown, and macOS asks then.
+That a notification has been shown is kept in Local State (one flag for banners, one for alerts), and from then on the
+service starts with the browser as upstream does: a click on a notification left in Notification Centre reaches the
+browser, and those of an earlier run can be listed and closed.
+
+Upstream's unit tests build the dispatcher as before (start_at_once defaults to true). Windows has no such request.
+
+Tests: on a Mac, with a copy whose bundle identifiers the system has never seen: it starts, no banner; a page shows a
+notification and macOS asks, once; after the answer the notification is in Notification Centre; the next start of that
+copy has the service at once. The very first notification shows no banner of its own: macOS takes it in while the
+question is still open. This is a screen check, not a unit test.
+
+diff --git a/chrome/browser/notifications/mac/notification_dispatcher_mojo.cc b/chrome/browser/notifications/mac/notification_dispatcher_mojo.cc
+index 5853387..22c5bb0 100644
+--- a/chrome/browser/notifications/mac/notification_dispatcher_mojo.cc
++++ b/chrome/browser/notifications/mac/notification_dispatcher_mojo.cc
+@@ -60,13 +60,16 @@ base::OnceCallback<Signature> WrapCallbackWithAsyncDefaultInvokeIfNotRun(
+ }  // namespace
+ 
+ NotificationDispatcherMojo::NotificationDispatcherMojo(
+-    std::unique_ptr<MacNotificationProviderFactory> provider_factory)
++    std::unique_ptr<MacNotificationProviderFactory> provider_factory,
++    bool start_at_once)
+     : provider_factory_(std::move(provider_factory)),
+       next_service_restart_timer_delay_(kInitialServiceRestartTimerDelay) {
+   // Force start the notification service once so we show the permission request
+   // to users on the first start of Chrome.
+   // TODO(crbug.com/40149365): Find a better time to ask for permissions.
+-  CheckIfServiceCanBeTerminated();
++  if (start_at_once) {
++    CheckIfServiceCanBeTerminated();
++  }
+ }
+ 
+ NotificationDispatcherMojo::~NotificationDispatcherMojo() = default;
+diff --git a/chrome/browser/notifications/mac/notification_dispatcher_mojo.h b/chrome/browser/notifications/mac/notification_dispatcher_mojo.h
+index fae4e93..b65142f 100644
+--- a/chrome/browser/notifications/mac/notification_dispatcher_mojo.h
++++ b/chrome/browser/notifications/mac/notification_dispatcher_mojo.h
+@@ -29,8 +29,11 @@ class NotificationDispatcherMojo
+     : public NotificationDispatcherMac,
+       public mac_notifications::mojom::MacNotificationActionHandler {
+  public:
++  // With |start_at_once| the service is started right away, which makes macOS
++  // ask the user to allow notifications before any has been wanted.
+   explicit NotificationDispatcherMojo(
+-      std::unique_ptr<MacNotificationProviderFactory> provider_factory);
++      std::unique_ptr<MacNotificationProviderFactory> provider_factory,
++      bool start_at_once = true);
+   NotificationDispatcherMojo(const NotificationDispatcherMojo&) = delete;
+   NotificationDispatcherMojo& operator=(const NotificationDispatcherMojo&) =
+       delete;
+diff --git a/chrome/browser/notifications/mac/notification_platform_bridge_mac.cc b/chrome/browser/notifications/mac/notification_platform_bridge_mac.cc
+index 49af479..2e10bc3 100644
+--- a/chrome/browser/notifications/mac/notification_platform_bridge_mac.cc
++++ b/chrome/browser/notifications/mac/notification_platform_bridge_mac.cc
+@@ -31,6 +31,7 @@
+ #include "chrome/browser/web_applications/proto/web_app_install_state.pb.h"
+ #include "chrome/browser/web_applications/web_app_provider.h"
+ #include "chrome/browser/web_applications/web_app_registrar.h"
++#include "components/prefs/pref_service.h"
+ #include "third_party/blink/public/common/notifications/notification_constants.h"
+ #include "ui/message_center/public/cpp/notification.h"
+ #include "ui/message_center/public/cpp/notification_types.h"
+@@ -117,12 +118,23 @@ NotificationPlatformBridgeMac::~NotificationPlatformBridgeMac() {
+ // static
+ std::unique_ptr<NotificationPlatformBridge>
+ NotificationPlatformBridge::Create() {
++  // macOS asks the user about notifications when a service starts. Start one
++  // with the browser only if it has shown a notification before; otherwise
++  // with the first one that is shown.
++  PrefService* local_state = g_browser_process->local_state();
++  auto shown_before = [local_state](const char* pref) {
++    return local_state && local_state->GetBoolean(pref);
++  };
+   auto banner_dispatcher = std::make_unique<NotificationDispatcherMojo>(
+       std::make_unique<MacNotificationProviderFactory>(
+-          mac_notifications::NotificationStyle::kBanner));
++          mac_notifications::NotificationStyle::kBanner),
++      /*start_at_once=*/shown_before(
++          NotificationPlatformBridgeMac::kBannerShownPref));
+   auto alert_dispatcher = std::make_unique<NotificationDispatcherMojo>(
+       std::make_unique<MacNotificationProviderFactory>(
+-          mac_notifications::NotificationStyle::kAlert));
++          mac_notifications::NotificationStyle::kAlert),
++      /*start_at_once=*/shown_before(
++          NotificationPlatformBridgeMac::kAlertShownPref));
+   auto create_dispatcher_for_web_app =
+       base::BindRepeating([](const webapps::AppId& web_app_id)
+                               -> std::unique_ptr<NotificationDispatcherMac> {
+@@ -179,6 +191,10 @@ void NotificationPlatformBridgeMac::Display(
+   bool is_alert = IsAlertNotificationMac(notification);
+   NotificationDispatcherMac* dispatcher =
+       is_alert ? alert_dispatcher_.get() : banner_dispatcher_.get();
++  if (PrefService* local_state = g_browser_process->local_state()) {
++    local_state->SetBoolean(is_alert ? kAlertShownPref : kBannerShownPref,
++                            true);
++  }
+   dispatcher->DisplayNotification(notification_type, profile, notification,
+                                   base::DoNothing());
+   CloseImpl(profile, notification.id(), {dispatcher});
+diff --git a/chrome/browser/notifications/mac/notification_platform_bridge_mac.h b/chrome/browser/notifications/mac/notification_platform_bridge_mac.h
+index 3aa173a..ceb4cb3 100644
+--- a/chrome/browser/notifications/mac/notification_platform_bridge_mac.h
++++ b/chrome/browser/notifications/mac/notification_platform_bridge_mac.h
+@@ -38,6 +38,13 @@ class NotificationPlatformBridgeMac : public NotificationPlatformBridge {
+       const NotificationPlatformBridgeMac&) = delete;
+   ~NotificationPlatformBridgeMac() override;
+ 
++  // Local state: a notification has been shown with this style, so macOS has
++  // asked about it. Its service then starts with the browser, to take clicks
++  // on what is still in Notification Centre and to close and list it.
++  static constexpr char kBannerShownPref[] =
++      "notifications.mac_banner_shown";
++  static constexpr char kAlertShownPref[] = "notifications.mac_alert_shown";
++
+   // NotificationPlatformBridge implementation.
+   void Display(NotificationHandler::Type notification_type,
+                Profile* profile,
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index da1924c..800b3e6 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -523,6 +523,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/media/webrtc/system_media_capture_permissions_stats_mac.h"
++#include "chrome/browser/notifications/mac/notification_platform_bridge_mac.h"
+ #include "chrome/browser/ui/cocoa/apps/quit_with_apps_controller_mac.h"
+ #include "chrome/browser/ui/cocoa/confirm_quit.h"
+ #include "chrome/browser/ui/views/frame/glass_frame_service.h"
+@@ -2015,6 +2016,10 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
+   system_media_permissions::RegisterSystemMediaPermissionStatesPrefs(registry);
+   AppShimRegistry::Get()->RegisterLocalPrefs(registry);
+   GlassFrameService::RegisterLocalStatePrefs(registry);
++  registry->RegisterBooleanPref(
++      NotificationPlatformBridgeMac::kBannerShownPref, false);
++  registry->RegisterBooleanPref(NotificationPlatformBridgeMac::kAlertShownPref,
++                                false);
+ 
+   registry->RegisterBooleanPref(prefs::kUpdateOnZeroWindowEnabled, true);
+ #endif

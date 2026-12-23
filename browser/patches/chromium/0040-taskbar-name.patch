@@ -84,10 +84,10 @@ index 45897f5ab19ce8ed1d30dc9f7c631720a5736d56..2bff3d2b9371026dd0158a2d5fd48ab6
        return ignis::kStartRefusedExitCode;
      }
 diff --git a/chrome/browser/ui/ignis/standalone_window_browsertest.cc b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
-index aff9c2369e94236870c13f96aaf5dda5ac4495eb..c9126a704874e4ae52b856efaade4ee1e6f386f9 100644
+index ca1e30bfaaf78aa811c889c9ea8c0636bbfc39ee..01f1df8afae63db5c0a5aaa83a1aca35d8c2de65 100644
 --- a/chrome/browser/ui/ignis/standalone_window_browsertest.cc
 +++ b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
-@@ -183,6 +183,30 @@ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, NoDownloadsButton) {
+@@ -214,6 +214,30 @@ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, NoDownloadsButton) {
                     ->IsDownloadUiEnabled());
  }
  
@@ -176,7 +176,7 @@ index f81af1cfc88ba6187ca85a2eac28802c2ccbd949..0de67fa728d7a18238174b24b393e40c
    if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
        browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
 diff --git a/chrome/browser/ui/web_applications/web_app_browser_controller.cc b/chrome/browser/ui/web_applications/web_app_browser_controller.cc
-index 78b76a97b198959cfbe6676596d482c26c0111f1..03a78df10dba2165fe5acaafa0635fb706b4a0a2 100644
+index 66a0eafbc3377ec485a1b85a275a5208062949ec..2f84c37948cc05eeb15dd2b5c5fbaa3019910181 100644
 --- a/chrome/browser/ui/web_applications/web_app_browser_controller.cc
 +++ b/chrome/browser/ui/web_applications/web_app_browser_controller.cc
 @@ -56,6 +56,8 @@
@@ -188,7 +188,7 @@ index 78b76a97b198959cfbe6676596d482c26c0111f1..03a78df10dba2165fe5acaafa0635fb7
  #include "components/keep_alive_registry/keep_alive_types.h"
  #include "components/keep_alive_registry/scoped_keep_alive.h"
  #include "components/password_manager/core/common/password_manager_features.h"
-@@ -667,6 +669,18 @@ WebAppBrowserController* WebAppBrowserController::AsWebAppBrowserController() {
+@@ -672,6 +674,18 @@ WebAppBrowserController* WebAppBrowserController::AsWebAppBrowserController() {
  }
  
  std::u16string WebAppBrowserController::GetTitle() const {
@@ -602,7 +602,7 @@ index 0000000000000000000000000000000000000000..862142d81c3a2e1b7980d1f9719f33b8
 +#endif  // COMPONENTS_IGNIS_LOCKDOWN_FINISHED_GAME_H_
 diff --git a/components/ignis/lockdown/finished_game_unittest.cc b/components/ignis/lockdown/finished_game_unittest.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..4cd55dd52bdaa079293f7879b1323d2f12b5ea0b
+index 0000000000000000000000000000000000000000..b6af3be0000deed017540b13610c5a3e43c41f80
 --- /dev/null
 +++ b/components/ignis/lockdown/finished_game_unittest.cc
 @@ -0,0 +1,120 @@
@@ -715,7 +715,7 @@ index 0000000000000000000000000000000000000000..4cd55dd52bdaa079293f7879b1323d2f
 +
 +#endif  // BUILDFLAG(IS_WIN)
 +
-+TEST(IgnisFinishedGameTest, AWindowIsCalledByTheGamesName) {
++TEST_F(IgnisFinishedGameTest, AWindowIsCalledByTheGamesName) {
 +  FinishedGame game;
 +  game.name = u"First Light";
 +  EXPECT_EQ(GameWindowTitle(&game, "Installed"), u"First Light");

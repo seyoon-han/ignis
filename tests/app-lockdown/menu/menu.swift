@@ -3,6 +3,7 @@
 // menu name <pid> (the name the Dock and Force Quit show) | menu shown <pid> (everything it has on the screen, menus too)
 // menu title <pid> (of its first window)
 // menu rightclick <pid> (in the middle of its window, only if nothing of another program is over that point)
+// menu edges <pid> <screenshot.png> (whether the page's two border lines stand at the top and the bottom of the screen)
 import Cocoa
 import ApplicationServices
 
@@ -44,10 +45,12 @@ case "hold":   // hold <pid> <key> <seconds>
   NSRunningApplication(processIdentifier: pid)?.activate(options: []); usleep(400_000)
   CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(a[2])!, keyDown: true)!.postToPid(pid); usleep(useconds_t(Int(a[3])! * 1_000_000))
   CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(a[2])!, keyDown: false)!.postToPid(pid)
-case "full":   // does a window of the program cover the whole display
+case "full":   // does a window of the program cover the whole display, or does the system call it full screen
   let d = CGDisplayBounds(CGMainDisplayID())
-  print(screen().contains { owner($0) == pid && ($0["kCGWindowLayer"] as? Int) == 0 && bounds($0).width >= d.width && bounds($0).height >= d.height - 1 } ? "yes" : "no")
-case "dismiss":   // message boxes of earlier runs with this text are answered with OK, one at a time
+  let covers = screen().contains { owner($0) == pid && ($0["kCGWindowLayer"] as? Int) == 0 && bounds($0).width >= d.width && bounds($0).height >= d.height - 1 }
+  let named = ((get(app, "AXWindows") as? [AXUIElement]) ?? []).contains { (get($0, "AXFullScreen") as? Bool) == true }
+  print(covers || named ? "yes" : "no")
+case "dismiss":   // message boxes of earlier runs with this text are answered with OK, one at a time (any pid above 0)
   func all(_ e: AXUIElement, _ depth: Int) -> [AXUIElement] { depth > 5 ? [e] : [e] + children(e).flatMap { all($0, depth + 1) } }
   var answered = 0
   for _ in 0..<10 {
@@ -65,6 +68,19 @@ case "dismiss":   // message boxes of earlier runs with this text are answered w
 case "small":   // windows of the program narrower than the display: in full screen, only a notice is one
   let d = CGDisplayBounds(CGMainDisplayID())
   print(screen().filter { owner($0) == pid && bounds($0).width < d.width }.count)
+case "edges":   // the test page has a magenta line at its top and a cyan one at its bottom: a page that fills the screen
+  // shows them in the screen's first rows (below a camera notch) and in its last
+  guard let picture = NSBitmapImageRep(data: FileManager.default.contents(atPath: a[2]) ?? Data()) else { print("no picture"); exit(1) }
+  let scale = Double(picture.pixelsHigh) / Double(CGDisplayBounds(CGMainDisplayID()).height)
+  let notch = Double(NSScreen.main?.safeAreaInsets.top ?? 0)
+  func line(_ y: Int) -> String {
+    guard let c = picture.colorAt(x: picture.pixelsWide / 2, y: y)?.usingColorSpace(.sRGB) else { return "nothing" }
+    if c.redComponent > 0.6 && c.greenComponent < 0.4 && c.blueComponent > 0.6 { return "magenta" }
+    if c.redComponent < 0.4 && c.greenComponent > 0.6 && c.blueComponent > 0.6 { return "cyan" }
+    return String(format: "#%02x%02x%02x", Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255))
+  }
+  let top = line(Int((notch + 3) * scale)), bottom = line(picture.pixelsHigh - 3)
+  print(top == "magenta" && bottom == "cyan" ? "filled" : "not filled: top \(top), bottom \(bottom)")
 case "rightclick", "click":
   let left = a[0] == "click"
   NSRunningApplication(processIdentifier: pid)?.activate(options: []); usleep(600_000)

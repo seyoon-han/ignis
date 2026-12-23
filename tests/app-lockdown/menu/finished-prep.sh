@@ -9,6 +9,8 @@ cp -Rc "$A" "runtimes/$V/macos/files/Ignis.app"; cp -R "$ex/web" web; cp "$ex/ic
 echo '<script src="t.js"></script>' >> web/index.html
 # And a page that takes the whole screen and the keyboard on a click, the pointer on "p", and never gives a key back.
 cat > web/t.js <<'JS'
+const was = localStorage.getItem('s5save'); localStorage.setItem('s5save', 'kept'); if (was) localStorage.setItem('s5read', 'read-' + was);
+document.documentElement.style.cssText = 'box-sizing:border-box;height:100vh;margin:0;border-top:12px solid #f0f;border-bottom:12px solid #0ff';
 document.title = 'First Light: x in your browser'; setTimeout(() => { document.title = 'First Light, still in your browser'; }, 2000);
 addEventListener('click', async () => { if (!document.fullscreenElement) { await document.documentElement.requestFullscreen(); await navigator.keyboard.lock(); } });
 addEventListener('keydown', e => { if (e.key === 'p') document.body.requestPointerLock(); if (e.key === 'l') navigator.keyboard.lock(); e.preventDefault(); }, true);

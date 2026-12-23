@@ -116,7 +116,8 @@ What `ignis new my-game` writes:
 | Field | Meaning |
 |---|---|
 | `id` | yours, like a domain name backwards. The last part names your program and your key file |
-| `name`, `display_version` | what players see |
+| `name` | what players see: in the title bar, the taskbar, Task Manager, the Dock and the Mac's menu bar. 1 to 60 characters, none of `\ / : * ? " < >` or the vertical bar; for quotation marks use “ ” or ' |
+| `display_version` | the version that players see |
 | `version` | a whole number; the computer compares only this |
 | `icon` | a square PNG, 256, 512 or 1024 pixels |
 | `runtime` | the version of Ignis your program carries |
@@ -167,6 +168,8 @@ installed version again.
   its saves in the player's Ignis. The two are separate: a player who changes from one to the other starts fresh.
 - Put a format number into your save, and read the old formats (the new game in `web/save.js` shows how).
 - Save when something happens, not only at the end: a computer can lose power at any moment.
+- Cookies are kept encrypted. On a Mac the key for them lies in the player's keychain as “<name of the game> Safe
+  Storage”, so a game that gets a new `name` starts with empty cookies. Saves in `localStorage` and IndexedDB stay.
 - `ignis run` has saves of its own, in `my-game/.ignis/`. Delete that folder to start fresh.
 
 ## Signing: two signatures
@@ -177,6 +180,11 @@ installed version again.
 2. **Your program's signature for the operating system** (you do this). On Windows, sign `<program>.exe` with your
    code signing certificate. On macOS, sign the whole app with your Developer ID and have it notarized. Without it,
    other people's computers warn about your program or refuse to start it.
+
+`ignis build` writes the game's name and icon into its own copy of the runtime. A Mac runtime that you have signed
+already has to be signed again after that: add `--sign-macos IDENTITY` with the same identity, or the copy keeps its
+name. A Windows runtime that is signed already keeps its name in any case, because the change would break the signature.
+So sign after the build, not before it.
 
 ## When the browser gets a security fix
 

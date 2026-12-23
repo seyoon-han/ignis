@@ -1,10 +1,12 @@
-//! The game's name and icon in the finished game's copy of the runtime.
+//! The game's name and icon in the finished game's copy of the runtime, and what else naming changes there.
 
 mod common;
 
 use common::{Input, key_file, manifest, write};
 use ed25519_dalek::VerifyingKey;
+use ignis_build::brand::only_named;
 use ignis_build::build::{Options, build};
+use ignis_record::files::FileList;
 use ignis_record::record::{Platform, Record};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -73,6 +75,75 @@ mod mac {
         fs::remove_file(out.join("build-report.json")).unwrap();
     }
 
+    const INNER: &str = "macos/files/Runtime.app/Contents";
+
+    /// The runtime's Info.plist with more keys, as the property list's own XML.
+    fn add_keys(i: &Input, keys: &str) {
+        let file = i.runtime(SLOT);
+        let was = fs::read_to_string(&file).unwrap();
+        write(&file, was.replace("</dict></plist>", &format!("{keys}</dict></plist>")));
+    }
+
+    #[test]
+    fn a_finished_game_is_not_offered_as_a_web_browser() {
+        const CLAIMS: &str = "<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key>\
+            <array><string>http</string><string>https</string><string>file</string></array></dict></array>\
+            <key>CFBundleDocumentTypes</key><array><dict><key>LSItemContentTypes</key>\
+            <array><string>public.html</string></array></dict></array>";
+        const WEB: &str = "<string>NSUserActivityTypeBrowsingWeb</string>";
+        for (kinds, left) in [(WEB.to_string(), None), (format!("{WEB}<string>org.example.other</string>"), Some(1))] {
+            let i = Input::new();
+            add_keys(&i, &format!("{CLAIMS}<key>NSUserActivityTypes</key><array>{kinds}</array>"));
+            let o = game(&i, "out", "com.studio.first", "First", 1, Platform::Macos);
+            let inner = contents(&o, "first").join("Frameworks/Runtime.app/Contents/Info.plist");
+            let v = plist::Value::from_file(&inner).unwrap();
+            let dict = v.as_dictionary().unwrap();
+            assert!(!dict.contains_key("CFBundleURLTypes"), "it still claims addresses");
+            assert!(!dict.contains_key("CFBundleDocumentTypes"), "it still claims files");
+            let kept = dict.get("NSUserActivityTypes").and_then(|v| v.as_array());
+            assert_eq!(kept.map(Vec::len), left, "{kept:?}");
+            assert_eq!(kept.and_then(|k| k[0].as_string()), left.map(|_| "org.example.other"));
+        }
+    }
+
+    #[test]
+    fn the_camera_and_microphone_questions_name_the_game_in_every_language() {
+        const ENGLISH: &str = "\"Runtime Shortcut\" = \"Runtime Shortcut\";\n\
+            NSCameraUsageDescription = \"Once Runtime has access, websites will be able to ask you for access.\";\n\
+            NSLocationUsageDescription = \"Once Runtime has access, websites will be able to ask you for access.\";\n\
+            NSMicrophoneUsageDescription = \"Once Runtime has access, websites will be able to ask you for access.\";\n";
+        const KOREAN: &str = "\"NSCameraUsageDescription\" = \"Runtime에 액세스 = 권한을 부여하면\";\n\
+            NSHumanReadableCopyright = \"Copyright Runtime\";\n\
+            \"NSMicrophoneUsageDescription\" = \"Runtime에 액세스 권한을 부여하면\";";
+        let i = Input::new();
+        let slot = |l: &str| i.runtime(&format!("{INNER}/Resources/{l}.lproj/InfoPlist.strings"));
+        write(&slot("en"), ENGLISH);
+        write(&slot("ko"), KOREAN);
+        let o = game(&i, "out", "com.studio.first", ODD, 1, Platform::Macos);
+        let made = |l: &str| {
+            let at = format!("Frameworks/Runtime.app/Contents/Resources/{l}.lproj/InfoPlist.strings");
+            fs::read_to_string(contents(&o, "first").join(at)).unwrap()
+        };
+        let asks = |line: &str| line.contains("NSCameraUsage") || line.contains("NSMicrophoneUsage");
+        for (l, was) in [("en", ENGLISH), ("ko", KOREAN)] {
+            let want: String = was
+                .split_inclusive('\n')
+                .map(|line| if asks(line) { line.replace("Runtime", ODD) } else { line.to_string() })
+                .collect();
+            assert_eq!(made(l), want, "{l}");
+            assert_eq!(fs::read_to_string(slot(l)).unwrap(), was, "the runtime slot was written to");
+        }
+        the_name_is_listed(&o, "first");
+    }
+
+    fn the_name_is_listed(o: &Options, program: &str) {
+        let out = o.out.join("macos");
+        fs::copy(o.out.join("build-report.json"), out.join("build-report.json")).unwrap();
+        let top = format!("{program}.app/Contents");
+        the_launcher_accepts(&out, &format!("{top}/Resources/game/app.ignis"), &format!("{top}/Frameworks"));
+        fs::remove_file(out.join("build-report.json")).unwrap();
+    }
+
     #[test]
     fn two_games_from_one_runtime_each_carry_their_own_name() {
         let i = Input::new();
@@ -99,6 +170,24 @@ mod mac {
         check(&o, "signed", ODD);
         let inner = contents(&o, "signed").join("Frameworks/Runtime.app");
         assert!(codesign(&["--verify", "--strict"], &inner), "the signature does not hold");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_that_was_changed_after_signing_is_not_signed_again() {
+        let i = Input::new();
+        let extra = i.runtime(&format!("{INNER}/Resources/data.txt"));
+        write(&extra, "as signed");
+        let signed = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(i.runtime("macos/files/Runtime.app"))
+            .status();
+        assert!(signed.unwrap().success());
+        write(&extra, "changed since");
+        let o = Options { targets: vec![Platform::Macos], ..i.options() };
+        let e = build(&o).expect_err("a changed app was signed again").to_string();
+        assert!(e.contains("signature does not hold"), "{e}");
+        assert!(!o.out.exists());
     }
 }
 
@@ -147,7 +236,7 @@ fn a_signed_windows_program_is_left_alone() {
     assert_eq!(fs::read(&program).unwrap(), data);
 }
 
-/// Every resource of `old` is in `new` as it was, except the version strings' one line, the first icon group's
+/// Every resource of `old` is in `new` as it was, except two lines of the version strings, the first icon group's
 /// content, and the one image added for it.
 fn compare(old: &[u8], new: &[u8], name: &str, ico: &[u8]) {
     let parse = |d: &[u8]| editpe::Image::parse(d.to_vec()).unwrap().resource_directory().unwrap().clone();
@@ -157,9 +246,11 @@ fn compare(old: &[u8], new: &[u8], name: &str, ico: &[u8]) {
     assert_eq!(was.info, is.info);
     assert_eq!(was.strings.len(), is.strings.len());
     for (w, s) in was.strings.iter().zip(&is.strings) {
-        assert_eq!(s.strings.get("FileDescription").map(|v| v.trim_end_matches('\0')), Some(name));
+        for key in ["FileDescription", "ProductName"] {
+            assert_eq!(s.strings.get(key).map(|v| v.trim_end_matches('\0')), Some(name), "{key}");
+        }
         for (key, value) in &w.strings {
-            if key.trim_end_matches('\0') != "FileDescription" {
+            if !["FileDescription", "ProductName"].contains(&key.trim_end_matches('\0')) {
                 assert_eq!(s.strings.get(key), Some(value), "{key}");
             }
         }
@@ -206,6 +297,43 @@ fn all(table: &editpe::ResourceTable) -> BTreeMap<String, Vec<u8>> {
         }
     }
     out
+}
+
+/// The list of the named copy is signed for the game: nothing but what naming writes may differ from the runtime's.
+#[test]
+fn only_what_naming_writes_may_differ_from_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let may = ["app/program", "app/Info.plist", "app/_CodeSignature/"].map(String::from).to_vec();
+    let made = |change: &dyn Fn(&Path)| {
+        let d = dir.path().join("copy");
+        let _ = fs::remove_dir_all(&d);
+        for f in ["app/program", "app/Info.plist", "app/engine", "app/en.pak"] {
+            write(&d.join(f), "as it was");
+        }
+        change(&d);
+        FileList::scan(&d).unwrap()
+    };
+    let before = made(&|_| {});
+    let named = made(&|d| {
+        for f in ["app/program", "app/Info.plist", "app/_CodeSignature/CodeResources"] {
+            write(&d.join(f), "named");
+        }
+    });
+    only_named(&may, &before, &named).unwrap();
+    let cases: [(&str, &dyn Fn(&Path)); 3] = [
+        ("app/engine", &|d| write(&d.join("app/engine"), "other")),
+        ("app/added", &|d| write(&d.join("app/added"), "new")),
+        ("app/en.pak", &|d| fs::remove_file(d.join("app/en.pak")).unwrap()),
+    ];
+    for (file, change) in cases {
+        let e = only_named(&may, &before, &made(change)).expect_err(file).to_string();
+        assert!(e.contains(file), "{e}");
+    }
+    #[cfg(unix)]
+    {
+        let linked = made(&|d| std::os::unix::fs::symlink("engine", d.join("app/link")).unwrap());
+        only_named(&may, &before, &linked).expect_err("a new link");
+    }
 }
 
 #[test]

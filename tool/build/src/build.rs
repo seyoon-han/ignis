@@ -256,10 +256,15 @@ fn write(
             }
         };
         copy_runtime(rt, &runtime_dir)?;
-        // The copy takes the game's name and icon; then it is listed again, or the launcher would refuse it.
+        // The copy takes the game's name and icon; then it is listed again, or the launcher would refuse it. Only what
+        // naming writes may have changed.
         let named = brand::apply(*p, &runtime_dir, &rt.info.program, &game.name, &icons.ico, &icons.icns, o.sign_macos.as_deref())?;
         let list = match named {
-            brand::Named::Yes => FileList::scan(&runtime_dir)?,
+            brand::Named::Yes(may) => {
+                let list = FileList::scan(&runtime_dir)?;
+                brand::only_named(&may, &rt.list, &list)?;
+                list
+            }
             brand::Named::Kept(why) => {
                 if !rt.info.placeholder {
                     warnings.push(format!("{}: the runtime keeps the name \"Ignis\": {why}", p.name()));

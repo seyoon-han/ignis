@@ -211,7 +211,7 @@ Next, in an order that can change:
 2. A first real upload to Steam, then login, overlay and achievements.
 3. Linux and Steam Deck.
 
-Where a finished game still shows our name: on Windows its program file is `ignis.exe` with the product name "Ignis", as the Details tab of Task Manager and the properties of the file say. On a Mac the first menu says "Hide Ignis" and "Quit Ignis", the helper processes are called "Ignis Helper", and the questions about camera and microphone say "Ignis".
+Places we know of where a finished game still shows our name: on Windows its program file is called `ignis.exe`, as the Details tab of Task Manager says. On a Mac its helper processes are called "Ignis Helper" in Activity Monitor. If the files of a game are so damaged that its name cannot be read, the message about it is titled "Ignis".
 
 Also missing: tests on AMD and Intel cards, builds signed with real Windows and Apple certificates, phones and consoles. Installed games update by themselves on Windows; on a Mac we have proven the parts, not yet the whole way. Many of our tests are written for our own machines and are not in this repository yet.
 

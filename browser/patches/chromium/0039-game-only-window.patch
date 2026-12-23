@@ -5,14 +5,34 @@ Alt+F4 are the window's, all others are the game's; of the commands only closing
 cut, copy, paste; the window menu holds the system's entries; no context menu, no swipe back, no pinch zoom, no
 downloads button, no offer to translate or to keep passwords, addresses or cards. A game installed in the browser
 keeps all of it. On macOS what a hidden menu held answers no key either (Command+W), and Command+Q ends the game at once,
-without "Warn Before Quitting". No "to exit full screen" notice stands over the game (page full screen, F11, pointer lock, keyboard lock). Leaving full
+without "Warn Before Quitting". Its window shows no light placeholder before the first picture: on Windows it has no
+backdrop and nothing of it shows until then; on macOS the window is black by itself.
+No "to exit full screen" notice stands over the game (page full screen, F11, pointer lock, keyboard lock). Leaving full
 screen and closing are the person's before they are the page's: Esc (held, when the game has locked the keyboard), F11
 and Alt+F4; on macOS Control+Command+F and Command+Q.
+On macOS "Hide" and "Quit" in the first menu name the game.
+On macOS a game keeps the key for what it stores encrypted (cookies) in a keychain item of its own, "<its name> Safe
+Storage" with its id as the account, not in the one of the browser that may also be installed. A renamed game starts a
+new item: its cookies from before cannot be read, its saves are not encrypted and stay.
+A page handed over from another device (Handoff) is dropped, as an opened address is.
+On macOS full screen by key shows no title strip over the game.
 Tests: standalone_window_browsertest.cc, app_lockdown_unittest.cc; on macOS
 tests/app-lockdown/menu/finished.sh.
 
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 3b9c475b3e..0bcf1038ce 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1855,6 +1855,7 @@ source_set("core") {
+       "//components/handoff",
+       "//components/metal_util",
+       "//components/os_crypt/browser:keychain_key_provider",
++      "//components/os_crypt/common:keychain_password_mac",
+       "//components/policy/core/common:common_constants",
+       "//components/remote_cocoa/app_shim",
+       "//components/remote_cocoa/app_shim:features",
 diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
-index 8928435..b31cbdf 100644
+index 89284359fd..e8857aa0cb 100644
 --- a/chrome/browser/app_controller_mac.mm
 +++ b/chrome/browser/app_controller_mac.mm
 @@ -524,6 +524,69 @@ void OpenStartupTabsInBrowser(StartupTabs tabs) {
@@ -132,8 +152,82 @@ index 8928435..b31cbdf 100644
    // If the browser window has tabs, assign ⇧⌘W to "Close Window"
    // and ⌘W to "Close Tab", otherwise hide the "Close Tab" item and
    // assign ⌘W to "Close Window".
+@@ -2504,6 +2584,11 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
+       restorationHandler:
+           (void (^)(NSArray<id<NSUserActivityRestoring>>*))restorationHandler
+ {
++  // As openURLs: a stand-alone game opens no page that is handed to it.
++  if (ignis::IsStandaloneApp()) {
++    return NO;
++  }
++
+   if (![userActivity.activityType
+           isEqualToString:NSUserActivityTypeBrowsingWeb]) {
+     return NO;
+diff --git a/chrome/browser/chrome_browser_main_mac.mm b/chrome/browser/chrome_browser_main_mac.mm
+index 091cd3a0f3..56978abb81 100644
+--- a/chrome/browser/chrome_browser_main_mac.mm
++++ b/chrome/browser/chrome_browser_main_mac.mm
+@@ -35,6 +35,8 @@
+ #include "chrome/browser/updater/updater.h"
+ #include "chrome/common/channel_info.h"
+ #include "chrome/common/chrome_paths.h"
++#include "components/ignis/lockdown/browser_start.h"
++#include "components/os_crypt/common/keychain_password_mac.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/grit/branded_strings.h"
+@@ -54,6 +56,19 @@
+ 
+ namespace {
+ 
++// The labels of a menu with `mark` replaced by `name`. A game name goes into
++// them after the Windows-style markers have been taken out of the labels, so a
++// name with "&" or "..." in it stays as it is.
++void NameMenu(NSMenu* menu, NSString* mark, NSString* name) {
++  for (NSMenuItem* item in menu.itemArray) {
++    item.title = [item.title stringByReplacingOccurrencesOfString:mark
++                                                       withString:name];
++    if (item.submenu) {
++      NameMenu(item.submenu, mark, name);
++    }
++  }
++}
++
+ base::FilePath GetBundlePath() {
+   if (!base::apple::AmIBundled()) {
+     return base::FilePath();
+@@ -159,10 +174,27 @@ int ChromeBrowserMainPartsMac::PreCreateThreads() {
+   AppController* app_controller = AppController.sharedController;
+   CHECK_NE(nil, NSApp.delegate);
+ 
++  // A stand-alone game: "Hide" and "Quit" name the game, by the name its
++  // packaging wrote into the app.
++  NSString* game = ignis::IsStandaloneApp()
++                       ? base::apple::ObjCCast<NSString>([base::apple::OuterBundle()
++                             objectForInfoDictionaryKey:@"CFBundleDisplayName"])
++                       : nil;
+   chrome::BuildMainMenu(NSApp, app_controller,
+-                        l10n_util::GetStringUTF16(IDS_PRODUCT_NAME),
++                        game.length
++                            ? std::u16string(u"\uE000")
++                            : l10n_util::GetStringUTF16(IDS_PRODUCT_NAME),
+                         /*is_pwa=*/false,
+                         /*is_rtl=*/base::i18n::IsRTL());
++  if (game.length) {
++    NameMenu(NSApp.mainMenu, @"\uE000", game);
++    // The key for what the game keeps encrypted (cookies) has a keychain item of
++    // its own, named for the player and told apart by the game's id. It is set
++    // here, before anything asks for the key.
++    KeychainPassword::GetServiceName() =
++        base::SysNSStringToUTF8(game) + " Safe Storage";
++    KeychainPassword::GetAccountName() = ignis::GetStandaloneAppId();
++  }
+   [app_controller mainMenuCreated];
+ 
+   return content::RESULT_CODE_NORMAL_EXIT;
 diff --git a/chrome/browser/download/download_core_service_impl.cc b/chrome/browser/download/download_core_service_impl.cc
-index a3c5651..3b48be3 100644
+index a3c565167c..3b48be300d 100644
 --- a/chrome/browser/download/download_core_service_impl.cc
 +++ b/chrome/browser/download/download_core_service_impl.cc
 @@ -25,6 +25,7 @@
@@ -156,7 +250,7 @@ index a3c5651..3b48be3 100644
    if (is_download_ui_enabled_for_test_.has_value()) {
      return *is_download_ui_enabled_for_test_;
 diff --git a/chrome/browser/ignis/app_lockdown_unittest.cc b/chrome/browser/ignis/app_lockdown_unittest.cc
-index 36ec04e..3f46010 100644
+index 36ec04ec3f..3f46010ec3 100644
 --- a/chrome/browser/ignis/app_lockdown_unittest.cc
 +++ b/chrome/browser/ignis/app_lockdown_unittest.cc
 @@ -171,6 +171,15 @@ TEST(IgnisSealedPolicyTest, FixedPolicies) {
@@ -202,7 +296,7 @@ index 36ec04e..3f46010 100644
    EXPECT_FALSE(IsStandaloneApp());
    EXPECT_FALSE(IsSealedContents(nullptr));
 diff --git a/chrome/browser/ignis/sealed_app.cc b/chrome/browser/ignis/sealed_app.cc
-index 29496e4..ce15eb0 100644
+index 29496e492e..ce15eb0770 100644
 --- a/chrome/browser/ignis/sealed_app.cc
 +++ b/chrome/browser/ignis/sealed_app.cc
 @@ -77,6 +77,23 @@ bool IsSealedContents(content::WebContents* web_contents) {
@@ -248,7 +342,7 @@ index 29496e4..ce15eb0 100644
        return false;
    }
 diff --git a/chrome/browser/ignis/sealed_policy_provider.cc b/chrome/browser/ignis/sealed_policy_provider.cc
-index 783fac3..a559429 100644
+index 783fac3bec..a559429ea3 100644
 --- a/chrome/browser/ignis/sealed_policy_provider.cc
 +++ b/chrome/browser/ignis/sealed_policy_provider.cc
 @@ -51,6 +51,11 @@ base::DictValue GetSealedPolicies() {
@@ -263,8 +357,51 @@ index 783fac3..a559429 100644
        // No browser business in a game.
        .Set(policy::key::kComponentUpdatesEnabled, false)
        .Set(policy::key::kDefaultBrowserSettingEnabled, false)
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 3ad1adef97..83c77cba4d 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -703,6 +703,7 @@ if (!is_android) {
+       "//chrome/browser/glic",
+       "//chrome/browser/glic:enum",
+       "//chrome/browser/ignis:sealed_app",
++      "//components/ignis/lockdown:browser_start",
+       "//chrome/browser/lifetime",
+       "//chrome/browser/prefs",
+       "//chrome/browser/profiles:profile",
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+index 516f2d86cd..73370e85b4 100644
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -120,6 +120,7 @@
+ #include "components/bookmarks/browser/bookmark_model_load_waiter.h"
+ #include "components/bookmarks/common/bookmark_bar_visibility_state.h"
+ #include "components/bookmarks/common/bookmark_pref_names.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "components/lens/buildflags.h"
+ #include "components/password_manager/core/browser/manage_passwords_referrer.h"
+@@ -503,6 +504,18 @@ BrowserCommandController::~BrowserCommandController() {
+ bool BrowserCommandController::IsReservedCommandOrKey(
+     int command_id,
+     const input::NativeWebKeyboardEvent& event) {
++  // A stand-alone game: leaving full screen and closing stay the person's,
++  // also when the page takes every key and never gives one back.
++  if (ignis::IsStandaloneApp()) {
++    bool leads_out = command_id == IDC_FULLSCREEN || command_id == IDC_EXIT;
++#if !BUILDFLAG(IS_MAC)
++    leads_out |= command_id == IDC_CLOSE_WINDOW;  // Alt+F4
++#endif
++    if (leads_out) {
++      return true;
++    }
++  }
++
+   // In Apps mode, no keys are reserved.
+   if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
+       browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
 diff --git a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
-index 7dbf9fb..15028a3 100644
+index 7dbf9fb2fd..15028a3fb9 100644
 --- a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
 +++ b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
 @@ -28,6 +28,7 @@ if (!is_android) {
@@ -276,7 +413,7 @@ index 7dbf9fb..15028a3 100644
        "//chrome/browser/ui:tab_dialogs",
        "//chrome/browser/ui:tab_modal_confirm_dialog",
 diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-index f36f7bd..8aec869 100644
+index f36f7bd328..8aec869da8 100644
 --- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 +++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 @@ -68,6 +68,7 @@
@@ -308,7 +445,7 @@ index f36f7bd..8aec869 100644
    return OverscrollPrefManager::From(&browser_.get())->CanOverscrollContent();
  #else
 diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
-index e472bcf..ec3f444 100644
+index e472bcf216..ec3f444b7f 100644
 --- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
 +++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
 @@ -77,6 +77,8 @@ class BrowserWebContentsDelegate : public content::WebContentsDelegate {
@@ -320,8 +457,93 @@ index e472bcf..ec3f444 100644
    bool ShouldPreserveAbortedURLs(content::WebContents* source) override;
    void SetFocusToLocationBar() override;
    void PreHandleDragUpdate(const content::DropData& drop_data,
+diff --git a/chrome/browser/ui/cocoa/BUILD.gn b/chrome/browser/ui/cocoa/BUILD.gn
+index a1d56c4ec4..1d3389f54a 100644
+--- a/chrome/browser/ui/cocoa/BUILD.gn
++++ b/chrome/browser/ui/cocoa/BUILD.gn
+@@ -135,6 +135,7 @@ source_set("cocoa") {
+     "//chrome/browser/headless",
+     "//chrome/browser/history",
+     "//chrome/browser/ignis:sealed_app",
++    "//components/ignis/lockdown:browser_start",
+     "//chrome/browser/lifetime",
+     "//chrome/browser/mac",
+     "//chrome/browser/notifications",
+diff --git a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
+index d60c0876ab..5604cabcc3 100644
+--- a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
++++ b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
+@@ -8,6 +8,7 @@
+ #include "base/check.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/global_keyboard_shortcuts_mac.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window_host.mojom.h"
+@@ -69,6 +70,21 @@
+   // back to AppKit so that it can handle it correctly.
+   // https://crbug.com/40578102.
+ 
++  // A stand-alone game: the keys of "Enter Full Screen" (Control+Command+F)
++  // and "Quit" (Command+Q) are the person's, also when the game's page has
++  // locked the keyboard or takes every key. The main menu does them, as for a
++  // click on its entry. Neither is a command of the browser here: the menu's
++  // full screen entry calls the window's own toggleFullScreen:.
++  if (ignis::IsStandaloneApp() && event.type == NSEventTypeKeyDown) {
++    const SEL action =
++        [[NSApp mainMenu] cr_menuItemForKeyEquivalentEvent:event].action;
++    if ((action == @selector(toggleFullScreen:) ||
++         action == @selector(terminate:)) &&
++        [[NSApp mainMenu] performKeyEquivalent:event]) {
++      return ui::PerformKeyEquivalentResult::kHandled;
++    }
++  }
++
+   NSResponder* responder = [window firstResponder];
+   if ([responder respondsToSelector:@selector(isKeyLocked:)]) {
+     if ([(id)responder isKeyLocked:event]) {
+diff --git a/chrome/browser/ui/exclusive_access/BUILD.gn b/chrome/browser/ui/exclusive_access/BUILD.gn
+index 2e85f89487..8937339891 100644
+--- a/chrome/browser/ui/exclusive_access/BUILD.gn
++++ b/chrome/browser/ui/exclusive_access/BUILD.gn
+@@ -42,6 +42,7 @@ source_set("exclusive_access") {
+   ]
+   deps = [
+     "//chrome/browser/app_mode",
++    "//components/ignis/lockdown:browser_start",
+     "//chrome/browser/history",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/ui:ui_features",
+diff --git a/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc b/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc
+index 87898fb58d..5b3e98299f 100644
+--- a/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc
++++ b/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
+ #include "chrome/browser/ui/exclusive_access/pointer_lock_controller.h"
+ #include "chrome/browser/ui/ui_features.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "content/public/browser/web_contents.h"
+ #include "services/metrics/public/cpp/ukm_builders.h"
+@@ -145,9 +146,13 @@ ExclusiveAccessManager::GetExclusiveAccessExitBubbleType() const {
+ void ExclusiveAccessManager::UpdateBubble(
+     ExclusiveAccessBubbleHideCallback first_hide_callback,
+     bool force_update) {
++  // A stand-alone game is one program that the person has started, not a page
++  // that could pretend to be the system: no "press Esc to exit" notice stands
++  // over it, for full screen, pointer lock or keyboard lock. The ways out stay.
+   exclusive_access_context_->UpdateExclusiveAccessBubble(
+       {.origin = GetExclusiveAccessBubbleOrigin(),
+-       .type = GetExclusiveAccessExitBubbleType(),
++       .type = ignis::IsStandaloneApp() ? EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE
++                                        : GetExclusiveAccessExitBubbleType(),
+        .force_update = force_update},
+       std::move(first_hide_callback));
+ }
 diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
-index 477d09e..3b9cbf9 100644
+index 477d09e84b..3b9cbf93ae 100644
 --- a/chrome/browser/ui/ignis/BUILD.gn
 +++ b/chrome/browser/ui/ignis/BUILD.gn
 @@ -207,6 +207,7 @@ source_set("browser_tests") {
@@ -334,10 +556,10 @@ index 477d09e..3b9cbf9 100644
      "test_message_reader.h",
 diff --git a/chrome/browser/ui/ignis/standalone_window_browsertest.cc b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
 new file mode 100644
-index 0000000..aff9c23
+index 0000000000..ca1e30bfaa
 --- /dev/null
 +++ b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,245 @@
 +// Copyright 2026 The Ignis Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -350,6 +572,7 @@ index 0000000..aff9c23
 +#include <string>
 +
 +#include "base/command_line.h"
++#include "build/build_config.h"
 +#include "base/test/scoped_command_line.h"
 +#include "chrome/app/chrome_command_ids.h"
 +#include "chrome/browser/download/download_core_service.h"
@@ -375,11 +598,18 @@ index 0000000..aff9c23
 +#include "content/public/browser/web_contents_delegate.h"
 +#include "content/public/test/browser_test.h"
 +#include "content/public/test/browser_test_utils.h"
++#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
 +#include "testing/gtest/include/gtest/gtest.h"
 +#include "ui/base/accelerators/accelerator.h"
 +#include "ui/base/models/menu_model.h"
 +#include "ui/events/event_constants.h"
 +#include "ui/events/keycodes/keyboard_codes.h"
++
++#if BUILDFLAG(IS_WIN)
++#include <dwmapi.h>
++
++#include "ui/views/win/hwnd_util.h"
++#endif
 +
 +namespace ignis {
 +
@@ -406,9 +636,18 @@ index 0000000..aff9c23
 +  // Installs a game and opens its window, as a stand-alone program or as a game
 +  // of the browser. The page counts the keys that reach it and takes none.
 +  content::RenderFrameHost* OpenGame(bool standalone) {
-+    game_ = web_app::IsolatedWebAppBuilder(
-+                web_app::ManifestBuilder().SetName("Star Miner"))
-+                .BuildBundle();
++    // Of what `ignis build` puts into a package, these tests need the two below.
++    game_ =
++        web_app::IsolatedWebAppBuilder(
++            web_app::ManifestBuilder()
++                .SetName("Star Miner")
++                .AddPermissionsPolicy(
++                    network::mojom::PermissionsPolicyFeature::kFullscreen,
++                    /*self=*/true, /*origins=*/{})
++                .AddPermissionsPolicy(
++                    network::mojom::PermissionsPolicyFeature::kKeyboardMap,
++                    /*self=*/true, /*origins=*/{}))
++            .BuildBundle();
 +    const auto info =
 +        game_->Install(profile(), BundledIsolatedWebApp::DoNotTrustKey());
 +    CHECK(info.has_value()) << info.error();
@@ -507,6 +746,20 @@ index 0000000..aff9c23
 +                  ->IsExclusiveAccessBubbleDisplayed());
 +}
 +
++#if BUILDFLAG(IS_WIN)
++// Windows draws no light or dark stand-in for a stand-alone game before its
++// first picture.
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, NoBackdrop) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  HWND const game = views::HWNDForWidget(
++      ViewOf(GetBrowserFromFrame(frame))->GetWidget());
++  DWORD backdrop = 0;
++  ASSERT_TRUE(SUCCEEDED(::DwmGetWindowAttribute(
++      game, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop))));
++  EXPECT_EQ(backdrop, static_cast<DWORD>(DWMSBT_NONE));
++}
++#endif
++
 +IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
 +                       NoContextMenuAndNoSwipeBack) {
 +  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
@@ -552,8 +805,56 @@ index 0000000..aff9c23
 +}  // namespace
 +
 +}  // namespace ignis
+diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
+index 1fc1bdf1be..862babf62f 100644
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -1310,6 +1310,7 @@ if (is_win) {
+       "//chrome/browser/ui/views/tabs:tab_strip",
+       "//chrome/browser/win",
+       "//chrome/common:constants",
++      "//components/ignis/lockdown:browser_start",
+       "//components/policy/core/common",
+       "//components/prefs",
+       "//content/public/browser",
+diff --git a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
+index 5e9d7adb09..68fa6c2a5b 100644
+--- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
++++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
+@@ -6,6 +6,8 @@
+ 
+ #include <windows.h>
+ 
++#include <dwmapi.h>
++
+ #include <memory>
+ #include <utility>
+ 
+@@ -39,6 +41,7 @@
+ #include "chrome/browser/win/app_icon.h"
+ #include "chrome/browser/win/titlebar_config.h"
+ #include "chrome/common/chrome_constants.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/policy/core/common/policy_pref_names.h"
+ #include "components/prefs/pref_service.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -292,6 +295,14 @@ void BrowserDesktopWindowTreeHostWin::ShowCustomSystemMenu(
+ void BrowserDesktopWindowTreeHostWin::Init(
+     const views::Widget::InitParams& params) {
+   DesktopWindowTreeHostWin::Init(params);
++  // A browser window shows the system's light or dark backdrop (Mica) until its
++  // first frame. A stand-alone game's window has none: until its first picture
++  // nothing of it is drawn, and what is behind shows through.
++  if (ignis::IsStandaloneApp()) {
++    const DWM_SYSTEMBACKDROP_TYPE none = DWMSBT_NONE;
++    DwmSetWindowAttribute(GetHWND(), DWMWA_SYSTEMBACKDROP_TYPE, &none,
++                          sizeof(none));
++  }
+   virtual_desktop_helper_ =
+       base::MakeRefCounted<VirtualDesktopHelper>(params.workspace);
+   virtual_desktop_helper_->Init(GetHWND());
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index bac0151..8904de4 100644
+index bac0151e61..8904de4c8b 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -264,6 +264,7 @@
@@ -598,7 +899,7 @@ index bac0151..8904de4 100644
      if (is_captive_portal_signin_window) {
        int command = entry.command_id;
 diff --git a/chrome/browser/ui/views/frame/system_menu_model_builder.cc b/chrome/browser/ui/views/frame/system_menu_model_builder.cc
-index 1c56476..032e63d 100644
+index 1c5647608d..032e63dc67 100644
 --- a/chrome/browser/ui/views/frame/system_menu_model_builder.cc
 +++ b/chrome/browser/ui/views/frame/system_menu_model_builder.cc
 @@ -26,6 +26,7 @@
@@ -621,7 +922,7 @@ index 1c56476..032e63d 100644
    // to change.
    if (browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
 diff --git a/chrome/browser/ui/views/web_apps/frame_toolbar/web_app_toolbar_button_container.cc b/chrome/browser/ui/views/web_apps/frame_toolbar/web_app_toolbar_button_container.cc
-index 7dc2362..64839df 100644
+index 7dc23622fa..64839dffa3 100644
 --- a/chrome/browser/ui/views/web_apps/frame_toolbar/web_app_toolbar_button_container.cc
 +++ b/chrome/browser/ui/views/web_apps/frame_toolbar/web_app_toolbar_button_container.cc
 @@ -32,6 +32,7 @@
@@ -641,7 +942,7 @@ index 7dc2362..64839df 100644
            features::kDesktopPWAsWindowControlsOverlayWithNoToggle)) {
      window_controls_overlay_toggle_button_ = AddChildView(
 diff --git a/chrome/browser/ui/web_applications/BUILD.gn b/chrome/browser/ui/web_applications/BUILD.gn
-index 1a7a463..2db742c 100644
+index 1a7a463034..2db742c6db 100644
 --- a/chrome/browser/ui/web_applications/BUILD.gn
 +++ b/chrome/browser/ui/web_applications/BUILD.gn
 @@ -212,6 +212,7 @@ source_set("impl") {
@@ -653,7 +954,7 @@ index 1a7a463..2db742c 100644
        "//chrome/browser/app_mode",
        "//chrome/browser/apps/app_service",
 diff --git a/chrome/browser/ui/web_applications/app_browser_controller.cc b/chrome/browser/ui/web_applications/app_browser_controller.cc
-index e833eb9..a6aba49 100644
+index e833eb9947..a6aba49524 100644
 --- a/chrome/browser/ui/web_applications/app_browser_controller.cc
 +++ b/chrome/browser/ui/web_applications/app_browser_controller.cc
 @@ -45,6 +45,7 @@
@@ -685,8 +986,24 @@ index e833eb9..a6aba49 100644
  }
  
  bool AppBrowserController::HasTitlebarContentSettings() const {
+diff --git a/chrome/browser/ui/web_applications/web_app_browser_controller.cc b/chrome/browser/ui/web_applications/web_app_browser_controller.cc
+index 78b76a97b1..66a0eafbc3 100644
+--- a/chrome/browser/ui/web_applications/web_app_browser_controller.cc
++++ b/chrome/browser/ui/web_applications/web_app_browser_controller.cc
+@@ -380,6 +380,11 @@ const ash::SystemWebAppDelegate* WebAppBrowserController::system_app() const {
+ 
+ #if BUILDFLAG(IS_MAC)
+ bool WebAppBrowserController::AlwaysShowToolbarInFullscreen() const {
++  // A stand-alone game fills the screen: what is above it comes down with the
++  // menu bar when the pointer reaches the top, as with any Mac program.
++  if (ignis::IsStandaloneApp()) {
++    return false;
++  }
+   // Reading this setting synchronously rather than going through the command
+   // manager greatly simplifies where this is read. This should be fine, since
+   // this is only persisted in the web app db.
 diff --git a/components/ignis/lockdown/app_switches.h b/components/ignis/lockdown/app_switches.h
-index 4c589e2..149a421 100644
+index 4c589e2839..149a421311 100644
 --- a/components/ignis/lockdown/app_switches.h
 +++ b/components/ignis/lockdown/app_switches.h
 @@ -55,6 +55,7 @@ inline constexpr const char* kForcedSwitches[] = {
@@ -697,131 +1014,18 @@ index 4c589e2..149a421 100644
  };
  
  // What the browser process of 159 puts on a child command line when its own
-diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
-index 3ad1ade..83c77cb 100644
---- a/chrome/browser/ui/BUILD.gn
-+++ b/chrome/browser/ui/BUILD.gn
-@@ -703,6 +703,7 @@ if (!is_android) {
-       "//chrome/browser/glic",
-       "//chrome/browser/glic:enum",
-       "//chrome/browser/ignis:sealed_app",
-+      "//components/ignis/lockdown:browser_start",
-       "//chrome/browser/lifetime",
-       "//chrome/browser/prefs",
-       "//chrome/browser/profiles:profile",
-diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
-index 516f2d8..73370e8 100644
---- a/chrome/browser/ui/browser_command_controller.cc
-+++ b/chrome/browser/ui/browser_command_controller.cc
-@@ -120,6 +120,7 @@
- #include "components/bookmarks/browser/bookmark_model_load_waiter.h"
- #include "components/bookmarks/common/bookmark_bar_visibility_state.h"
- #include "components/bookmarks/common/bookmark_pref_names.h"
-+#include "components/ignis/lockdown/browser_start.h"
- #include "components/input/native_web_keyboard_event.h"
- #include "components/lens/buildflags.h"
- #include "components/password_manager/core/browser/manage_passwords_referrer.h"
-@@ -503,6 +504,18 @@ BrowserCommandController::~BrowserCommandController() {
- bool BrowserCommandController::IsReservedCommandOrKey(
-     int command_id,
-     const input::NativeWebKeyboardEvent& event) {
-+  // A stand-alone game: leaving full screen and closing stay the person's,
-+  // also when the page takes every key and never gives one back.
-+  if (ignis::IsStandaloneApp()) {
-+    bool leads_out = command_id == IDC_FULLSCREEN || command_id == IDC_EXIT;
-+#if !BUILDFLAG(IS_MAC)
-+    leads_out |= command_id == IDC_CLOSE_WINDOW;  // Alt+F4
-+#endif
-+    if (leads_out) {
-+      return true;
-+    }
-+  }
-+
-   // In Apps mode, no keys are reserved.
-   if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
-       browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
-diff --git a/chrome/browser/ui/exclusive_access/BUILD.gn b/chrome/browser/ui/exclusive_access/BUILD.gn
-index 2e85f89..8937339 100644
---- a/chrome/browser/ui/exclusive_access/BUILD.gn
-+++ b/chrome/browser/ui/exclusive_access/BUILD.gn
-@@ -42,6 +42,7 @@ source_set("exclusive_access") {
-   ]
-   deps = [
-     "//chrome/browser/app_mode",
-+    "//components/ignis/lockdown:browser_start",
-     "//chrome/browser/history",
-     "//chrome/browser/profiles:profile",
-     "//chrome/browser/ui:ui_features",
-diff --git a/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc b/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc
-index 87898fb..5b3e982 100644
---- a/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc
-+++ b/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc
-@@ -16,6 +16,7 @@
- #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
- #include "chrome/browser/ui/exclusive_access/pointer_lock_controller.h"
- #include "chrome/browser/ui/ui_features.h"
-+#include "components/ignis/lockdown/browser_start.h"
- #include "components/input/native_web_keyboard_event.h"
- #include "content/public/browser/web_contents.h"
- #include "services/metrics/public/cpp/ukm_builders.h"
-@@ -145,9 +146,13 @@ ExclusiveAccessManager::GetExclusiveAccessExitBubbleType() const {
- void ExclusiveAccessManager::UpdateBubble(
-     ExclusiveAccessBubbleHideCallback first_hide_callback,
-     bool force_update) {
-+  // A stand-alone game is one program that the person has started, not a page
-+  // that could pretend to be the system: no "press Esc to exit" notice stands
-+  // over it, for full screen, pointer lock or keyboard lock. The ways out stay.
-   exclusive_access_context_->UpdateExclusiveAccessBubble(
-       {.origin = GetExclusiveAccessBubbleOrigin(),
--       .type = GetExclusiveAccessExitBubbleType(),
-+       .type = ignis::IsStandaloneApp() ? EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE
-+                                        : GetExclusiveAccessExitBubbleType(),
-        .force_update = force_update},
-       std::move(first_hide_callback));
+diff --git a/components/os_crypt/common/keychain_password_mac.h b/components/os_crypt/common/keychain_password_mac.h
+index c4cf9c0f83..975e635c71 100644
+--- a/components/os_crypt/common/keychain_password_mac.h
++++ b/components/os_crypt/common/keychain_password_mac.h
+@@ -13,6 +13,10 @@ namespace crypto::apple {
+ class KeychainV2;
  }
-diff --git a/chrome/browser/ui/cocoa/BUILD.gn b/chrome/browser/ui/cocoa/BUILD.gn
-index a1d56c4..1d3389f 100644
---- a/chrome/browser/ui/cocoa/BUILD.gn
-+++ b/chrome/browser/ui/cocoa/BUILD.gn
-@@ -135,6 +135,7 @@ source_set("cocoa") {
-     "//chrome/browser/headless",
-     "//chrome/browser/history",
-     "//chrome/browser/ignis:sealed_app",
-+    "//components/ignis/lockdown:browser_start",
-     "//chrome/browser/lifetime",
-     "//chrome/browser/mac",
-     "//chrome/browser/notifications",
-diff --git a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
-index d60c087..5604cab 100644
---- a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
-+++ b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
-@@ -8,6 +8,7 @@
- #include "base/check.h"
- #include "chrome/app/chrome_command_ids.h"
- #include "chrome/browser/global_keyboard_shortcuts_mac.h"
-+#include "components/ignis/lockdown/browser_start.h"
- #include "components/input/native_web_keyboard_event.h"
- #include "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
- #include "components/remote_cocoa/common/native_widget_ns_window_host.mojom.h"
-@@ -69,6 +70,21 @@
-   // back to AppKit so that it can handle it correctly.
-   // https://crbug.com/40578102.
  
-+  // A stand-alone game: the keys of "Enter Full Screen" (Control+Command+F)
-+  // and "Quit" (Command+Q) are the person's, also when the game's page has
-+  // locked the keyboard or takes every key. The main menu does them, as for a
-+  // click on its entry. Neither is a command of the browser here: the menu's
-+  // full screen entry calls the window's own toggleFullScreen:.
-+  if (ignis::IsStandaloneApp() && event.type == NSEventTypeKeyDown) {
-+    const SEL action =
-+        [[NSApp mainMenu] cr_menuItemForKeyEquivalentEvent:event].action;
-+    if ((action == @selector(toggleFullScreen:) ||
-+         action == @selector(terminate:)) &&
-+        [[NSApp mainMenu] performKeyEquivalent:event]) {
-+      return ui::PerformKeyEquivalentResult::kHandled;
-+    }
-+  }
++// Ignis: a stand-alone game names its own keychain item when it starts, so the
++// names below can be set.
++#define ALLOW_RUNTIME_CONFIGURABLE_KEY_STORAGE
 +
-   NSResponder* responder = [window firstResponder];
-   if ([responder respondsToSelector:@selector(isKeyLocked:)]) {
-     if ([(id)responder isKeyLocked:event]) {
+ class KeychainPassword {
+  public:
+ #if defined(ALLOW_RUNTIME_CONFIGURABLE_KEY_STORAGE)
