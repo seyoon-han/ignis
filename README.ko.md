@@ -9,27 +9,21 @@
 
 코딩 에이전트는 이미 JavaScript로 게임 하나를 통째로 만들 수 있습니다. Ignis(이그니스) 프로젝트는 그 폴더를 Windows와 macOS 프로그램으로 바꿔 줍니다. 창과 아이콘, 세이브 데이터까지 갖춘 독립 실행 프로그램입니다.
 
-<p><img src="docs/assets/hero.jpg" alt="창 하나가 열려 있는 Windows 바탕 화면. 창 제목은 &quot;Trollvei 84: a rally stage in your browser&quot;이고 제목 표시줄과 작업 표시줄에 자체 아이콘이 있다. 창 안에는 랠리 게임의 메뉴가 보인다. 비에 젖은 가을 숲길에 번호 84를 단 흰색 랠리카가 서 있고, 전조등이 물웅덩이에 비친다."></p>
+<a href="docs/assets/app.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/hero.jpg"><source type="image/avif" srcset="docs/assets/app.avif"><img src="docs/assets/app.webp" width="100%" alt="Windows 바탕 화면에서 &quot;Trollvei 84&quot; 아이콘을 두 번 클릭하면 랠리 게임이 자기 창으로 열린다. 제목 표시줄에는 게임 이름이, 작업 표시줄에는 게임 아이콘이 있다. 차가 비에 젖은 가을 숲길을 달리고, 화면은 창에서 전체 화면으로, 운전석 시점에서 뒤쪽 시점으로 바뀐다. 마지막에 창을 닫으면 빈 바탕 화면이 남는다."></picture></a>
 
-<p><img src="docs/assets/drive.webp" width="100%" alt="주행 장면 두 가지. 왼쪽은 조수석에서 본 모습으로 헬멧과 운전대를 잡은 장갑, 가을 숲을 지나는 젖은 길이 보인다. 오른쪽은 안개 속에서 낮게 뜬 해를 향해 달리는 차의 뒷모습이다."></p>
-
-<sub>[Matthew Abides](https://x.com/matthewabides)의 [RallyBench: Trollvei 84](https://github.com/matthewthedude/rallybench). Claude Opus로 만들었고, Windows의 Ignis에서 실행한 화면입니다. 저희 작품이 아니라 제작자의 작품입니다([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).</sub>
+<sub>[Matthew Abides](https://x.com/matthewabides)의 [RallyBench: Trollvei 84](https://github.com/matthewthedude/rallybench). Claude Opus로 만든 게임을 Ignis로 Windows 프로그램으로 만들어 실행했습니다. NVIDIA L40S가 달린 임대 Windows 컴퓨터의 화면을 녹화한 영상입니다. 소리와 기다리는 시간, 주행 일부는 잘라 냈고, 마우스와 키는 스크립트가 움직입니다([영상 내려받기](https://github.com/seyoon-han/ignis/raw/main/docs/assets/app.mp4)). 게임은 저희 작품이 아니라 제작자의 작품입니다([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).</sub>
 
 한 사람이 코딩 에이전트와 함께 브라우저용으로 만들어 2026년 12월 22일에 공개한 게임입니다. 제작자는 [이렇게 설명합니다](https://github.com/matthewthedude/rallybench#how-it-was-made)(번역).
 
 > 여기 있는 모든 것은 Anthropic의 AI 모델 Claude Opus가 Claude Code에서 Matthew Abides의 지시를 받아 만들었습니다. 영상, 렌더러, 물리, 사운드, 메뉴의 글자까지 전부입니다. 게임 엔진은 쓰지 않았습니다.
 
-저희는 게임 파일을 하나도 고치지 않았습니다. 사진 속 프로그램은 `ignis build`로 만들었습니다. 제작자는 Ignis 프로젝트에 참여하지 않았고, 이 프로젝트를 추천한 것도 아닙니다.
+저희는 게임 파일을 하나도 고치지 않았습니다. 영상 속 프로그램은 `ignis build`로 만들었습니다. 제작자는 Ignis 프로젝트에 참여하지 않았고, 이 프로젝트를 추천한 것도 아닙니다.
 
 **[브라우저에서 바로 플레이하기](https://rallybenchbymatthewabides.xyz)** (제작자의 페이지) 또는 **[직접 프로그램으로 만들어 보기](examples/rallybench/)** (영어)
 
-<img src="docs/assets/person.jpg" alt="짙은 곱슬머리에 주근깨가 있고 회색 니트를 입은 디지털 휴먼. 창에서 드는 따뜻한 빛을 받으며 옅게 미소 짓고 있다.">
+<a href="docs/assets/person-moving.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/person.jpg"><source type="image/avif" srcset="docs/assets/person-moving.avif"><img src="docs/assets/person-moving.webp" width="100%" alt="짙은 곱슬머리에 주근깨가 있고 회색 니트를 입은 디지털 휴먼. 창에서 드는 따뜻한 빛을 받으며, 옆을 보던 고개를 이쪽으로 돌리고 눈을 두 번 깜빡인다. 곱슬머리가 따라 흔들린다."></picture></a>
 
-<sub>저희 브라우저의 시험 빌드에서 렌더링한 디지털 휴먼입니다. RTX 5090에서 카메라를 고정하고 96프레임을 모은 정지 화면입니다. 아직 실험이라서 DLSS 5도, 피부와 눈, 머리카락을 그리는 코드도 이 프리뷰에는 없습니다.</sub>
-
-<a href="docs/assets/person-moving.mp4"><picture><source type="image/avif" srcset="docs/assets/person-moving.avif"><img src="docs/assets/person-moving.webp" width="100%" alt="같은 인물이 움직이는 모습. 옆을 보던 고개를 이쪽으로 돌리며 눈을 두 번 깜빡이고, 곱슬머리가 따라 흔들린다."></picture></a>
-
-<sub>같은 인물이 움직이는 7초 영상입니다([1440p로 보기](docs/assets/person-moving.mp4)). 페이지가 그린 프레임을 한 장씩 그대로 저장했습니다. RTX 5090에서 실시간으로 실행했을 때는 시작 직후 한 번 짧게 멈춘 뒤 2560×1440에서 초당 60프레임을 유지했습니다. 위 그림과 마찬가지로, 이 프리뷰에는 없는 DLSS 5와 피부, 눈, 머리카락 코드를 썼습니다.</sub>
+<sub>저희 브라우저의 시험 빌드에서 렌더링한 디지털 휴먼입니다([1440p 영상 내려받기](https://github.com/seyoon-han/ignis/raw/main/docs/assets/person-moving.mp4), 7 MB). 페이지가 그린 프레임을 한 장씩 그대로 저장했습니다. RTX 5090에서 실시간으로 실행했을 때는 시작 직후 한 번 짧게 멈춘 뒤 2560×1440에서 초당 60프레임을 유지했습니다. 아직 실험이라서 DLSS 5도, 피부와 눈, 머리카락을 그리는 코드도 이 프리뷰에는 없습니다.</sub>
 
 > [!IMPORTANT]
 > **아직 프리뷰 단계입니다.** 게임을 만들어 Chrome에서 실행하는 데는 몇 분이면 됩니다. 프로그램으로 만들려면 저희 런타임이 필요한데, 공식 배포 파일이 아직 없어 소스에서 한 번 직접 빌드해야 합니다(디스크 약 100 GB, 메모리 32 GB, 몇 시간). 런타임은 아직 자동으로 업데이트되지 않고 피싱 사이트도 경고하지 않습니다. 게임 용도로만 쓰고, 평소 브라우저로는 쓰지 마세요.
@@ -217,7 +211,7 @@ requestAnimationFrame(tick);
 2. 실제 Steam 업로드, 이어서 로그인, 오버레이, 도전 과제
 3. Linux와 Steam Deck
 
-완성된 게임에서 지금 알고 있는 문제가 두 가지 있습니다. 작업 표시줄과 Dock에 게임 이름 대신 "Ignis"가 표시되고, 작업 표시줄에 고정한 게임을 누르면 게임이 아니라 런타임이 열립니다. 둘 다 바로 고칠 예정입니다.
+완성된 게임에 아직 저희 이름이 보이는 곳이 있습니다. Windows에서는 실행 파일이 `ignis.exe`이고 제품 이름이 "Ignis"라서, 작업 관리자의 세부 정보 탭과 파일 속성에 그렇게 표시됩니다. Mac에서는 첫 번째 메뉴의 가리기와 종료 항목, 도우미 프로세스의 이름, 카메라와 마이크 권한을 묻는 창에 "Ignis"가 나옵니다.
 
 그 밖에 AMD와 Intel 그래픽 카드 시험, 실제 Windows와 Apple 인증서로 서명한 빌드, 모바일과 콘솔 지원이 없습니다. 설치형 게임의 자동 업데이트는 Windows에서 확인했고, Mac에서는 단계별로만 확인했을 뿐 전체 과정은 아직입니다. 저희 테스트 중 상당수는 저희 장비에 맞춰 작성되어 아직 이 저장소에 없습니다.
 

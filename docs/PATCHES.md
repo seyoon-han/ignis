@@ -41,7 +41,8 @@ interface from it. Games get more: a game that is installed or built into a prog
 | 0036 start page | A new tab shows the installed games and the sites you often visit, from your own computer; no server is asked |
 | 0037 start page 2 | Each game's card has a menu: play, desktop shortcut, details with the publisher, remove. The window that removes a game says that its saves go too |
 | 0038 program name | The program is `ignis.exe` on Windows, not `chrome.exe`: graphics drivers know the large browsers by the names of their files and treat them differently |
-| 0039 only the game | The window of a stand-alone game shows nothing of a browser: no menu button, no address, no context menu, no offer to translate or to keep passwords. Keys belong to the game; F11 and Alt+F4 stay with the window, on macOS Command+Q. A game that is installed in the browser keeps its menu |
+| 0039 only the game | The window of a stand-alone game shows nothing of a browser: no menu button, no address, no context menu, no offer to translate or to keep passwords. Keys belong to the game, and no notice about leaving full screen covers it. The ways out always work, also when the game has locked the keyboard: Esc held down, F11 and Alt+F4, on macOS Control+Command+F and Command+Q. A game that is installed in the browser keeps its menu and the notice |
+| 0040 the name of the game | The window of a stand-alone game bears the name from `ignis.game.json`, whatever its page calls itself. On Windows the taskbar shows that name and the icon of the game, one button for each game, and a pin starts the game. When the runtime inside a finished game is started by itself, it starts the game and never opens a browser; if it cannot, it says so and ends with exit code 173 |
 
 ## Dawn
 

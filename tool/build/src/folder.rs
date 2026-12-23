@@ -13,6 +13,7 @@ use std::process::Command;
 /// What the command line said; the rest is filled in.
 #[derive(Default)]
 pub struct Given {
+    pub sign_macos: Option<String>,
     pub runtimes: Option<PathBuf>,
     pub browser: Option<PathBuf>,
     pub out: Option<PathBuf>,
@@ -107,6 +108,7 @@ pub fn prepare(folder: &Path, given: Given) -> Result<Ready> {
         accept_vulnerable: None,
         allowed_findings: vec![],
         launchers: BTreeMap::new(),
+        sign_macos: given.sign_macos.clone(),
     };
     let (launcher, key_is_new) = match given.launcher {
         Some(l) => (l, false),
@@ -344,6 +346,7 @@ fn compile_launcher(dir: &Path, options: &Options, platform: Platform) -> Result
         accept_vulnerable: None,
         allowed_findings: vec![],
         launchers: BTreeMap::new(),
+        sign_macos: options.sign_macos.clone(),
     };
     let (_, key_is_new) = build(&first)?;
     let source = work.join("source").join("launcher-src");

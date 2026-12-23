@@ -6,6 +6,7 @@
 pub mod advisories;
 pub mod app;
 pub mod blocks;
+pub mod brand;
 pub mod browser;
 pub mod build;
 pub mod bundle;

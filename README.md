@@ -9,27 +9,21 @@
 
 Your coding agent can already write a whole game in JavaScript. Ignis turns that folder into a program for Windows and macOS, with a window, an icon and saves of its own.
 
-<p><img src="docs/assets/hero.jpg" alt="A Windows desktop with one open window, titled &quot;Trollvei 84: a rally stage in your browser&quot;, with its own icon in the title bar and in the taskbar. In it the menu of a rally game: a white rally car with the number 84 on a wet forest road in autumn, its lights in the puddles."></p>
+<a href="docs/assets/app.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/hero.jpg"><source type="image/avif" srcset="docs/assets/app.avif"><img src="docs/assets/app.webp" width="100%" alt="A Windows desktop. The icon &quot;Trollvei 84&quot; is double-clicked, and a rally game opens in a window of its own: its name in the title bar, its icon in the taskbar. The car drives through a wet autumn forest, first in the window and then on the whole screen, seen from the driver's seat and from behind. At the end the window is closed and the desktop is empty again."></picture></a>
 
-<p><img src="docs/assets/drive.webp" width="100%" alt="Two views from the drive. Left, the seat beside the driver: helmet, gloves on the steering wheel, a wet road through an autumn forest. Right, the car from behind, driving into the low sun through mist."></p>
-
-<sub>[RallyBench: Trollvei 84](https://github.com/matthewthedude/rallybench) by [Matthew Abides](https://x.com/matthewabides), made with Claude Opus, running in Ignis on Windows. It is their work, not ours ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).</sub>
+<sub>[RallyBench: Trollvei 84](https://github.com/matthewthedude/rallybench) by [Matthew Abides](https://x.com/matthewabides), made with Claude Opus, as a Windows program built with Ignis. The film is a recording of the screen of a rented Windows machine with an NVIDIA L40S. The sound, the waits and parts of the drive are cut out, and a script moves the mouse and presses the keys ([download the film](https://github.com/seyoon-han/ignis/raw/main/docs/assets/app.mp4)). The game is their work, not ours ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).</sub>
 
 One person and a coding agent made this game for the browser and published it on 22 December 2026. Its author [writes](https://github.com/matthewthedude/rallybench#how-it-was-made):
 
 > Everything here was made by Claude Opus, Anthropic's AI model, working in Claude Code and directed by Matthew Abides: the film, the renderer, the physics, the sound, the letters of the menu. There is no game engine behind it.
 
-We changed none of its files. `ignis build` made the program in the picture. The author has no part in Ignis and has not endorsed it.
+We changed none of its files. `ignis build` made the program in the film. The author has no part in Ignis and has not endorsed it.
 
 **[Play it in your browser](https://rallybenchbymatthewabides.xyz)**, on the author's own page, or **[make the program yourself](examples/rallybench/)**.
 
-<img src="docs/assets/person.jpg" alt="A digital woman with short dark curls and freckles, in a grey knitted sweater. She smiles slightly in warm light from a window.">
+<a href="docs/assets/person-moving.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/person.jpg"><source type="image/avif" srcset="docs/assets/person-moving.avif"><img src="docs/assets/person-moving.webp" width="100%" alt="A digital woman with short dark curls and freckles, in a grey knitted sweater, in warm light from a window. She turns her head from the side towards us and blinks twice, and her curls follow."></picture></a>
 
-<sub>A digital person, rendered in a trial build of our browser: a still, gathered over 96 frames on an RTX 5090. An experiment: neither DLSS 5 nor the drawing of her skin, eyes and hair is in this preview.</sub>
-
-<a href="docs/assets/person-moving.mp4"><picture><source type="image/avif" srcset="docs/assets/person-moving.avif"><img src="docs/assets/person-moving.webp" width="100%" alt="The same woman in motion: she turns her head from the side towards us and blinks twice, and her curls follow."></picture></a>
-
-<sub>The same person in motion, for seven seconds ([the film in 1440p](docs/assets/person-moving.mp4)). Every frame is as the page drew it, saved one at a time. Run live on an RTX 5090, the page kept 60 frames a second at 2560×1440 after one short hitch at the start. Like the still, it uses DLSS 5 and code for skin, eyes and hair that are not in this preview.</sub>
+<sub>A digital person in motion, rendered in a trial build of our browser ([download the film in 1440p](https://github.com/seyoon-han/ignis/raw/main/docs/assets/person-moving.mp4), 7 MB). Every frame is as the page drew it, saved one at a time. Run live on an RTX 5090, the page kept 60 frames a second at 2560×1440 after one short hitch at the start. This is an experiment: neither DLSS 5 nor the drawing of her skin, eyes and hair is in this preview.</sub>
 
 > [!IMPORTANT]
 > **This is a preview.** Making a game and playing it in Chrome takes minutes. Turning it into a program needs our runtime, and there is no download yet: you build it once from source (about 100 GB of disk, 32 GB of memory, several hours). The runtime does not update itself yet and gives no warning about phishing sites, so use it for your games and not as your everyday browser.
@@ -217,7 +211,7 @@ Next, in an order that can change:
 2. A first real upload to Steam, then login, overlay and achievements.
 3. Linux and Steam Deck.
 
-Known faults of a finished game: the taskbar and the Dock call it "Ignis" and not by its own name, and a game pinned to the taskbar starts the runtime instead of the game. Both are next.
+Where a finished game still shows our name: on Windows its program file is `ignis.exe` with the product name "Ignis", as the Details tab of Task Manager and the properties of the file say. On a Mac the first menu says "Hide Ignis" and "Quit Ignis", the helper processes are called "Ignis Helper", and the questions about camera and microphone say "Ignis".
 
 Also missing: tests on AMD and Intel cards, builds signed with real Windows and Apple certificates, phones and consoles. Installed games update by themselves on Windows; on a Mac we have proven the parts, not yet the whole way. Many of our tests are written for our own machines and are not in this repository yet.
 

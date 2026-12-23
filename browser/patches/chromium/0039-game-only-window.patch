@@ -5,7 +5,10 @@ Alt+F4 are the window's, all others are the game's; of the commands only closing
 cut, copy, paste; the window menu holds the system's entries; no context menu, no swipe back, no pinch zoom, no
 downloads button, no offer to translate or to keep passwords, addresses or cards. A game installed in the browser
 keeps all of it. On macOS what a hidden menu held answers no key either (Command+W), and Command+Q ends the game at once,
-without "Warn Before Quitting". Tests: standalone_window_browsertest.cc, app_lockdown_unittest.cc; on macOS
+without "Warn Before Quitting". No "to exit full screen" notice stands over the game (page full screen, F11, pointer lock, keyboard lock). Leaving full
+screen and closing are the person's before they are the page's: Esc (held, when the game has locked the keyboard), F11
+and Alt+F4; on macOS Control+Command+F and Command+Q.
+Tests: standalone_window_browsertest.cc, app_lockdown_unittest.cc; on macOS
 tests/app-lockdown/menu/finished.sh.
 
 diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
@@ -331,10 +334,10 @@ index 477d09e..3b9cbf9 100644
      "test_message_reader.h",
 diff --git a/chrome/browser/ui/ignis/standalone_window_browsertest.cc b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
 new file mode 100644
-index 0000000..c89f3c1
+index 0000000..aff9c23
 --- /dev/null
 +++ b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,214 @@
 +// Copyright 2026 The Ignis Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -354,6 +357,7 @@ index 0000000..c89f3c1
 +#include "chrome/browser/ui/accelerator_table.h"
 +#include "chrome/browser/ui/browser_commands.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/exclusive_access/exclusive_access_context.h"
 +#include "chrome/browser/ui/views/frame/browser_view.h"
 +#include "chrome/browser/ui/views/frame/browser_widget.h"
 +#include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_frame_toolbar_view.h"
@@ -370,6 +374,7 @@ index 0000000..c89f3c1
 +#include "content/public/browser/web_contents.h"
 +#include "content/public/browser/web_contents_delegate.h"
 +#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
 +#include "testing/gtest/include/gtest/gtest.h"
 +#include "ui/base/accelerators/accelerator.h"
 +#include "ui/base/models/menu_model.h"
@@ -479,6 +484,29 @@ index 0000000..c89f3c1
 +  EXPECT_EQ(view->browser_widget()->GetSystemMenuModel()->GetItemCount(), 0u);
 +}
 +
++// No "to exit full screen" notice over a finished game: not when its page takes
++// the screen and not when it also locks the keyboard.
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, NoFullScreenNotice) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  ExclusiveAccessContext* const context =
++      ViewOf(GetBrowserFromFrame(frame))->GetExclusiveAccessContext();
++  ASSERT_TRUE(content::ExecJs(
++      frame, "document.documentElement.requestFullscreen()"));
++  EXPECT_FALSE(context->IsExclusiveAccessBubbleDisplayed());
++  ASSERT_TRUE(content::ExecJs(frame, "navigator.keyboard.lock()"));
++  EXPECT_FALSE(context->IsExclusiveAccessBubbleDisplayed());
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       AnInstalledGameKeepsTheNotice) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/false);
++  ASSERT_TRUE(content::ExecJs(
++      frame, "document.documentElement.requestFullscreen()"));
++  EXPECT_TRUE(ViewOf(GetBrowserFromFrame(frame))
++                  ->GetExclusiveAccessContext()
++                  ->IsExclusiveAccessBubbleDisplayed());
++}
++
 +IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
 +                       NoContextMenuAndNoSwipeBack) {
 +  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
@@ -525,7 +553,7 @@ index 0000000..c89f3c1
 +
 +}  // namespace ignis
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index bac0151..c228bc3 100644
+index bac0151..8904de4 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -264,6 +264,7 @@
@@ -536,7 +564,25 @@ index bac0151..c228bc3 100644
  #include "components/infobars/content/content_infobar_manager.h"
  #include "components/javascript_dialogs/app_modal_dialog_controller.h"
  #include "components/javascript_dialogs/app_modal_dialog_queue.h"
-@@ -5801,6 +5802,14 @@ void BrowserView::LoadAccelerators() {
+@@ -3325,6 +3326,17 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
+ 
+   if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
+       browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
++#if !BUILDFLAG(IS_MAC)  // On macOS the main menu has these keys first.
++    // A stand-alone game: F11 and Alt+F4 act before the page gets the key.
++    int way_out;
++    if (ignis::IsStandaloneApp() &&
++        FindCommandIdForAccelerator(accelerator, &way_out) &&
++        chrome::BrowserCommandController::From(browser_)
++            ->IsReservedCommandOrKey(way_out, event) &&
++        focus_manager->ProcessAccelerator(accelerator)) {
++      return content::KeyboardEventProcessingResult::HANDLED;
++    }
++#endif
+     // Let all keys fall through to a v1 app's web content, even accelerators.
+     // We don't use NOT_HANDLED_IS_SHORTCUT here. If we do that, the app
+     // might not be able to see a subsequent Char event. See
+@@ -5801,6 +5813,14 @@ void BrowserView::LoadAccelerators() {
        continue;
      }
  
@@ -651,3 +697,131 @@ index 4c589e2..149a421 100644
  };
  
  // What the browser process of 159 puts on a child command line when its own
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 3ad1ade..83c77cb 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -703,6 +703,7 @@ if (!is_android) {
+       "//chrome/browser/glic",
+       "//chrome/browser/glic:enum",
+       "//chrome/browser/ignis:sealed_app",
++      "//components/ignis/lockdown:browser_start",
+       "//chrome/browser/lifetime",
+       "//chrome/browser/prefs",
+       "//chrome/browser/profiles:profile",
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+index 516f2d8..73370e8 100644
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -120,6 +120,7 @@
+ #include "components/bookmarks/browser/bookmark_model_load_waiter.h"
+ #include "components/bookmarks/common/bookmark_bar_visibility_state.h"
+ #include "components/bookmarks/common/bookmark_pref_names.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "components/lens/buildflags.h"
+ #include "components/password_manager/core/browser/manage_passwords_referrer.h"
+@@ -503,6 +504,18 @@ BrowserCommandController::~BrowserCommandController() {
+ bool BrowserCommandController::IsReservedCommandOrKey(
+     int command_id,
+     const input::NativeWebKeyboardEvent& event) {
++  // A stand-alone game: leaving full screen and closing stay the person's,
++  // also when the page takes every key and never gives one back.
++  if (ignis::IsStandaloneApp()) {
++    bool leads_out = command_id == IDC_FULLSCREEN || command_id == IDC_EXIT;
++#if !BUILDFLAG(IS_MAC)
++    leads_out |= command_id == IDC_CLOSE_WINDOW;  // Alt+F4
++#endif
++    if (leads_out) {
++      return true;
++    }
++  }
++
+   // In Apps mode, no keys are reserved.
+   if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
+       browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
+diff --git a/chrome/browser/ui/exclusive_access/BUILD.gn b/chrome/browser/ui/exclusive_access/BUILD.gn
+index 2e85f89..8937339 100644
+--- a/chrome/browser/ui/exclusive_access/BUILD.gn
++++ b/chrome/browser/ui/exclusive_access/BUILD.gn
+@@ -42,6 +42,7 @@ source_set("exclusive_access") {
+   ]
+   deps = [
+     "//chrome/browser/app_mode",
++    "//components/ignis/lockdown:browser_start",
+     "//chrome/browser/history",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/ui:ui_features",
+diff --git a/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc b/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc
+index 87898fb..5b3e982 100644
+--- a/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc
++++ b/chrome/browser/ui/exclusive_access/exclusive_access_manager.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
+ #include "chrome/browser/ui/exclusive_access/pointer_lock_controller.h"
+ #include "chrome/browser/ui/ui_features.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "content/public/browser/web_contents.h"
+ #include "services/metrics/public/cpp/ukm_builders.h"
+@@ -145,9 +146,13 @@ ExclusiveAccessManager::GetExclusiveAccessExitBubbleType() const {
+ void ExclusiveAccessManager::UpdateBubble(
+     ExclusiveAccessBubbleHideCallback first_hide_callback,
+     bool force_update) {
++  // A stand-alone game is one program that the person has started, not a page
++  // that could pretend to be the system: no "press Esc to exit" notice stands
++  // over it, for full screen, pointer lock or keyboard lock. The ways out stay.
+   exclusive_access_context_->UpdateExclusiveAccessBubble(
+       {.origin = GetExclusiveAccessBubbleOrigin(),
+-       .type = GetExclusiveAccessExitBubbleType(),
++       .type = ignis::IsStandaloneApp() ? EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE
++                                        : GetExclusiveAccessExitBubbleType(),
+        .force_update = force_update},
+       std::move(first_hide_callback));
+ }
+diff --git a/chrome/browser/ui/cocoa/BUILD.gn b/chrome/browser/ui/cocoa/BUILD.gn
+index a1d56c4..1d3389f 100644
+--- a/chrome/browser/ui/cocoa/BUILD.gn
++++ b/chrome/browser/ui/cocoa/BUILD.gn
+@@ -135,6 +135,7 @@ source_set("cocoa") {
+     "//chrome/browser/headless",
+     "//chrome/browser/history",
+     "//chrome/browser/ignis:sealed_app",
++    "//components/ignis/lockdown:browser_start",
+     "//chrome/browser/lifetime",
+     "//chrome/browser/mac",
+     "//chrome/browser/notifications",
+diff --git a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
+index d60c087..5604cab 100644
+--- a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
++++ b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
+@@ -8,6 +8,7 @@
+ #include "base/check.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/global_keyboard_shortcuts_mac.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window_host.mojom.h"
+@@ -69,6 +70,21 @@
+   // back to AppKit so that it can handle it correctly.
+   // https://crbug.com/40578102.
+ 
++  // A stand-alone game: the keys of "Enter Full Screen" (Control+Command+F)
++  // and "Quit" (Command+Q) are the person's, also when the game's page has
++  // locked the keyboard or takes every key. The main menu does them, as for a
++  // click on its entry. Neither is a command of the browser here: the menu's
++  // full screen entry calls the window's own toggleFullScreen:.
++  if (ignis::IsStandaloneApp() && event.type == NSEventTypeKeyDown) {
++    const SEL action =
++        [[NSApp mainMenu] cr_menuItemForKeyEquivalentEvent:event].action;
++    if ((action == @selector(toggleFullScreen:) ||
++         action == @selector(terminate:)) &&
++        [[NSApp mainMenu] performKeyEquivalent:event]) {
++      return ui::PerformKeyEquivalentResult::kHandled;
++    }
++  }
++
+   NSResponder* responder = [window firstResponder];
+   if ([responder respondsToSelector:@selector(isKeyLocked:)]) {
+     if ([(id)responder isKeyLocked:event]) {

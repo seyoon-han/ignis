@@ -253,6 +253,10 @@ fn check_name(name: &str) -> Result<()> {
     if n == 0 || n > 60 || name.trim() != name || name.contains('/') {
         return bad("name", "must have 1 to 60 characters, no / and no space at the ends");
     }
+    // The name is written into file properties on Windows, which cannot carry these.
+    if let Some(c) = name.chars().find(|c| r#"\:*?"<>|"#.contains(*c)) {
+        return bad("name", &format!("must not contain {c}; for quotation marks use “ ” or '"));
+    }
     if name.chars().any(hidden) || check_path(name).is_err() {
         return bad("name", "contains a character or word that is not allowed");
     }

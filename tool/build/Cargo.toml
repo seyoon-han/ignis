@@ -20,6 +20,7 @@ path = "src/bin/fake-runtime.rs"
 [dependencies]
 brotli-decompressor = "5"
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+editpe = { version = "0.2.4", default-features = false, features = ["std"] }
 flate2 = "1"
 hex = "0.4"
 ignis-pack = { path = "../pack" }
@@ -30,6 +31,7 @@ oxc_ast_visit = "0.164"
 oxc_parser = "0.164"
 oxc_span = "0.164"
 oxc_syntax = "0.164"
+plist = { version = "1.11", default-features = false }
 png = "0.18"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

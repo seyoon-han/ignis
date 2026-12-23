@@ -1,0 +1,728 @@
+A finished game is a program of its own for the system, not the engine inside it.
+
+Windows: its window carries the relaunch command (the game's launcher), the game's title and the launcher's icon, so
+the taskbar, the jump list and a pin name and start the game. Only for the package in the game's own folder.
+Windows and macOS: the engine started by itself inside a finished game (no --ignis-app: a double click on
+runtime\ignis.exe or on the inner Ignis.app, an old pin) hands over to the game's launcher and never opens a browser;
+with no launcher it says so and ends with 173; started by the launcher that way it does not hand back. The engine
+knows the finished game by the packed game beside it (app.ignis or game.swbn).
+A stand-alone game's windows are called by the game's name, never by what its page calls itself (title bar, Alt+Tab,
+taskbar, Mission Control): an app window took any page title that begins with the app's name. The browser and an
+installed game are as before. Task Manager's group name is the runtime's file description, which the packaging tool
+writes. Tests: finished_game_unittest.cc, standalone_window_browsertest.cc.
+
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+index 8cff23328b039a1b639b77474069b647d5662042..8600cf6441d65e958623e55d940c190b8aecc26f 100644
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -235,6 +235,7 @@ if (!is_android && !is_mac) {
+         "//components/activity_reporter:buildflags",
+         "//components/crash/core/app",
+         "//components/crash/core/app:run_as_crashpad_handler",
++        "//components/ignis/lockdown:finished_game",
+         "//components/ignis/lockdown:start_filter",
+         "//components/version_info:channel",
+         "//content:sandbox_helper_win",
+diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.cc
+index fab41f1403fc51579cf7901e39820b9058086fe4..a156a4b88368d2ab5ba43bd36a2147281d59d7bd 100644
+--- a/chrome/app/chrome_exe_main_win.cc
++++ b/chrome/app/chrome_exe_main_win.cc
+@@ -53,6 +53,8 @@
+ #include "components/crash/core/app/crashpad.h"
+ #include "components/crash/core/app/fallback_crash_handling_win.h"
+ #include "components/crash/core/app/run_as_crashpad_handler_win.h"
++#include "components/ignis/lockdown/app_switches.h"
++#include "components/ignis/lockdown/finished_game.h"
+ #include "components/ignis/lockdown/start_filter.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/result_codes.h"
+@@ -288,6 +290,16 @@ int main() {
+   const std::string process_type =
+       command_line->GetSwitchValueASCII(switches::kProcessType);
+ 
++  // The engine inside a finished game, started by itself (a double click, an old
++  // pin), starts the game and never a browser. Before any hand-over to a browser
++  // that is running.
++  if (process_type.empty() &&
++      !command_line->HasSwitch(ignis::kIgnisAppSwitch)) {
++    if (std::optional<int> code = ignis::RedirectBareEngineStart()) {
++      return *code;
++    }
++  }
++
+   ignis::MaybeStartDriverWarmup(*command_line);
+ 
+ #if !defined(COMPONENT_BUILD) && DCHECK_IS_ON()
+diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
+index 45897f5ab19ce8ed1d30dc9f7c631720a5736d56..2bff3d2b9371026dd0158a2d5fd48ab60dc1e5ed 100644
+--- a/chrome/app/chrome_main.cc
++++ b/chrome/app/chrome_main.cc
+@@ -27,7 +27,9 @@
+ #include "chrome/common/buildflags.h"
+ #include "chrome/common/chrome_result_codes.h"
+ #include "chrome/common/chrome_switches.h"
++#include "components/ignis/lockdown/app_switches.h"
+ #include "components/ignis/lockdown/browser_start.h"
++#include "components/ignis/lockdown/finished_game.h"
+ #include "components/ignis/lockdown/start_filter.h"
+ #include "content/public/app/content_main.h"
+ #include "content/public/common/content_switches.h"
+@@ -176,6 +178,15 @@ int ChromeMain(int argc, const char** argv) {
+   // the state before any internal programmatic mutations.
+   if (!command_line->HasSwitch(switches::kProcessType)) {
+     GetInitialCommandLineStorage() = *command_line;
++#if BUILDFLAG(IS_MAC)
++    // The engine inside a finished game, opened by itself (Finder, the Dock),
++    // starts the game. On Windows chrome_exe_main_win.cc does this.
++    if (!command_line->HasSwitch(ignis::kIgnisAppSwitch)) {
++      if (std::optional<int> code = ignis::RedirectBareEngineStart()) {
++        return *code;
++      }
++    }
++#endif
+     if (!ignis::InitializeBrowserStart(command_line)) {
+       return ignis::kStartRefusedExitCode;
+     }
+diff --git a/chrome/browser/ui/ignis/standalone_window_browsertest.cc b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
+index aff9c2369e94236870c13f96aaf5dda5ac4495eb..c9126a704874e4ae52b856efaade4ee1e6f386f9 100644
+--- a/chrome/browser/ui/ignis/standalone_window_browsertest.cc
++++ b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
+@@ -183,6 +183,30 @@ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, NoDownloadsButton) {
+                    ->IsDownloadUiEnabled());
+ }
+ 
++// A page's title is not the window's, at the start or after a change: not even
++// one that begins with the game's name, which an app window would take.
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       TheWindowIsCalledByTheGamesName) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  content::WebContents* const contents =
++      content::WebContents::FromRenderFrameHost(frame);
++  web_app::AppBrowserController* const app =
++      web_app::AppBrowserController::From(GetBrowserFromFrame(frame));
++  ASSERT_TRUE(app);
++  for (const char16_t* title :
++       {u"Star Miner: a game in your browser", u"Level 2"}) {
++    content::TitleWatcher watcher(contents, title);
++    ASSERT_TRUE(content::ExecJs(
++        frame,
++        content::JsReplace("document.title = $1", std::u16string(title))));
++    ASSERT_EQ(watcher.WaitAndGetTitle(), title);
++    EXPECT_EQ(app->GetTitle(), u"Star Miner");
++    EXPECT_EQ(
++        ViewOf(GetBrowserFromFrame(frame))->GetAccessibleWindowTitle(),
++        u"Star Miner");
++  }
++}
++
+ // The way of a game that is installed in the browser does not change.
+ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
+                        AnInstalledGameKeepsItsWindow) {
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+index 8904de4c8bd5853ab44865a47de7e2b05b286f14..ff5d94fa928ffc34a6a09873875a4444fffd7653 100644
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -3808,6 +3808,13 @@ std::u16string BrowserView::GetAccessibleWindowTitle() const {
+ std::u16string BrowserView::GetAccessibleWindowTitleForChannelAndProfile(
+     version_info::Channel channel,
+     Profile* profile) const {
++  // A stand-alone game: a screen reader hears what the title bar says, the
++  // game's name, not the page's title.
++  if (ignis::IsStandaloneApp()) {
++    return WindowMetadataController::From(browser_.get())
++        ->GetWindowTitleForCurrentTab(false /* include_app_name */);
++  }
++
+   // Start with the tab title, which includes properties of the tab
+   // like playing audio or network error.
+   int active_index = browser_->GetTabStripModel()->active_index();
+diff --git a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
+index f81af1cfc88ba6187ca85a2eac28802c2ccbd949..0de67fa728d7a18238174b24b393e40c06d818a3 100644
+--- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
++++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/win/windows_version.h"
+ #include "chrome/browser/browser_process.h"
+@@ -19,6 +20,7 @@
+ #include "chrome/browser/web_applications/extensions/web_app_extension_shortcut.h"
+ #include "chrome/browser/web_applications/web_app_helpers.h"
+ #include "chrome/common/pref_names.h"
++#include "components/ignis/lockdown/finished_game.h"
+ #include "components/prefs/pref_service.h"
+ #include "extensions/browser/extension_registry.h"
+ #include "ui/base/win/shell.h"
+@@ -71,6 +73,18 @@ void BrowserWindowPropertyManager::UpdateWindowProperties() {
+                 profile->GetPath())
+           : shell_integration::win::GetAppUserModelIdForBrowser(
+                 profile->GetPath());
++  // A finished game is a program of its own for the taskbar: its title, its
++  // icon, and its launcher for a pin. Without these a pin starts the engine.
++  if (const ignis::FinishedGame* game = ignis::GetRunningFinishedGame()) {
++    ui::win::SetAppDetailsForWindow(
++        app_id, game->launcher, 0,
++        base::StrCat({L"\"", game->launcher.value(), L"\""}),
++        game->name.empty()
++            ? game->launcher.BaseName().RemoveExtension().value()
++            : base::UTF16ToWide(game->name),
++        hwnd_);
++    return;
++  }
+   // Apps set their relaunch details based on app's details.
+   if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
+       browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
+diff --git a/chrome/browser/ui/web_applications/web_app_browser_controller.cc b/chrome/browser/ui/web_applications/web_app_browser_controller.cc
+index 78b76a97b198959cfbe6676596d482c26c0111f1..03a78df10dba2165fe5acaafa0635fb706b4a0a2 100644
+--- a/chrome/browser/ui/web_applications/web_app_browser_controller.cc
++++ b/chrome/browser/ui/web_applications/web_app_browser_controller.cc
+@@ -56,6 +56,8 @@
+ #include "chrome/browser/web_applications/web_app_ui_manager.h"
+ #include "chrome/common/chrome_features.h"
+ #include "chrome/grit/generated_resources.h"
++#include "components/ignis/lockdown/browser_start.h"
++#include "components/ignis/lockdown/finished_game.h"
+ #include "components/keep_alive_registry/keep_alive_types.h"
+ #include "components/keep_alive_registry/scoped_keep_alive.h"
+ #include "components/password_manager/core/common/password_manager_features.h"
+@@ -667,6 +669,18 @@ WebAppBrowserController* WebAppBrowserController::AsWebAppBrowserController() {
+ }
+ 
+ std::u16string WebAppBrowserController::GetTitle() const {
++  // A stand-alone game's windows are called by the game's name, whatever its
++  // page calls itself: a page's title can say anything, "in your browser" too.
++  if (ignis::IsStandaloneApp()) {
++    std::u16string name = ignis::GameWindowTitle(
++        ignis::GetRunningFinishedGame(),
++        provider_->registrar_unsafe().GetAppShortName(app_id()));
++    if (ignis::IsDevelopmentInstall(browser()->GetProfile(), app_id())) {
++      name = base::StrCat({u"[Development] ", name});
++    }
++    return name;
++  }
++
+   // When showing the toolbar, display the name of the app, instead of the
+   // current page as the title.
+   if (ShouldShowCustomTabBar()) {
+diff --git a/components/ignis/lockdown/BUILD.gn b/components/ignis/lockdown/BUILD.gn
+index 767b6e25f8b994f1da149fcad617fd7378071878..83d3caadd857cc175a66f39c6459b12b6ab6f16d 100644
+--- a/components/ignis/lockdown/BUILD.gn
++++ b/components/ignis/lockdown/BUILD.gn
+@@ -21,12 +21,25 @@ source_set("start_filter") {
+   deps = [ "//base:compiler_specific" ]
+ }
+ 
++# What the engine inside a finished game knows about it.
++static_library("finished_game") {
++  sources = [
++    "finished_game.cc",
++    "finished_game.h",
++  ]
++  public_deps = [ "//base" ]
++  if (is_mac) {
++    frameworks = [ "CoreFoundation.framework" ]
++  }
++}
++
+ static_library("browser_start") {
+   sources = [
+     "browser_start.cc",
+     "browser_start.h",
+   ]
+   public_deps = [
++    ":finished_game",
+     ":start_filter",
+     "//base",
+   ]
+@@ -34,8 +47,12 @@ static_library("browser_start") {
+ 
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "start_filter_unittest.cc" ]
++  sources = [
++    "finished_game_unittest.cc",
++    "start_filter_unittest.cc",
++  ]
+   deps = [
++    ":finished_game",
+     ":start_filter",
+     "//base:compiler_specific",
+     "//testing/gtest",
+diff --git a/components/ignis/lockdown/browser_start.cc b/components/ignis/lockdown/browser_start.cc
+index 7916b6bea9e17699bb8742956d4f4328d5a6c113..40930e40469835ce3dda3faac75feca599d75f29 100644
+--- a/components/ignis/lockdown/browser_start.cc
++++ b/components/ignis/lockdown/browser_start.cc
+@@ -17,6 +17,7 @@
+ #include "base/strings/cstring_view.h"
+ #include "build/build_config.h"
+ #include "components/ignis/lockdown/app_switches.h"
++#include "components/ignis/lockdown/finished_game.h"
+ #include "components/ignis/lockdown/start_filter.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -109,6 +110,7 @@ bool InitializeBrowserStart(base::CommandLine* command_line) {
+   if (profile.empty()) {
+     return false;
+   }
++  SetRunningFinishedGame(command_line->GetSwitchValuePath(kIgnisAppSwitch));
+   // The program name is also only an argument.
+   command_line->SetProgram(base::PathService::CheckedGet(base::FILE_EXE));
+   command_line->AppendSwitchPath(kUserDataDirSwitch, profile);
+diff --git a/components/ignis/lockdown/finished_game.cc b/components/ignis/lockdown/finished_game.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3747178d06d04d04d3f16f1ba97e9eb9bdf942f
+--- /dev/null
++++ b/components/ignis/lockdown/finished_game.cc
+@@ -0,0 +1,252 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/ignis/lockdown/finished_game.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/base_paths.h"
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/path_service.h"
++#include "base/process/launch.h"
++#include "base/process/process_handle.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++#include "build/build_config.h"
++
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++
++#include "base/win/scoped_handle.h"
++#elif BUILDFLAG(IS_MAC)
++#include <CoreFoundation/CoreFoundation.h>
++#include <libproc.h>
++
++#include "base/apple/scoped_cftyperef.h"
++#include "base/strings/sys_string_conversions.h"
++#endif
++
++namespace ignis {
++
++namespace {
++
++constexpr std::string_view kRecordMagic = "IGNAPP01";
++constexpr size_t kMaxRecordSize = 4 * 1024 * 1024;
++constexpr size_t kMaxProgramName = 64;
++constexpr size_t kMaxTitle = 100;
++
++struct Record {
++  std::string program;
++  std::u16string name;
++};
++
++// The record is signed and the launcher checks that. Here it only says which
++// file of the game's own folder to hand over to, so it is read, not trusted.
++std::optional<Record> ReadRecord(const base::FilePath& file) {
++  std::string bytes;
++  const size_t head = kRecordMagic.size() + 4;
++  if (!base::ReadFileToStringWithMaxSize(file, &bytes, kMaxRecordSize) ||
++      bytes.size() < head || !bytes.starts_with(kRecordMagic)) {
++    return std::nullopt;
++  }
++  const uint32_t length = base::U32FromLittleEndian(
++      base::as_byte_span(bytes).subspan(kRecordMagic.size()).first<4>());
++  if (length > bytes.size() - head) {
++    return std::nullopt;
++  }
++  const std::optional<base::DictValue> root = base::JSONReader::ReadDict(
++      std::string_view(bytes).substr(head, length), base::JSON_PARSE_RFC);
++  const base::DictValue* game = root ? root->FindDict("game") : nullptr;
++  const std::string* id = game ? game->FindString("id") : nullptr;
++  if (!id) {
++    return std::nullopt;
++  }
++  Record record;
++  record.program = id->substr(id->rfind('.') + 1);
++  // A plain file name: no separator, no dot, nothing that leaves the folder.
++  if (record.program.empty() || record.program.size() > kMaxProgramName ||
++      !std::ranges::all_of(record.program, [](char c) {
++        return base::IsAsciiAlphaNumeric(c) || c == '-' || c == '_';
++      })) {
++    return std::nullopt;
++  }
++  if (const std::string* name = game->FindString("name")) {
++    for (char16_t c : base::UTF8ToUTF16(*name).substr(0, kMaxTitle)) {
++      record.name += c < 0x20 ? u' ' : c;
++    }
++  }
++  return record;
++}
++
++base::FilePath ParentProgram() {
++#if BUILDFLAG(IS_WIN)
++  base::win::ScopedHandle parent(::OpenProcess(
++      PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
++      base::GetParentProcessId(base::GetCurrentProcessHandle())));
++  wchar_t path[1024];
++  DWORD size = std::size(path);
++  if (!parent.is_valid() ||
++      !::QueryFullProcessImageNameW(parent.get(), 0, path, &size)) {
++    return base::FilePath();
++  }
++  return base::FilePath(std::wstring_view(path, size));
++#elif BUILDFLAG(IS_MAC)
++  char path[PROC_PIDPATHINFO_MAXSIZE];
++  const int size = proc_pidpath(
++      base::GetParentProcessId(base::GetCurrentProcessHandle()), path,
++      sizeof(path));
++  return size > 0 ? base::FilePath(std::string(path, size)) : base::FilePath();
++#else
++  return base::FilePath();
++#endif
++}
++
++void Tell(const FinishedGame& game) {
++  const std::u16string title = game.name.empty() ? u"Ignis" : game.name;
++  const std::u16string body =
++      game.launcher.empty()
++          ? u"This is the engine of a game, not a program to start by itself. "
++            u"The game's own program is missing: repair the game or install it "
++            u"again."
++          : base::StrCat({u"This is the engine of the game, not a program to "
++                          u"start by itself. Start ",
++                          game.to_open.BaseName().LossyDisplayName(),
++                          u" instead."});
++#if BUILDFLAG(IS_WIN)
++  ::MessageBoxW(nullptr, base::as_wcstr(body), base::as_wcstr(title),
++                MB_OK | MB_ICONINFORMATION);
++#elif BUILDFLAG(IS_MAC)
++  CFUserNotificationDisplayAlert(
++      0, kCFUserNotificationNoteAlertLevel, nullptr, nullptr, nullptr,
++      base::SysUTF16ToCFStringRef(title).get(),
++      base::SysUTF16ToCFStringRef(body).get(), nullptr, nullptr, nullptr,
++      nullptr);
++#endif
++}
++
++std::optional<FinishedGame>& Running() {
++  static base::NoDestructor<std::optional<FinishedGame>> game;
++  return *game;
++}
++
++}  // namespace
++
++FinishedGame::FinishedGame() = default;
++FinishedGame::FinishedGame(const FinishedGame&) = default;
++FinishedGame& FinishedGame::operator=(const FinishedGame&) = default;
++FinishedGame::~FinishedGame() = default;
++
++std::optional<FinishedGame> FindFinishedGame(const base::FilePath& program) {
++#if BUILDFLAG(IS_MAC)
++  // <Game>.app/Contents/Frameworks/<engine>.app/Contents/MacOS/<engine>
++  const base::FilePath frameworks =
++      program.DirName().DirName().DirName().DirName();
++  if (frameworks.BaseName().value() != "Frameworks") {
++    return std::nullopt;
++  }
++  const base::FilePath contents = frameworks.DirName();
++  const base::FilePath folder = contents.Append("Resources").Append("game");
++#else
++  const base::FilePath runtime = program.DirName();
++  if (!base::FilePath::CompareEqualIgnoreCase(runtime.BaseName().value(),
++                                              FILE_PATH_LITERAL("runtime"))) {
++    return std::nullopt;
++  }
++  const base::FilePath folder =
++      runtime.DirName().Append(FILE_PATH_LITERAL("game"));
++#endif
++  const base::FilePath record_file =
++      folder.Append(FILE_PATH_LITERAL("app.ignis"));
++  FinishedGame game;
++  game.package = folder.Append(FILE_PATH_LITERAL("game.swbn"));
++  if (!base::PathExists(record_file) && !base::PathExists(game.package)) {
++    return std::nullopt;
++  }
++#if BUILDFLAG(IS_MAC)
++  game.to_open = contents.DirName();
++#endif
++  if (std::optional<Record> record = ReadRecord(record_file)) {
++    game.name = record->name;
++#if BUILDFLAG(IS_MAC)
++    base::FilePath launcher = contents.Append("MacOS").Append(record->program);
++#else
++    base::FilePath launcher = runtime.DirName()
++                                  .AppendASCII(record->program)
++                                  .AddExtensionASCII("exe");
++    game.to_open = launcher;
++#endif
++    if (base::PathExists(launcher) && !base::DirectoryExists(launcher)) {
++      game.launcher = std::move(launcher);
++    }
++  }
++  return game;
++}
++
++bool IsStartedByLauncher(const FinishedGame& game,
++                         const base::FilePath& parent) {
++  // By name alone: the same file can be reached over more than one path.
++  return !game.launcher.empty() &&
++         base::FilePath::CompareEqualIgnoreCase(
++             parent.BaseName().value(), game.launcher.BaseName().value());
++}
++
++std::optional<int> RedirectBareEngineStart() {
++  base::FilePath program;
++  if (!base::PathService::Get(base::FILE_EXE, &program)) {
++    return std::nullopt;
++  }
++  const std::optional<FinishedGame> game = FindFinishedGame(program);
++  if (!game) {
++    return std::nullopt;
++  }
++  if (!game->launcher.empty() && !IsStartedByLauncher(*game, ParentProgram())) {
++    // Nothing of this start goes on to the game: no argument, no address.
++#if BUILDFLAG(IS_MAC)
++    base::CommandLine open({"/usr/bin/open", game->to_open.value()});
++#else
++    base::CommandLine open(game->launcher);
++#endif
++    base::LaunchOptions options;
++    options.current_directory = game->to_open.DirName();
++    if (base::LaunchProcess(open, options).IsValid()) {
++      return 0;
++    }
++  }
++  Tell(*game);
++  return kBareEngineExitCode;
++}
++
++void SetRunningFinishedGame(const base::FilePath& package) {
++  base::FilePath program;
++  if (!base::PathService::Get(base::FILE_EXE, &program)) {
++    return;
++  }
++  std::optional<FinishedGame> game = FindFinishedGame(program);
++  if (game && !game->launcher.empty() &&
++      base::FilePath::CompareEqualIgnoreCase(
++          game->package.NormalizePathSeparators().value(),
++          package.NormalizePathSeparators().value())) {
++    Running() = std::move(game);
++  }
++}
++
++const FinishedGame* GetRunningFinishedGame() {
++  return Running().has_value() ? &*Running() : nullptr;
++}
++
++std::u16string GameWindowTitle(const FinishedGame* game,
++                               std::string_view installed_name) {
++  return game && !game->name.empty() ? game->name
++                                     : base::UTF8ToUTF16(installed_name);
++}
++
++}  // namespace ignis
+diff --git a/components/ignis/lockdown/finished_game.h b/components/ignis/lockdown/finished_game.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..862142d81c3a2e1b7980d1f9719f33b8cbf6f92d
+--- /dev/null
++++ b/components/ignis/lockdown/finished_game.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef COMPONENTS_IGNIS_LOCKDOWN_FINISHED_GAME_H_
++#define COMPONENTS_IGNIS_LOCKDOWN_FINISHED_GAME_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/files/file_path.h"
++
++namespace ignis {
++
++// The engine inside a finished game was started by itself and there is no
++// launcher to hand over to. Beside 78 (launcher), 171 and 172 (start_filter.h).
++inline constexpr int kBareEngineExitCode = 173;
++
++// A finished game as the packaging tool lays it out (tool/build):
++//   Windows  <folder>\<launcher>.exe, <folder>\runtime\ignis.exe, <folder>\game\
++//   macOS    <Game>.app/Contents/{MacOS/<launcher>, Resources/game/,
++//            Frameworks/Ignis.app}
++// The engine knows that it is inside one by the packed game beside it: the
++// record (app.ignis) or the package (game.swbn). Either of them is enough.
++struct FinishedGame {
++  FinishedGame();
++  FinishedGame(const FinishedGame&);
++  FinishedGame& operator=(const FinishedGame&);
++  ~FinishedGame();
++
++  // Empty when the record does not name it or the file is not there.
++  base::FilePath launcher;
++  // What a player opens: the launcher on Windows, the outer bundle on macOS.
++  base::FilePath to_open;
++  base::FilePath package;
++  // The game's title; empty when the record cannot be read.
++  std::u16string name;
++};
++
++// `program` is the engine's program. No value: it is not inside a finished game.
++std::optional<FinishedGame> FindFinishedGame(const base::FilePath& program);
++
++// True when `parent` would be the game's launcher: handing over again would go
++// round for ever.
++bool IsStartedByLauncher(const FinishedGame& game, const base::FilePath& parent);
++
++// For a browser process that was started without a game (no --ignis-app). No
++// value: an ordinary browser may start. A value: the code to end with.
++std::optional<int> RedirectBareEngineStart();
++
++// Remembers the finished game of this process, only when `package` is the one in
++// the game's own folder: no other package appears under its name.
++void SetRunningFinishedGame(const base::FilePath& package);
++const FinishedGame* GetRunningFinishedGame();
++
++// What the windows of a stand-alone game are called: the game's name, never
++// what its page calls itself. `installed_name` (the app's short name) is used
++// when there is no finished game or its record cannot be read.
++std::u16string GameWindowTitle(const FinishedGame* game,
++                               std::string_view installed_name);
++
++}  // namespace ignis
++
++#endif  // COMPONENTS_IGNIS_LOCKDOWN_FINISHED_GAME_H_
+diff --git a/components/ignis/lockdown/finished_game_unittest.cc b/components/ignis/lockdown/finished_game_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cd55dd52bdaa079293f7879b1323d2f12b5ea0b
+--- /dev/null
++++ b/components/ignis/lockdown/finished_game_unittest.cc
+@@ -0,0 +1,120 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/ignis/lockdown/finished_game.h"
++
++#include <string>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "build/build_config.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace ignis {
++namespace {
++
++#if BUILDFLAG(IS_WIN)
++
++class IgnisFinishedGameTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    ASSERT_TRUE(dir_.CreateUniqueTempDir());
++    root_ = dir_.GetPath().Append(L"A game \u00e9, with spaces");
++    ASSERT_TRUE(base::CreateDirectory(root_.Append(L"runtime")));
++    ASSERT_TRUE(base::CreateDirectory(root_.Append(L"game")));
++    WriteRecord("com.example.first-light");
++    Write(L"game\\game.swbn", "package");
++    Write(L"first-light.exe", "launcher");
++  }
++  void Write(const wchar_t* name, const std::string& bytes) {
++    ASSERT_TRUE(base::WriteFile(root_.Append(name), bytes));
++  }
++  void WriteRecord(const std::string& id) {
++    const std::string body =
++        "{\"format\":2,\"game\":{\"id\":\"" + id + "\",\"name\":\"First\"}}";
++    std::string bytes = "IGNAPP01";
++    for (int i = 0; i < 4; ++i) {
++      bytes += static_cast<char>((body.size() >> (8 * i)) & 0xff);
++    }
++    Write(L"game\\app.ignis", bytes + body + std::string(64, 'x'));
++  }
++  std::optional<FinishedGame> Find() {
++    return FindFinishedGame(root_.Append(L"runtime\\ignis.exe"));
++  }
++
++  base::ScopedTempDir dir_;
++  base::FilePath root_;
++};
++
++TEST_F(IgnisFinishedGameTest, KnowsItsGame) {
++  const auto game = Find();
++  ASSERT_TRUE(game);
++  EXPECT_EQ(game->launcher, root_.Append(L"first-light.exe"));
++  EXPECT_EQ(game->name, u"First");
++  EXPECT_EQ(game->package, root_.Append(L"game\\game.swbn"));
++}
++
++TEST_F(IgnisFinishedGameTest, RecordOrPackageIsEnough) {
++  ASSERT_TRUE(base::DeleteFile(root_.Append(L"game\\app.ignis")));
++  auto game = Find();
++  ASSERT_TRUE(game);
++  EXPECT_TRUE(game->launcher.empty());
++  WriteRecord("com.example.first-light");
++  ASSERT_TRUE(base::DeleteFile(root_.Append(L"game\\game.swbn")));
++  EXPECT_TRUE(Find());
++  ASSERT_TRUE(base::DeleteFile(root_.Append(L"game\\app.ignis")));
++  EXPECT_FALSE(Find());
++}
++
++TEST_F(IgnisFinishedGameTest, ADamagedRecordIsStillAGame) {
++  for (const char* damaged : {"", "IGNAPP01", "IGNAPP01\xff\xff\xff\x7f{}",
++                              "not a record at all"}) {
++    Write(L"game\\app.ignis", damaged);
++    const auto game = Find();
++    ASSERT_TRUE(game) << damaged;
++    EXPECT_TRUE(game->launcher.empty()) << damaged;
++  }
++}
++
++TEST_F(IgnisFinishedGameTest, TheRecordNamesNothingOutsideTheFolder) {
++  // There is a file at each of these places.
++  Write(L"runtime\\other.exe", "x");
++  for (const char* id :
++       {"a...\\\\other", "a./..", "a.runtime\\\\other", "a.C:\\\\x", "a.b c",
++        "a.", ""}) {
++    WriteRecord(id);
++    const auto game = Find();
++    ASSERT_TRUE(game) << id;
++    EXPECT_TRUE(game->launcher.empty()) << id;
++  }
++}
++
++TEST_F(IgnisFinishedGameTest, AnotherFolderIsNoFinishedGame) {
++  EXPECT_FALSE(FindFinishedGame(root_.Append(L"Application\\ignis.exe")));
++  EXPECT_FALSE(FindFinishedGame(root_.Append(L"ignis.exe")));
++}
++
++TEST_F(IgnisFinishedGameTest, TheLauncherIsNeverStartedBack) {
++  const auto game = Find();
++  ASSERT_TRUE(game);
++  EXPECT_TRUE(IsStartedByLauncher(
++      *game, base::FilePath(L"D:\\elsewhere\\FIRST-LIGHT.exe")));
++  EXPECT_FALSE(IsStartedByLauncher(
++      *game, base::FilePath(L"C:\\Windows\\explorer.exe")));
++  EXPECT_FALSE(IsStartedByLauncher(*game, base::FilePath()));
++}
++
++#endif  // BUILDFLAG(IS_WIN)
++
++TEST(IgnisFinishedGameTest, AWindowIsCalledByTheGamesName) {
++  FinishedGame game;
++  game.name = u"First Light";
++  EXPECT_EQ(GameWindowTitle(&game, "Installed"), u"First Light");
++  game.name.clear();
++  EXPECT_EQ(GameWindowTitle(&game, "Installed"), u"Installed");
++  EXPECT_EQ(GameWindowTitle(nullptr, "Installed"), u"Installed");
++}
++
++}  // namespace
++}  // namespace ignis

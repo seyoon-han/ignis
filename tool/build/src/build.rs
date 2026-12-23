@@ -2,7 +2,7 @@
 
 use crate::advisories::Advisories;
 use crate::key::GameKey;
-use crate::{At, Error, Result, app, bundle, emit, icon, runtime, secrets, web};
+use crate::{app, brand, bundle, emit, icon, runtime, secrets, web, At, Error, Result};
 use ignis_pack::manifest::Hash;
 use ignis_record::bundle::PACKAGE_FILE;
 use ignis_record::files::FileList;
@@ -28,6 +28,8 @@ pub struct Options {
     pub allowed_findings: Vec<String>,
     /// Compiled launchers, if there are any yet.
     pub launchers: BTreeMap<Platform, PathBuf>,
+    /// The identity that signs the runtime's app again after it took the game's name, when somebody signed it.
+    pub sign_macos: Option<String>,
 }
 
 /// `build-report.json`. Nothing in it depends on the day or the machine.
@@ -254,6 +256,17 @@ fn write(
             }
         };
         copy_runtime(rt, &runtime_dir)?;
+        // The copy takes the game's name and icon; then it is listed again, or the launcher would refuse it.
+        let named = brand::apply(*p, &runtime_dir, &rt.info.program, &game.name, &icons.ico, &icons.icns, o.sign_macos.as_deref())?;
+        let list = match named {
+            brand::Named::Yes => FileList::scan(&runtime_dir)?,
+            brand::Named::Kept(why) => {
+                if !rt.info.placeholder {
+                    warnings.push(format!("{}: the runtime keeps the name \"Ignis\": {why}", p.name()));
+                }
+                rt.list.clone()
+            }
+        };
         let record = Record {
             format: 2,
             platform: *p,
@@ -261,7 +274,7 @@ fn write(
             game: game.clone(),
             package: seal.clone(),
             program: rt.info.program.clone(),
-            runtime: rt.list.clone(),
+            runtime: list.clone(),
         };
         put(&game_dir.join(RECORD_FILE), &record.seal(&key.key)?)?;
         copy(&package, &game_dir.join(PACKAGE_FILE), false)?;
@@ -282,7 +295,7 @@ fn write(
             p.name(),
             TargetReport {
                 runtime_released: rt.info.released.clone(),
-                runtime_bytes: rt.list.total_size(),
+                runtime_bytes: list.total_size(),
                 total_bytes: files.total_size(),
                 files,
             },

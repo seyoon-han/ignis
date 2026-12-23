@@ -27,6 +27,8 @@ ignis build --web DIR --game ignis.game.json --runtimes DIR --out DIR
             [--key FILE]                  default: <game>.secret beside ignis.game.json
             [--target windows|macos|all]  [--channel steam|direct]
             [--launcher-windows FILE]     [--launcher-macos FILE]
+            [--sign-macos IDENTITY]       only for a runtime that you signed: it takes the game's name and is
+                                          signed again with this identity
             [--accept-vulnerable-runtime REASON]
             [--allow-finding ID]...
 ignis verify FILE [--threads N]   checks a package as the runtime and as a stock browser would, with times
@@ -121,6 +123,7 @@ fn run(args: &[String]) -> Res<()> {
         accept_vulnerable: take("accept-vulnerable-runtime"),
         allowed_findings: allowed,
         launchers,
+        sign_macos: take("sign-macos"),
     };
     if let Some(name) = o.keys().next() {
         return Err(format!("unknown option --{name}").into());
@@ -235,7 +238,7 @@ fn check_game(args: &[String]) -> Res<()> {
 }
 
 fn build_folder(dir: &str, args: &[String]) -> Res<()> {
-    let names = ["browser", "runtimes", "launcher", "out", "target", "channel", "advisories", "fetch", "game"];
+    let names = ["browser", "runtimes", "launcher", "out", "target", "channel", "advisories", "fetch", "game", "sign-macos"];
     let f = flags(args, &names)?;
     let target = match f.get("target").copied() {
         None => None,
@@ -259,6 +262,7 @@ fn build_folder(dir: &str, args: &[String]) -> Res<()> {
         launcher: path("launcher"),
         fetch: f.contains_key("fetch"),
         game: path("game"),
+        sign_macos: f.get("sign-macos").map(|s| s.to_string()),
     };
     let mut ready = folder::prepare(Path::new(dir), given)?;
     if let Some(file) = f.get("advisories") {

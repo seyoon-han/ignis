@@ -130,6 +130,8 @@ Before upload
    Two compilations give the same bytes only with the same path for Cargo's target folder.
 2. macOS only: sign the runtime with your own Developer ID first and put the signed runtime into the
    runtime slot. Signing changes the files, and the launcher checks every one of them.
+   `ignis build` writes the game's name and icon into its copy of the runtime; give it the same identity
+   with --sign-macos IDENTITY, so that it can sign the runtime's app again.
 3. Run `ignis build` again with --launcher-windows FILE and --launcher-macos FILE.
 4. Sign the launcher (Windows) and the finished .app from the outside, without --deep (macOS).
    macOS: then notarize and staple.
