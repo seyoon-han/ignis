@@ -77,10 +77,10 @@ The server is off until you start it. Each agent has a token of its own and sees
 | A blank screen while shaders compile | The kit starts with simpler light and changes over once, when the rest is ready | Works today |
 | No way into a shop | Writes the folder and the scripts that a Steam upload needs | In progress: [never tried with a real account](#shops) |
 | No Steam login, overlay or achievements | Nothing yet | Planned |
-| No multiplayer without a server of your own | Rooms for web games | In progress, [private](#multiplayer-and-the-security-module) |
-| No anti-cheat | An optional security module | In progress, [private](#multiplayer-and-the-security-module) |
+| Multiplayer on a WebSocket: one lost packet holds up the rest | Rooms for web games, encrypted, over UDP. Your game server decides what is true. | [Works in our builds](#multiplayer-and-the-security-module), private |
+| No anti-cheat | An optional security module: checks the game before and while it runs, and answers your game server | [Works in our builds on Windows](#multiplayer-and-the-security-module), private |
 
-*Works today*: the code is here and passed our tests. Some of those tests still run only on our own machines. Programs, installed games, ray queries and upscalers need the runtime. *In progress*: code exists, but it is not in the preview or not proven. *Planned*: no code yet.
+*Works today*: the code is here and passed our tests. Some of those tests still run only on our own machines. Programs, installed games, ray queries and upscalers need the runtime. *Works in our builds*: it runs and passed our tests there, but it is not in the preview and its code is not public; you can ask to try it. *In progress*: code exists, but it is not in the preview or not proven. *Planned*: no code yet.
 
 ## Why not Electron?
 
@@ -146,11 +146,15 @@ These twelve went through `ignis build` with no other step. For Unity's Gzip, Br
 
 ## Multiplayer and the security module
 
-**Multiplayer.** Rooms for web games, without a server of your own to write. It is in progress and not in the preview.
+Both run today in our own builds of Ignis; neither is in the preview. Their code is not public, because details would help people who attack games. We give them to a few selected studios first. To try one, [fill in this form](../../issues/new?template=modules.yml).
 
-**Security module (anti-cheat).** A separate, optional module, meant to defend game developers and their players against cheating. We develop it in private, with selected people, because its details would help attackers. It is not in the preview either. No program on a player's computer can stop every cheater, with this module or any other: what counts has to be decided on the game's server.
+**Multiplayer.** Rooms for web games, on Windows and macOS. Pages send what the player pressed, and your game server decides what happens; a start project in TypeScript shows how. In Ignis the traffic is encrypted UDP; in other browsers the same game code plays over WebSocket. We tested the engine alone on an emulated network, with 200 moving objects and with 25 ms delay and 5 % lost packets on each half of the way: 99 of 100 positions were at most 119 ms old. With 200 test clients in one room, all were back about 9 s after a restart of the server. Still to come: logins in finished games, which today can only join a server that is open to everybody, and real players on real internet lines.
 
-Apart from these two parts, everything here is open, and your game runs without them.
+**Security module (anti-cheat).** It checks every file of the program before the start, watches the running game for changed code and foreign programs, and gives your game server a signed answer about a player who connects. On Windows it can also prove with the PC's security chip how the PC was started. Nothing of it keeps running when the game is closed. On the one Windows 11 PC we measured, with a test server on the same PC, a game starts 0.3 to 0.4 s later, the module takes under half a percent of one processor core, and in 100 normal starts no honest player was refused. On macOS it is not joined to the browser yet. No program on a player's computer can stop every cheater, and somebody with full control of their own PC can still get past this one: what counts has to be decided on the game's server.
+
+[What both parts do, how we measured, and what is still missing](docs/MODULES.md).
+
+Apart from these two parts, everything here is open, and your game runs without them. We develop the security module with selected people.
 
 We plan to use the security-focused models of OpenAI and Anthropic in the security work. That is our plan; neither company takes part in the project. We are looking for people with experience in defence. If you are good at this, we would be glad to hear from you: [how to join](CONTRIBUTING.md#the-private-security-work).
 

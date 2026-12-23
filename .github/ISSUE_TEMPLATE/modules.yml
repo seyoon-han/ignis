@@ -1,0 +1,42 @@
+name: Try multiplayer or the security module
+description: For studios and developers who want to use one of the two private parts in a game. This form is public.
+title: "Try a module: "
+labels: [modules]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Everybody can read this, and everybody can see that you ask.** If you would rather not show that, just say hello in any issue instead. Please write nothing secret and no server addresses. A security hole? Not here: use **Security → Report a vulnerability**. What the parts do and what is missing: [docs/MODULES.md](../blob/main/docs/MODULES.md).
+  - type: checkboxes
+    id: part
+    attributes:
+      label: Which part?
+      options:
+        - label: Multiplayer
+        - label: Security module
+  - type: textarea
+    id: game
+    attributes:
+      label: Your game
+      description: What it is, which engine or library it uses, and a link if there is one. Is it out already?
+    validations: { required: true }
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: "For multiplayer: how many players share a room, and in which part of the world. For the security module: what you want to protect, such as matches, scores or items. Please do not write how people cheat."
+    validations: { required: true }
+  - type: checkboxes
+    id: systems
+    attributes:
+      label: Which systems do your players have?
+      options:
+        - label: Windows 11
+        - label: macOS
+  - type: checkboxes
+    id: clean
+    attributes:
+      label: Before you send
+      options:
+        - label: Nothing in this form is secret, and it does not say how to cheat in any game, also not in mine.
+          required: true
