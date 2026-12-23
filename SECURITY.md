@@ -2,7 +2,7 @@
 
 ## Report a hole
 
-Please do not open a public issue. Use **Security → Report a vulnerability** on this repository's page. Only you and the maintainers can read it.
+Please do not open a public issue. Use **Report a vulnerability** on the security tab of this repository ([direct link](https://github.com/seyoon-han/ignis/security/advisories/new)). Only you and the maintainers can read it.
 
 Helpful: what an attacker gets, the version or commit, the system, and steps or a small file that show it. If you are not sure whether it is a hole, report it.
 

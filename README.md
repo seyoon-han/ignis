@@ -27,6 +27,10 @@ We changed none of its files. `ignis build` made the program in the picture. The
 
 <sub>A digital person, rendered in a trial build of our browser: a still, gathered over 96 frames on an RTX 5090. An experiment: neither DLSS 5 nor the drawing of her skin, eyes and hair is in this preview.</sub>
 
+<a href="docs/assets/person-moving.mp4"><picture><source type="image/avif" srcset="docs/assets/person-moving.avif"><img src="docs/assets/person-moving.webp" width="100%" alt="The same woman in motion: she turns her head from the side towards us and blinks twice, and her curls follow."></picture></a>
+
+<sub>The same person in motion, for seven seconds ([the film in 1440p](docs/assets/person-moving.mp4)). Every frame is as the page drew it, saved one at a time. Run live on an RTX 5090, the page kept 60 frames a second at 2560×1440 after one short hitch at the start. Like the still, it uses DLSS 5 and code for skin, eyes and hair that are not in this preview.</sub>
+
 > [!IMPORTANT]
 > **This is a preview.** Making a game and playing it in Chrome takes minutes. Turning it into a program needs our runtime, and there is no download yet: you build it once from source (about 100 GB of disk, 32 GB of memory, several hours). The runtime does not update itself yet and gives no warning about phishing sites, so use it for your games and not as your everyday browser.
 

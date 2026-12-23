@@ -9,4 +9,4 @@
 
 This holds in issues, pull requests, reviews and discussions, for everybody, maintainers too.
 
-If somebody breaks these rules, tell us in private: use **Security → Report a vulnerability** on this repository's page, the private report form of GitHub, with the word "conduct" in the title. Only you and the maintainers can read it. If the matter is with a maintainer, say so in the first line. We read every report, keep the name of the person who reported to ourselves, and answer. We may delete a comment, close a thread, or block an account for a time or for good, and we say why.
+If somebody breaks these rules, tell us in private: use the [private report form](https://github.com/seyoon-han/ignis/security/advisories/new) of this repository, with the word "conduct" in the title. Only you and the maintainers can read it. If the matter is with a maintainer, say so in the first line. We read every report, keep the name of the person who reported to ourselves, and answer. We may delete a comment, close a thread, or block an account for a time or for good, and we say why.
