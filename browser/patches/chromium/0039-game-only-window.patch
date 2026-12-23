@@ -9,10 +9,10 @@ without "Warn Before Quitting". Tests: standalone_window_browsertest.cc, app_loc
 tests/app-lockdown/menu/finished.sh.
 
 diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
-index 8928435..f902df7 100644
+index 8928435..b31cbdf 100644
 --- a/chrome/browser/app_controller_mac.mm
 +++ b/chrome/browser/app_controller_mac.mm
-@@ -524,6 +524,64 @@ void OpenStartupTabsInBrowser(StartupTabs tabs) {
+@@ -524,6 +524,69 @@ void OpenStartupTabsInBrowser(StartupTabs tabs) {
    }
  }
  
@@ -33,15 +33,15 @@ index 8928435..f902df7 100644
 +}
 +
 +// A hidden item still answers its key: Command+W would close the game from
-+// inside the hidden File menu.
-+void TakeActionsAway(NSMenuItem* item) {
-+  if (!item.hasSubmenu) {
-+    item.tag = 0;
-+    item.action = nil;
-+    return;
-+  }
-+  for (NSMenuItem* inner in item.submenu.itemArray) {
-+    TakeActionsAway(inner);
++// inside the hidden File menu. The tags stay: the menus' controllers look their
++// items up by them and end the process when one is missing (the Tab menu).
++void TakeActionsAway(NSMenu* menu) {
++  for (NSMenuItem* item in menu.itemArray) {
++    if (item.hasSubmenu) {
++      TakeActionsAway(item.submenu);
++    } else {
++      item.action = nil;
++    }
 +  }
 +}
 +
@@ -62,7 +62,12 @@ index 8928435..f902df7 100644
 +    if (IsBrowsersMenuItem(item) ||
 +        (item.submenu.numberOfItems && !HideBrowsersMenuItems(item.submenu))) {
 +      item.hidden = YES;
-+      TakeActionsAway(item);
++      if (item.hasSubmenu) {
++        TakeActionsAway(item.submenu);
++      } else {
++        item.tag = 0;
++        item.action = nil;
++      }
 +      continue;
 +    }
 +    if (!item.hidden) {
@@ -77,7 +82,7 @@ index 8928435..f902df7 100644
  }  // namespace
  
  // This is extracted as a standalone function in order
-@@ -923,6 +981,11 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
+@@ -923,6 +986,11 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
  
    // Initialize the Profile menu.
    [self initProfileMenu];
@@ -89,7 +94,7 @@ index 8928435..f902df7 100644
  }
  
  - (void)unregisterEventHandlers {
-@@ -1017,6 +1080,11 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
+@@ -1017,6 +1085,11 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
      return ConfirmQuitResultNotPrompted;
    }
  
@@ -101,7 +106,7 @@ index 8928435..f902df7 100644
    // Check if the preference is turned on.
    const PrefService* prefs = g_browser_process->local_state();
    if (!prefs->GetBoolean(prefs::kConfirmToQuitEnabled)) {
-@@ -1977,7 +2045,8 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
+@@ -1977,7 +2050,8 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
    NSMenu* mainMenu = [NSApp mainMenu];
    NSMenuItem* profileMenu = [mainMenu itemWithTag:IDC_PROFILE_MAIN_MENU];
  
@@ -111,6 +116,19 @@ index 8928435..f902df7 100644
      [mainMenu removeItem:profileMenu];
      return;
    }
+@@ -2439,6 +2513,12 @@ class AppControllerProfileObserver : public ProfileAttributesStorage::Observer,
+ 
+ // Updates menu items in the File menu to match the main window.
+ - (void)updateMenuItemKeyEquivalents {
++  // This gives Command+W its action back whenever a window becomes key. A
++  // stand-alone game's File menu is hidden and answers no key.
++  if (ignis::IsStandaloneApp()) {
++    return;
++  }
++
+   // If the browser window has tabs, assign ⇧⌘W to "Close Window"
+   // and ⌘W to "Close Tab", otherwise hide the "Close Tab" item and
+   // assign ⌘W to "Close Window".
 diff --git a/chrome/browser/download/download_core_service_impl.cc b/chrome/browser/download/download_core_service_impl.cc
 index a3c5651..3b48be3 100644
 --- a/chrome/browser/download/download_core_service_impl.cc
