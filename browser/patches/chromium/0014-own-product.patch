@@ -12,29 +12,19 @@ index 3f592ba2d538eecf63afff59f6cea44c6f84ca8c..8ae408a90a9ecb02bbc761b0a487b84d
        "//google_apis/BUILD.gn",
        "//printing/BUILD.gn",
 diff --git a/base/allocator/partition_alloc_features.cc b/base/allocator/partition_alloc_features.cc
-index f8779e5bf9ed4b7c0c4dbe3a4500e9437fe5fc1d..f66e9c1938937c8d31bc211880dac9ad552e7073 100644
+index f8779e5bf9ed4b7c0c4dbe3a4500e9437fe5fc1d..55861748a2c15260a7586c1f6b46d66f75698b75 100644
 --- a/base/allocator/partition_alloc_features.cc
 +++ b/base/allocator/partition_alloc_features.cc
-@@ -124,7 +124,9 @@ constexpr FeatureParam<PartitionAllocWithAdvancedChecksEnabledProcesses>::Option
- constinit const FeatureParam<PartitionAllocWithAdvancedChecksEnabledProcesses>
-     kPartitionAllocWithAdvancedChecksEnabledProcessesParam{
-         &kPartitionAllocWithAdvancedChecks, kPAFeatureEnabledProcessesStr,
--        PartitionAllocWithAdvancedChecksEnabledProcesses::kBrowserOnly,
-+        // Ignis: all processes, as Chrome's field trial sets it; see the
-+        // quarantine below, which needs it.
-+        PartitionAllocWithAdvancedChecksEnabledProcesses::kAllProcesses,
-         &kPartitionAllocWithAdvancedChecksEnabledProcessesOptions};
- 
- // Enabled-by-default. Without proper
-@@ -139,12 +141,37 @@ constinit const FeatureParam<std::string>
+@@ -139,12 +139,20 @@ constinit const FeatureParam<std::string>
          &kPartitionAllocSchedulerLoopQuarantine,
          "PartitionAllocSchedulerLoopQuarantineConfig",
  #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-+        // Ignis: the values of Chrome's field trial "PartitionAllocMiracleObject"
-+        // instead of 512 KB on the main thread of the browser only. Memory that
-+        // is freed while a task runs is overwritten and kept until the task is
-+        // done: in the browser, in pages, and on every thread of the GPU
-+        // process, which executes what games send.
++        // Ignis: more than the 512 KB on the main thread of the browser that
++        // the source has: all memory that is freed while a task runs is
++        // overwritten and kept until the task is done.
++        // Not in the GPU process: there it made the first picture of a large
++        // game about a second late. Not in pages: every second or so a picture
++        // of that game took four times as long as the others.
          R"({
            "browser":{
              "main":{
@@ -45,62 +35,35 @@ index f8779e5bf9ed4b7c0c4dbe3a4500e9437fe5fc1d..f66e9c1938937c8d31bc211880dac9ad
 +              "enable-task-controlled-purge":true,
 +              "leak-on-destruction":false,
 +              "pause-in-between-tasks":true
-+            }
-+          },
-+          "gpu-process":{
-+            "*":{
-+              "capacity-unlimited":true,
-+              "enable-quarantine":true,
-+              "enable-task-controlled-purge":true,
-+              "leak-on-destruction":false,
-+              "pause-in-between-tasks":true
-+            }
-+          },
-+          "renderer":{
-+            "main":{
-+              "capacity-unlimited":true,
-+              "enable-quarantine":true,
-+              "enable-task-controlled-purge":true,
-+              "leak-on-destruction":false,
-+              "pause-in-between-tasks":true
              }
            },
            "*":{
 diff --git a/base/allocator/scheduler_loop_quarantine_config_unittest.cc b/base/allocator/scheduler_loop_quarantine_config_unittest.cc
-index 53c3f08bdcf19f329cfc84d461432b56aebdad35..f5a3682ffabe9ef11490a8b7cf9bf1576754cdb9 100644
+index 53c3f08bdcf19f329cfc84d461432b56aebdad35..532e147bc9d5e2e6c2d4b5c7b6d7f681008104ea 100644
 --- a/base/allocator/scheduler_loop_quarantine_config_unittest.cc
 +++ b/base/allocator/scheduler_loop_quarantine_config_unittest.cc
-@@ -555,6 +555,35 @@ TEST(SchedulerLoopQuarantineConfigTest, FeatureDisabledNoSwitch) {
+@@ -555,6 +555,26 @@ TEST(SchedulerLoopQuarantineConfigTest, FeatureDisabledNoSwitch) {
    EXPECT_FALSE(config.enable_quarantine);
  }
  
-+// Ignis: the built-in values, without a field trial. The protection was on in
-+// name only: its values covered 512 KB of one thread.
-+TEST(SchedulerLoopQuarantineConfigTest, IgnisDefaultsCoverPagesAndGpu) {
++// Ignis: the built-in values, without a field trial.
++TEST(SchedulerLoopQuarantineConfigTest, IgnisDefaultsCoverTheBrowser) {
 +  base::test::ScopedFeatureList feature_list;
 +  feature_list.InitAndEnableFeature(
 +      base::features::kPartitionAllocSchedulerLoopQuarantine);
 +  using Branch = SchedulerLoopQuarantineBranchType;
-+  constexpr struct {
-+    const char* process;
-+    Branch branch;
-+  } kCovered[] = {{"browser", Branch::kMain},
-+                  {"renderer", Branch::kMain},
-+                  {"gpu-process", Branch::kMain},
-+                  {"gpu-process", Branch::kThreadLocalDefault},
-+                  {"gpu-process", Branch::kCompositorGpu}};
-+  for (const auto& [process, branch] : kCovered) {
++  auto config =
++      GetSchedulerLoopQuarantineConfiguration("browser", Branch::kMain);
++  EXPECT_TRUE(config.enable_quarantine);
++  EXPECT_TRUE(config.capacity_unlimited);
++  EXPECT_TRUE(config.enable_task_controlled_purge);
++  EXPECT_TRUE(config.pause_in_between_tasks);
++  // Pages and the GPU process: not covered, see the comment there.
++  for (const char* process : {"renderer", "gpu-process"}) {
 +    SCOPED_TRACE(process);
-+    auto config = GetSchedulerLoopQuarantineConfiguration(process, branch);
-+    EXPECT_TRUE(config.enable_quarantine);
-+    EXPECT_TRUE(config.capacity_unlimited);
-+    EXPECT_TRUE(config.enable_task_controlled_purge);
-+    EXPECT_TRUE(config.pause_in_between_tasks);
++    EXPECT_FALSE(GetSchedulerLoopQuarantineConfiguration(process, Branch::kMain)
++                     .enable_quarantine);
 +  }
-+  EXPECT_EQ(
-+      base::features::kPartitionAllocWithAdvancedChecksEnabledProcessesParam
-+          .Get(),
-+      base::features::internal::PAFeatureEnabledProcesses::kAllProcesses);
 +}
 +
  TEST(SchedulerLoopQuarantineConfigTest, HasSchedulerLoopQuarantineTaskControl) {
@@ -10461,16 +10424,17 @@ index 10a56c8b3d04b9fd8bd8261c9b408d454ca68ab2..160f9cc4e2e662f55d732723062cdb2c
  
  // Interface for a sandboxed child process to request services of
 diff --git a/gin/gin_features.cc b/gin/gin_features.cc
-index a7ed6b12e9f5dad54d9e4f0e063ad28360c20f37..e0ba6f0e8830522ac2197783b861b91df5e215e7 100644
+index a7ed6b12e9f5dad54d9e4f0e063ad28360c20f37..62a1a4d5239842972c888361d5272d750c287de6 100644
 --- a/gin/gin_features.cc
 +++ b/gin/gin_features.cc
-@@ -78,7 +78,9 @@ BASE_FEATURE(kV8Maglev, kFeatureDefaultStateControlledByV8);
+@@ -78,7 +78,10 @@ BASE_FEATURE(kV8Maglev, kFeatureDefaultStateControlledByV8);
  BASE_FEATURE(kV8ConcurrentMaglevHighPriorityThreads,
               kFeatureDefaultStateControlledByV8);
  
 -BASE_FEATURE(kV8MaxValidPolymorphicMapCount, base::FEATURE_DISABLED_BY_DEFAULT);
-+// Ignis: on, as in Chrome's field trial. A place in the code of a game that
-+// meets up to 10 kinds of objects (V8 alone: 4) stays on the fast path.
++// Ignis: on, from the list of trials that Google tests with. A place in the
++// code of a game that meets up to 10 kinds of objects (V8 alone: 4) stays on
++// the fast path.
 +BASE_FEATURE(kV8MaxValidPolymorphicMapCount, base::FEATURE_ENABLED_BY_DEFAULT);
  
  BASE_FEATURE(kV8HighEndAndroid, kFeatureDefaultStateControlledByV8);

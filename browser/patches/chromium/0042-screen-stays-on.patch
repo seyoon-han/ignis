@@ -1,0 +1,946 @@
+A stand-alone game keeps the screen on while a person plays.
+
+Windows and macOS switch the screen off when mouse and keyboard rest, also in front of a person who holds a gamepad or
+watches; Chromium keeps it on only for a playing video or when a page asks. A native game keeps it on.
+Only for a stand-alone program (--ignis-app), each window of the game holds the system's display request ("A game is
+being played" in `powercfg /requests` and `pmset -g assertions`):
+- while it is the active window (its own questions count as it), until nothing was pressed or moved on any device for
+  15 minutes (looked at every 15 s): a paused game that was left alone lets the screen sleep after the system's own time;
+- while another window is the active one, for one minute after each use of a gamepad: a page in sight gets gamepad
+  input there too;
+- never while the session is locked.
+Giving the request back never makes the screen dark at that moment. Windows counts its time anew from then on (measured:
+a minute's timeout, let go 76 s after the last input, dark 60 s later); macOS keeps the display on for 5 minutes more by
+itself ("delayDisplayOff"; measured: still on 10 minutes later, 82 minutes after the last input).
+A gamepad counts when a button changes or a stick, trigger or finger moves by more than its own noise since it last
+counted, so a drifting stick, a pedal resting at its end or a thing lying on a button do not. Only gamepads that the
+game reads are looked at. GamepadService has a list of callbacks for that; it is empty in the browser.
+What a page asks for itself (navigator.wakeLock, a video) works as in every browser and is not cut short.
+The browser and a game installed in it are as before.
+Tests: awake_screen_unittest.cc, standalone_window_browsertest.cc, tests/screen-awake.
+
+diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
+index 3b9cbf93ae855542d27260ba2b0c8c84daad0523..52a7f427957d7d30f29a3834a22b8a9f12d98ae5 100644
+--- a/chrome/browser/ui/ignis/BUILD.gn
++++ b/chrome/browser/ui/ignis/BUILD.gn
+@@ -2,6 +2,26 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++# The screen stays on while a person plays a stand-alone game.
++source_set("awake_screen") {
++  sources = [
++    "awake_screen.cc",
++    "awake_screen.h",
++  ]
++  public_deps = [
++    "//base",
++    "//device/gamepad/public/cpp:shared_with_blink",
++    "//ui/base/idle",
++  ]
++  deps = [
++    "//chrome/browser/ui/browser_window",
++    "//content/public/browser",
++    "//device/gamepad",
++    "//mojo/public/cpp/bindings",
++    "//services/device/public/mojom",
++  ]
++}
++
+ # The window of a game that does not start.
+ source_set("start_watch") {
+   sources = [
+@@ -146,21 +166,29 @@ source_set("ignis") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "awake_screen_unittest.cc",
+     "game_staging_unittest.cc",
+     "start_page_unittest.cc",
+     "store_file_rights_unittest.cc",
+   ]
+   deps = [
++    ":awake_screen",
+     ":ignis",
+     ":start_page_games",
+     "//base",
+     "//base/test:test_support",
++    "//chrome/browser/ui/browser_active_state_manager",
++    "//chrome/browser/ui/browser_window/test:test_support",
+     "//chrome/browser/web_applications/isolated_web_apps/test:test_support",
+     "//components/web_package/ignis:test_support",
+     "//components/webapps/isolated_web_apps/test_support",
+     "//content/test:test_support",
++    "//device/gamepad",
+     "//services/data_decoder/public/cpp:test_support",
++    "//testing/gmock",
+     "//testing/gtest",
++    "//ui/base:test_support",
++    "//ui/base/idle",
+   ]
+ }
+ 
+@@ -215,6 +243,7 @@ source_set("browser_tests") {
+   defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
+   deps = [
+     ":ask_ui",
++    ":awake_screen",
+     ":ignis",
+     "//base/test:test_support",
+     "//chrome/app:command_ids",
+@@ -228,6 +257,7 @@ source_set("browser_tests") {
+     "//chrome/browser/printing",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/ui:browser_commands",
++    "//chrome/browser/ui/browser_active_state_manager",
+     "//chrome/browser/ui/browser_window",
+     "//chrome/browser/ui/tabs:tab_strip",
+     "//chrome/browser/ui/web_applications",
+@@ -249,11 +279,16 @@ source_set("browser_tests") {
+     "//components/webapps/isolated_web_apps",
+     "//components/webapps/isolated_web_apps/test_support",
+     "//content/test:test_support",
++    "//device/gamepad",
++    "//device/gamepad:test_helpers",
+     "//net:test_support",
++    "//services/device/public/mojom",
+     "//testing/gmock",
+     "//testing/gtest",
++    "//ui/base:test_support",
+     "//ui/base/clipboard",
+     "//ui/base/clipboard:clipboard_test_support",
++    "//ui/base/idle",
+     "//ui/views",
+     "//ui/views:test_support",
+   ]
+diff --git a/chrome/browser/ui/ignis/DEPS b/chrome/browser/ui/ignis/DEPS
+new file mode 100644
+index 0000000000000000000000000000000000000000..07032eca23f3c772eb50ed92bbccc99be122aa09
+--- /dev/null
++++ b/chrome/browser/ui/ignis/DEPS
+@@ -0,0 +1,3 @@
++include_rules = [
++  "+device/gamepad",
++]
+diff --git a/chrome/browser/ui/ignis/awake_screen.cc b/chrome/browser/ui/ignis/awake_screen.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c692080dd50f25ba129f71d8dfa45920f69ab95b
+--- /dev/null
++++ b/chrome/browser/ui/ignis/awake_screen.cc
+@@ -0,0 +1,155 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/awake_screen.h"
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "content/public/browser/device_service.h"
++#include "device/gamepad/gamepad_service.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "services/device/public/mojom/wake_lock.mojom.h"
++#include "services/device/public/mojom/wake_lock_provider.mojom.h"
++
++namespace ignis {
++
++namespace {
++
++base::TimeDelta g_gone = AwakeScreen::kGone;
++
++AwakeScreen::Hold SystemHold() {
++  mojo::Remote<device::mojom::WakeLockProvider> provider;
++  content::GetDeviceService().BindWakeLockProvider(
++      provider.BindNewPipeAndPassReceiver());
++  mojo::Remote<device::mojom::WakeLock> lock;
++  // The text is what `powercfg /requests` and `pmset -g assertions` show.
++  provider->GetWakeLockWithoutContext(
++      device::mojom::WakeLockType::kPreventDisplaySleep,
++      device::mojom::WakeLockReason::kOther, "A game is being played",
++      lock.BindNewPipeAndPassReceiver());
++  return base::BindRepeating(
++      [](const mojo::Remote<device::mojom::WakeLock>& lock, bool hold) {
++        if (hold) {
++          lock->RequestWakeLock();
++        } else {
++          lock->CancelWakeLock();
++        }
++      },
++      std::move(lock));
++}
++
++// A press, a release, a finger, or a stick or trigger that went further than
++// its own noise. A stick that drifts, a throttle or a pedal that rests at its
++// end is not a use, and neither is something that lies on a button.
++bool IsUse(const device::Gamepad& before, const device::Gamepad& now) {
++  constexpr double kNoise = 0.2;
++  for (size_t i = 0; i < device::Gamepad::kButtonsLengthCap; ++i) {
++    if (before.buttons[i].pressed != now.buttons[i].pressed ||
++        std::abs(before.buttons[i].value - now.buttons[i].value) > kNoise) {
++      return true;
++    }
++  }
++  for (size_t i = 0; i < device::Gamepad::kAxesLengthCap; ++i) {
++    if (std::abs(before.axes[i] - now.axes[i]) > kNoise) {
++      return true;
++    }
++  }
++  return before.touch_events_length != now.touch_events_length;
++}
++
++}  // namespace
++
++AwakeScreen::AwakeScreen(BrowserWindowInterface* window)
++    : AwakeScreen(window, SystemHold()) {}
++
++AwakeScreen::AwakeScreen(BrowserWindowInterface* window, Hold hold)
++    : hold_(std::move(hold)) {
++  active_subscription_ = window->RegisterDidBecomeActive(
++      base::BindRepeating(&AwakeScreen::OnActive, base::Unretained(this)));
++  inactive_subscription_ = window->RegisterDidBecomeInactive(
++      base::BindRepeating(&AwakeScreen::OnInactive, base::Unretained(this)));
++  gamepad_subscription_ =
++      device::GamepadService::GetInstance()->AddRawInputCallback(
++          base::BindRepeating(&AwakeScreen::OnGamepad, base::Unretained(this)));
++  idle_observation_.Observe(ui::IdlePollingService::GetInstance());
++  if (window->IsActive()) {
++    OnActive(window);
++  }
++}
++
++AwakeScreen::~AwakeScreen() {
++  if (is_held_) {
++    hold_.Run(false);
++  }
++}
++
++// static
++base::AutoReset<base::TimeDelta> AwakeScreen::SetGoneForTesting(
++    base::TimeDelta gone) {
++  return base::AutoReset<base::TimeDelta>(&g_gone, gone);
++}
++
++void AwakeScreen::OnIdleStateChange(const ui::IdlePollingService::State&) {
++  Update();
++}
++
++void AwakeScreen::OnActive(BrowserWindowInterface*) {
++  is_active_ = true;
++  // Somebody brought it to the front, perhaps with a gamepad in a launcher,
++  // which the system does not count.
++  last_use_ = base::TimeTicks::Now();
++  Update();
++}
++
++void AwakeScreen::OnInactive(BrowserWindowInterface*) {
++  is_active_ = false;
++  last_use_behind_ = base::TimeTicks();
++  Update();
++}
++
++void AwakeScreen::OnGamepad(uint32_t index, const device::Gamepad& pad) {
++  if (index >= pads_.size() || (pads_[index] && !IsUse(*pads_[index], pad))) {
++    return;
++  }
++  pads_[index] = pad;
++  (is_active_ ? last_use_ : last_use_behind_) = base::TimeTicks::Now();
++  // While the screen is held the timer looks at the times when it runs out.
++  if (!is_held_) {
++    Update();
++  }
++}
++
++void AwakeScreen::Update() {
++  // Asked for here: the service tells nothing as long as its answer stays the
++  // same, and that of a person who never stops typing does.
++  const ui::IdlePollingService::State& state =
++      ui::IdlePollingService::GetInstance()->GetIdleState();
++  const base::TimeTicks now = base::TimeTicks::Now();
++  base::TimeTicks until;
++  if (state.locked) {
++    until = now;
++  } else if (is_active_) {
++    until = std::max(last_use_, now - state.idle_time) + g_gone;
++  } else if (!last_use_behind_.is_null()) {
++    until = last_use_behind_ + kBehind;
++  }
++  const bool hold = until > now;
++  if (hold) {
++    timer_.Start(FROM_HERE, until - now,
++                 base::BindOnce(&AwakeScreen::Update, base::Unretained(this)));
++  } else {
++    timer_.Stop();
++  }
++  if (hold != is_held_) {
++    is_held_ = hold;
++    hold_.Run(hold);
++  }
++}
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/awake_screen.h b/chrome/browser/ui/ignis/awake_screen.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2122ff1af85b550c107d6c238b15c34f48e7b021
+--- /dev/null
++++ b/chrome/browser/ui/ignis/awake_screen.h
+@@ -0,0 +1,87 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_IGNIS_AWAKE_SCREEN_H_
++#define CHROME_BROWSER_UI_IGNIS_AWAKE_SCREEN_H_
++
++#include <stdint.h>
++
++#include <array>
++#include <optional>
++
++#include "base/auto_reset.h"
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/scoped_observation.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "device/gamepad/public/cpp/gamepads.h"
++#include "ui/base/idle/idle_polling_service.h"
++
++class BrowserWindowInterface;
++
++namespace ignis {
++
++// Keeps the screen on while a person plays a stand-alone game, as native games
++// do. One for each window of the game. The system counts the mouse and the
++// keyboard only, so without this the screen goes dark in front of a person who
++// holds a gamepad or watches.
++//
++// The screen stays on
++// - while the window is the active one, until nothing was pressed or moved on
++//   any device for `kGone`: then the person has left a paused game;
++// - while another window is the active one, for `kBehind` after each use of a
++//   gamepad: a page that is in sight gets gamepad input there too, so the
++//   person may well be playing it.
++// Never while the session is locked. What the page asks for itself
++// (navigator.wakeLock, a playing video) does not come through here.
++class AwakeScreen : public ui::IdlePollingService::Observer {
++ public:
++  static constexpr base::TimeDelta kGone = base::Minutes(15);
++  static constexpr base::TimeDelta kBehind = base::Minutes(1);
++
++  // Told true when the screen is to stay on, false when it may sleep again.
++  using Hold = base::RepeatingCallback<void(bool)>;
++
++  explicit AwakeScreen(BrowserWindowInterface* window);
++  // With something else than the system's screen.
++  AwakeScreen(BrowserWindowInterface* window, Hold hold);
++  AwakeScreen(const AwakeScreen&) = delete;
++  AwakeScreen& operator=(const AwakeScreen&) = delete;
++  ~AwakeScreen() override;
++
++  static base::AutoReset<base::TimeDelta> SetGoneForTesting(
++      base::TimeDelta gone);
++
++ private:
++  // ui::IdlePollingService::Observer:
++  void OnIdleStateChange(const ui::IdlePollingService::State& state) override;
++
++  void OnActive(BrowserWindowInterface* window);
++  void OnInactive(BrowserWindowInterface* window);
++  void OnGamepad(uint32_t index, const device::Gamepad& pad);
++  void Update();
++
++  const Hold hold_;
++  bool is_active_ = false;
++  bool is_held_ = false;
++  // The window became the active one, or a gamepad was used in front of it.
++  base::TimeTicks last_use_;
++  // A gamepad was used since another window became the active one.
++  base::TimeTicks last_use_behind_;
++  // The gamepads when they were last used.
++  std::array<std::optional<device::Gamepad>, device::Gamepads::kItemsLengthCap>
++      pads_;
++  base::OneShotTimer timer_;
++  base::CallbackListSubscription active_subscription_;
++  base::CallbackListSubscription inactive_subscription_;
++  base::CallbackListSubscription gamepad_subscription_;
++  base::ScopedObservation<ui::IdlePollingService,
++                          ui::IdlePollingService::Observer>
++      idle_observation_{this};
++};
++
++}  // namespace ignis
++
++#endif  // CHROME_BROWSER_UI_IGNIS_AWAKE_SCREEN_H_
+diff --git a/chrome/browser/ui/ignis/awake_screen_unittest.cc b/chrome/browser/ui/ignis/awake_screen_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..203a86a8cc1bcd915b4bc0825768ab87ee8f64a0
+--- /dev/null
++++ b/chrome/browser/ui/ignis/awake_screen_unittest.cc
+@@ -0,0 +1,257 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/awake_screen.h"
++
++#include <memory>
++
++#include "base/functional/bind.h"
++#include "base/memory/raw_ref.h"
++#include "base/time/time.h"
++#include "chrome/browser/ui/browser_active_state_manager/browser_active_state_manager.h"
++#include "chrome/browser/ui/browser_window/test/mock_browser_window_interface.h"
++#include "content/public/test/browser_task_environment.h"
++#include "device/gamepad/gamepad_service.h"
++#include "device/gamepad/public/cpp/gamepad.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/idle/idle_polling_service.h"
++#include "ui/base/idle/idle_time_provider.h"
++#include "ui/base/test/idle_test_utils.h"
++
++namespace ignis {
++
++namespace {
++
++using ::testing::NiceMock;
++
++// A little more than the service needs to notice something.
++constexpr base::TimeDelta kPoll =
++    ui::IdlePollingService::kPollInterval + base::Seconds(1);
++
++// The mouse and the keyboard, as the system tells about them.
++struct Person {
++  base::TimeTicks last_input;
++  bool locked = false;
++};
++
++class Provider : public ui::IdleTimeProvider {
++ public:
++  explicit Provider(const Person& person) : person_(person) {}
++  base::TimeDelta CalculateIdleTime() override {
++    // Whole seconds, like the real one.
++    return (base::TimeTicks::Now() - person_->last_input)
++        .FloorToMultiple(base::Seconds(1));
++  }
++  bool CheckIdleStateIsLocked() override { return person_->locked; }
++
++ private:
++  const raw_ref<const Person> person_;
++};
++
++class IgnisAwakeScreenTest : public testing::Test {
++ protected:
++  IgnisAwakeScreenTest() {
++    ON_CALL(window_, IsActive).WillByDefault([this] {
++      return state_.IsActive();
++    });
++    ON_CALL(window_, RegisterDidBecomeActive).WillByDefault([this](auto call) {
++      return state_.RegisterDidBecomeActive(std::move(call));
++    });
++    ON_CALL(window_, RegisterDidBecomeInactive)
++        .WillByDefault([this](auto call) {
++          return state_.RegisterDidBecomeInactive(std::move(call));
++        });
++    person_.last_input = base::TimeTicks::Now();
++    MakeScreen();
++  }
++
++  void MakeScreen() {
++    screen_ = std::make_unique<AwakeScreen>(
++        &window_, base::BindRepeating(
++                      [](IgnisAwakeScreenTest* test, bool hold) {
++                        // Told only when it changes.
++                        EXPECT_NE(test->is_on_, hold);
++                        test->is_on_ = hold;
++                      },
++                      base::Unretained(this)));
++  }
++
++  void Wait(base::TimeDelta time) { environment_.FastForwardBy(time); }
++
++  void PressKey() { person_.last_input = base::TimeTicks::Now(); }
++
++  void Tell(const device::Gamepad& pad) {
++    device::GamepadService::GetInstance()->OnGamepadRawInputChanged(0, pad);
++  }
++
++  static device::Gamepad Pad() {
++    device::Gamepad pad;
++    pad.connected = true;
++    pad.buttons_length = 17;
++    pad.axes_length = 4;
++    return pad;
++  }
++
++  // Presses a button and lets go of it.
++  void PressPad() {
++    device::Gamepad pad = Pad();
++    pad.buttons[0].pressed = true;
++    pad.buttons[0].value = 1;
++    Tell(pad);
++    Tell(Pad());
++  }
++
++  content::BrowserTaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  Person person_;
++  ui::test::ScopedIdleProviderForTest provider_{
++      std::make_unique<Provider>(person_)};
++  NiceMock<MockBrowserWindowInterface> window_;
++  BrowserActiveStateManager state_{window_};
++  bool is_on_ = false;
++  std::unique_ptr<AwakeScreen> screen_;
++};
++
++TEST_F(IgnisAwakeScreenTest, OnlyInFrontAndUntilThePersonHasGone) {
++  EXPECT_FALSE(is_on_);
++  state_.DidBecomeActive();
++  EXPECT_TRUE(is_on_);
++  Wait(AwakeScreen::kGone - base::Seconds(1));
++  EXPECT_TRUE(is_on_);
++  Wait(base::Seconds(2));
++  EXPECT_FALSE(is_on_);
++  // The next key brings it back, before any screen goes dark (the shortest
++  // time that Windows offers is a minute).
++  Wait(base::Hours(1));
++  EXPECT_FALSE(is_on_);
++  PressKey();
++  Wait(kPoll);
++  EXPECT_TRUE(is_on_);
++}
++
++TEST_F(IgnisAwakeScreenTest, ThePersonWhoNeverStops) {
++  // The service tells nothing while its answer stays "0 seconds".
++  state_.DidBecomeActive();
++  for (base::TimeDelta t; t < 3 * AwakeScreen::kGone; t += base::Seconds(1)) {
++    Wait(base::Seconds(1));
++    PressKey();
++    ASSERT_TRUE(is_on_) << t;
++  }
++  Wait(AwakeScreen::kGone + kPoll);
++  EXPECT_FALSE(is_on_);
++}
++
++TEST_F(IgnisAwakeScreenTest, AGameStartedWithoutMouseOrKeyboard) {
++  // From a launcher that a gamepad drives: the system has seen nobody for long.
++  Wait(base::Hours(2));
++  state_.DidBecomeActive();
++  EXPECT_TRUE(is_on_);
++  Wait(AwakeScreen::kGone - base::Seconds(1));
++  EXPECT_TRUE(is_on_);
++}
++
++TEST_F(IgnisAwakeScreenTest, AGamepadAlone) {
++  state_.DidBecomeActive();
++  for (int i = 0; i < 6; ++i) {
++    Wait(AwakeScreen::kGone / 2);
++    ASSERT_TRUE(is_on_) << i;
++    PressPad();
++  }
++  Wait(AwakeScreen::kGone + base::Seconds(1));
++  EXPECT_FALSE(is_on_);
++  // At once, not at the next look.
++  PressPad();
++  EXPECT_TRUE(is_on_);
++}
++
++TEST_F(IgnisAwakeScreenTest, AGamepadThatNobodyHolds) {
++  state_.DidBecomeActive();
++  // A pedal at its end, a stick that trembles and drifts a little, and a book
++  // on a button: seen once, no use after that.
++  device::Gamepad pad = Pad();
++  pad.axes[2] = -1;
++  pad.buttons[3].pressed = true;
++  pad.buttons[3].value = 1;
++  Tell(pad);
++  for (base::TimeDelta t; t < AwakeScreen::kGone; t += base::Seconds(1)) {
++    pad.axes[0] = pad.axes[0] > 0 ? -0.09 : 0.09;
++    pad.axes[1] = 0.1 * (t / AwakeScreen::kGone);
++    Tell(pad);
++    ASSERT_TRUE(is_on_) << t;
++    Wait(base::Seconds(1));
++  }
++  Wait(base::Seconds(1));
++  Tell(pad);
++  EXPECT_FALSE(is_on_);
++  // Each way of using it counts.
++  pad.axes[1] = 0.6;
++  Tell(pad);
++  EXPECT_TRUE(is_on_);
++  Wait(AwakeScreen::kGone + base::Seconds(1));
++  EXPECT_FALSE(is_on_);
++  pad.buttons[7].value = 0.4;  // a trigger that is not "pressed" yet
++  Tell(pad);
++  EXPECT_TRUE(is_on_);
++  Wait(AwakeScreen::kGone + base::Seconds(1));
++  EXPECT_FALSE(is_on_);
++  pad.touch_events_length = 1;
++  Tell(pad);
++  EXPECT_TRUE(is_on_);
++}
++
++TEST_F(IgnisAwakeScreenTest, BehindAnotherWindow) {
++  state_.DidBecomeActive();
++  PressPad();
++  state_.DidBecomeInactive();
++  // At once, whatever was pressed before.
++  EXPECT_FALSE(is_on_);
++  PressKey();
++  Wait(kPoll);
++  EXPECT_FALSE(is_on_);
++  // The page is in sight and gets the gamepad: somebody plays.
++  PressPad();
++  EXPECT_TRUE(is_on_);
++  Wait(AwakeScreen::kBehind - base::Seconds(1));
++  EXPECT_TRUE(is_on_);
++  PressPad();
++  Wait(AwakeScreen::kBehind - base::Seconds(1));
++  EXPECT_TRUE(is_on_);
++  Wait(base::Seconds(2));
++  EXPECT_FALSE(is_on_);
++  state_.DidBecomeActive();
++  EXPECT_TRUE(is_on_);
++}
++
++TEST_F(IgnisAwakeScreenTest, NotWhileTheSessionIsLocked) {
++  state_.DidBecomeActive();
++  person_.locked = true;
++  Wait(kPoll);
++  EXPECT_FALSE(is_on_);
++  PressPad();
++  EXPECT_FALSE(is_on_);
++  state_.DidBecomeInactive();
++  PressPad();
++  EXPECT_FALSE(is_on_);
++  state_.DidBecomeActive();
++  EXPECT_FALSE(is_on_);
++  person_.locked = false;
++  PressKey();
++  Wait(kPoll);
++  EXPECT_TRUE(is_on_);
++}
++
++TEST_F(IgnisAwakeScreenTest, AWindowThatIsActiveAlreadyAndOneThatCloses) {
++  screen_.reset();
++  state_.DidBecomeActive();
++  EXPECT_FALSE(is_on_);
++  MakeScreen();
++  EXPECT_TRUE(is_on_);
++  screen_.reset();
++  EXPECT_FALSE(is_on_);
++}
++
++}  // namespace
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/ignis/standalone_window_browsertest.cc b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
+index 01f1df8afae63db5c0a5aaa83a1aca35d8c2de65..089b02becd515ed4335b608bc0bf7214eac93901 100644
+--- a/chrome/browser/ui/ignis/standalone_window_browsertest.cc
++++ b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
+@@ -10,15 +10,23 @@
+ #include <string>
+ 
+ #include "base/command_line.h"
+-#include "build/build_config.h"
++#include "base/location.h"
++#include "base/run_loop.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/test/run_until.h"
+ #include "base/test/scoped_command_line.h"
++#include "base/test/test_future.h"
++#include "base/time/time.h"
++#include "build/build_config.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/download/download_core_service.h"
+ #include "chrome/browser/download/download_core_service_factory.h"
+ #include "chrome/browser/ui/accelerator_table.h"
++#include "chrome/browser/ui/browser_active_state_manager/browser_active_state_manager.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/exclusive_access/exclusive_access_context.h"
++#include "chrome/browser/ui/ignis/awake_screen.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
+ #include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_frame_toolbar_view.h"
+@@ -31,15 +39,23 @@
+ #include "components/ignis/lockdown/browser_start.h"
+ #include "components/webapps/isolated_web_apps/key_distribution/ignis/trust_list.h"
+ #include "content/public/browser/context_menu_params.h"
++#include "content/public/browser/device_service.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_delegate.h"
+ #include "content/public/test/browser_test.h"
+ #include "content/public/test/browser_test_utils.h"
++#include "device/gamepad/gamepad_service.h"
++#include "device/gamepad/gamepad_test_helpers.h"
++#include "device/gamepad/public/cpp/gamepads.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "services/device/public/mojom/wake_lock_provider.mojom.h"
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "ui/base/accelerators/accelerator.h"
++#include "ui/base/idle/idle_time_provider.h"
+ #include "ui/base/models/menu_model.h"
++#include "ui/base/test/idle_test_utils.h"
+ #include "ui/events/event_constants.h"
+ #include "ui/events/keycodes/keyboard_codes.h"
+ 
+@@ -74,7 +90,7 @@ class IgnisStandaloneWindowBrowserTest
+   // Installs a game and opens its window, as a stand-alone program or as a game
+   // of the browser. The page counts the keys that reach it and takes none.
+   content::RenderFrameHost* OpenGame(bool standalone) {
+-    // Of what `ignis build` puts into a package, these tests need the two below.
++    // Of what `ignis build` puts into a package, these tests need these.
+     game_ =
+         web_app::IsolatedWebAppBuilder(
+             web_app::ManifestBuilder()
+@@ -82,8 +98,14 @@ class IgnisStandaloneWindowBrowserTest
+                 .AddPermissionsPolicy(
+                     network::mojom::PermissionsPolicyFeature::kFullscreen,
+                     /*self=*/true, /*origins=*/{})
++                .AddPermissionsPolicy(
++                    network::mojom::PermissionsPolicyFeature::kGamepad,
++                    /*self=*/true, /*origins=*/{})
+                 .AddPermissionsPolicy(
+                     network::mojom::PermissionsPolicyFeature::kKeyboardMap,
++                    /*self=*/true, /*origins=*/{})
++                .AddPermissionsPolicy(
++                    network::mojom::PermissionsPolicyFeature::kScreenWakeLock,
+                     /*self=*/true, /*origins=*/{}))
+             .BuildBundle();
+     const auto info =
+@@ -238,6 +260,114 @@ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
+   }
+ }
+ 
++// Nobody has touched the mouse or the keyboard for hours.
++class NoInput : public ui::IdleTimeProvider {
++ public:
++  base::TimeDelta CalculateIdleTime() override { return base::Hours(5); }
++  bool CheckIdleStateIsLocked() override { return false; }
++};
++
++class IgnisStandaloneScreenBrowserTest
++    : public IgnisStandaloneWindowBrowserTest {
++ protected:
++  // True once the browser holds the screen on, or no more, as `on` says. What a
++  // page asks for itself is not counted here.
++  static bool WaitForScreen(bool on) {
++    mojo::Remote<device::mojom::WakeLockProvider> provider;
++    content::GetDeviceService().BindWakeLockProvider(
++        provider.BindNewPipeAndPassReceiver());
++    return base::test::RunUntil([&] {
++      base::test::TestFuture<int32_t> count;
++      provider->GetActiveWakeLocksForTests(
++          device::mojom::WakeLockType::kPreventDisplaySleep,
++          count.GetCallback());
++      return (count.Get() > 0) == on;
++    });
++  }
++
++  static void Wait(base::TimeDelta time) {
++    base::RunLoop loop;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE, loop.QuitClosure(), time);
++    loop.Run();
++  }
++
++  ui::test::ScopedIdleProviderForTest idle_{std::make_unique<NoInput>()};
++};
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneScreenBrowserTest,
++                       TheScreenStaysOnInFront) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  auto* const state =
++      BrowserActiveStateManager::From(GetBrowserFromFrame(frame));
++  state->DidBecomeActive();
++  EXPECT_TRUE(WaitForScreen(true));
++  EXPECT_EQ("yes", content::EvalJs(frame,
++                                   "navigator.wakeLock.request('screen')"
++                                   ".then(l => { window.l = l; return 'yes'; },"
++                                   "      e => e.name)"));
++  state->DidBecomeInactive();
++  EXPECT_TRUE(WaitForScreen(false));
++  // What the page asked for itself stays, as in every browser.
++  EXPECT_EQ(false, content::EvalJs(frame, "l.released"));
++  state->DidBecomeActive();
++  EXPECT_TRUE(WaitForScreen(true));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneScreenBrowserTest,
++                       AnInstalledGameLeavesTheScreenToTheSystem) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/false);
++  BrowserActiveStateManager::From(GetBrowserFromFrame(frame))
++      ->DidBecomeActive();
++  Wait(base::Seconds(1));
++  EXPECT_TRUE(WaitForScreen(false));
++}
++
++// From the reader of the gamepads, through a page that asks for them, to the
++// screen.
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneScreenBrowserTest, AGamepadIsAPerson) {
++  const auto gone = AwakeScreen::SetGoneForTesting(base::Seconds(2));
++  device::Gamepads pads = {};
++  pads.items[0].connected = true;
++  pads.items[0].buttons_length = 1;
++  auto owned = std::make_unique<device::MockGamepadDataFetcher>(pads);
++  device::MockGamepadDataFetcher* const fetcher = owned.get();
++  device::GamepadService::SetInstance(nullptr);
++  new device::GamepadService(std::move(owned));
++
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  ASSERT_TRUE(content::ExecJs(frame,
++                              "window.presses = 0; let was = false;"
++                              "(function look() {"
++                              "  const p = navigator.getGamepads()[0];"
++                              "  const down = !!p && p.buttons[0].pressed;"
++                              "  if (down && !was) presses++;"
++                              "  was = down; requestAnimationFrame(look);"
++                              "})();"));
++  BrowserActiveStateManager::From(GetBrowserFromFrame(frame))
++      ->DidBecomeActive();
++  EXPECT_TRUE(WaitForScreen(true));
++  EXPECT_TRUE(WaitForScreen(false));
++  const auto press = [&] {
++    for (bool down : {true, false}) {
++      pads.items[0].buttons[0].pressed = down;
++      pads.items[0].buttons[0].value = down;
++      pads.items[0].timestamp += 1;
++      fetcher->SetTestData(pads);
++      Wait(base::Milliseconds(200));
++    }
++  };
++  press();
++  EXPECT_TRUE(WaitForScreen(true));
++  // Longer than the time after which the person would count as gone.
++  for (int i = 0; i < 8; ++i) {
++    press();
++    ASSERT_TRUE(WaitForScreen(true)) << i;
++  }
++  EXPECT_GE(content::EvalJs(frame, "presses").ExtractInt(), 8);
++  EXPECT_TRUE(WaitForScreen(false));
++}
++
+ // The way of a game that is installed in the browser does not change.
+ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
+                        AnInstalledGameKeepsItsWindow) {
+diff --git a/chrome/browser/ui/web_applications/BUILD.gn b/chrome/browser/ui/web_applications/BUILD.gn
+index 2db742c6db686e2b9e0cc80cf919ffc291bd9edd..4bab84c42514483c691af5bcdb8f8294cdd530d2 100644
+--- a/chrome/browser/ui/web_applications/BUILD.gn
++++ b/chrome/browser/ui/web_applications/BUILD.gn
+@@ -123,6 +123,7 @@ source_set("impl") {
+     "//chrome/browser/ui:unload_controller",
+     "//chrome/browser/ui/browser_window:create_browser_window",
+     "//chrome/browser/ui/ignis",
++    "//chrome/browser/ui/ignis:awake_screen",
+   ]
+ 
+   if (!is_android) {
+diff --git a/chrome/browser/ui/web_applications/web_app_browser_controller.cc b/chrome/browser/ui/web_applications/web_app_browser_controller.cc
+index 2f84c37948cc05eeb15dd2b5c5fbaa3019910181..3d2dd0ff5ab61565ada3cfffed1313b18b9e89f9 100644
+--- a/chrome/browser/ui/web_applications/web_app_browser_controller.cc
++++ b/chrome/browser/ui/web_applications/web_app_browser_controller.cc
+@@ -29,6 +29,7 @@
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/ignis/awake_screen.h"
+ #include "chrome/browser/ui/ignis/start_watch.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/unload_controller.h"
+@@ -820,6 +821,10 @@ void WebAppBrowserController::OnTabInserted(content::WebContents* contents) {
+                 updates.GetWeakPtr(), app_id()),
+             .updates_fail = updates.TakeFailureToTell(app_id())});
+   }
++  // Not in the constructor: the window cannot tell yet whether it is active.
++  if (ignis::IsStandaloneApp() && !awake_screen_) {
++    awake_screen_ = std::make_unique<ignis::AwakeScreen>(browser());
++  }
+ 
+   if (!did_notify_first_tab_) {
+     did_notify_first_tab_ = true;
+diff --git a/chrome/browser/ui/web_applications/web_app_browser_controller.h b/chrome/browser/ui/web_applications/web_app_browser_controller.h
+index dd5ede8ff5ecf7358fa5ff54be9c50114a0c5fa5..28aa93d23d498457564a1f9882836ecce4fd1091 100644
+--- a/chrome/browser/ui/web_applications/web_app_browser_controller.h
++++ b/chrome/browser/ui/web_applications/web_app_browser_controller.h
+@@ -45,6 +45,10 @@ namespace content_relationship_verification {
+ class DigitalAssetLinksHandler;
+ }
+ 
++namespace ignis {
++class AwakeScreen;
++}
++
+ namespace base {
+ class TimeTicks;
+ }  // namespace base
+@@ -231,6 +235,9 @@ class WebAppBrowserController : public AppBrowserController,
+   // Initialized from the app-level default when the window is created.
+   bool per_window_wco_enabled_ = false;
+ 
++  // Only for a stand-alone game.
++  std::unique_ptr<ignis::AwakeScreen> awake_screen_;
++
+ #if BUILDFLAG(IS_CHROMEOS)
+   // The result of digital asset link verification of the web app.
+   // Only used for web-only TWAs installed through the Play Store.
+diff --git a/device/gamepad/gamepad_service.cc b/device/gamepad/gamepad_service.cc
+index 69cdd1ae78aa1b2367a894741127910eb454943f..43ebcd788240630687be302f018f4db0f0462168 100644
+--- a/device/gamepad/gamepad_service.cc
++++ b/device/gamepad/gamepad_service.cc
+@@ -261,6 +261,13 @@ void GamepadService::OnGamepadRawInputChanged(uint32_t index,
+       consumer.consumer->OnGamepadRawInputChanged(index, pad);
+     }
+   }
++  raw_input_callbacks_.Notify(index, pad);
++}
++
++base::CallbackListSubscription GamepadService::AddRawInputCallback(
++    RawInputCallbackList::CallbackType callback) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  return raw_input_callbacks_.Add(std::move(callback));
+ }
+ 
+ void GamepadService::PlayVibrationEffectOnce(
+diff --git a/device/gamepad/gamepad_service.h b/device/gamepad/gamepad_service.h
+index f12caabe429b95628f4d1c9dd3764372825ec0ed..031e995c515991b8c20342d710e0abe17c78fafc 100644
+--- a/device/gamepad/gamepad_service.h
++++ b/device/gamepad/gamepad_service.h
+@@ -12,6 +12,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/callback_list.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
+@@ -84,6 +85,13 @@ class DEVICE_GAMEPAD_EXPORT GamepadService : public GamepadChangeClient {
+   // while a consumer is active.
+   void RegisterForUserGesture(base::OnceClosure closure);
+ 
++  // `callback` runs on every change of a gamepad's input. Only while some page
++  // gets gamepad input: a gamepad that no page reads is not read here either.
++  using RawInputCallbackList =
++      base::RepeatingCallbackList<void(uint32_t index, const Gamepad& pad)>;
++  base::CallbackListSubscription AddRawInputCallback(
++      RawInputCallbackList::CallbackType callback);
++
+   // Returns a duplicate of the shared memory region of the gamepad data.
+   base::ReadOnlySharedMemoryRegion DuplicateSharedMemoryRegion();
+ 
+@@ -223,6 +231,8 @@ class DEVICE_GAMEPAD_EXPORT GamepadService : public GamepadChangeClient {
+   int num_active_consumers_ = 0;
+ 
+   bool gesture_callback_pending_ = false;
++
++  RawInputCallbackList raw_input_callbacks_;
+ };
+ 
+ }  // namespace device

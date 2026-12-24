@@ -6,6 +6,7 @@ use crate::fetch::{self, Fetched};
 use crate::importmap::{self, ImportMap, resolve_url};
 use crate::{At, Error, Result, loaders, web};
 use regex::Regex;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, Read};
@@ -150,7 +151,8 @@ pub fn fit(source: &Path, to: &Path) -> Result<(Kind, Vec<String>)> {
 fn fit_with(source: &Path, to: &Path, fetched: &mut Fetched) -> Result<(Kind, Vec<String>)> {
     let kind = kind_of(source);
     let mut names = vec![];
-    for f in &sources(source)? {
+    let (files, left_out) = sources(source)?;
+    for f in &files {
         let target = to.join(&f.name);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).at(parent)?;
@@ -158,7 +160,8 @@ fn fit_with(source: &Path, to: &Path, fetched: &mut Fetched) -> Result<(Kind, Ve
         fs::copy(&f.path, &target).at(&f.path)?;
         names.push(f.name.clone());
     }
-    let mut copy = Copy { root: to, names, changes: vec![] };
+    let changes = left_out.iter().map(|f| format!("left out: {f}")).collect();
+    let mut copy = Copy { root: to, names, changes };
     match kind {
         Kind::Unity => unity(&mut copy)?,
         Kind::Godot => godot(&mut copy)?,
@@ -474,16 +477,26 @@ fn has_import_map(folder: &Path) -> bool {
 }
 
 /// The files that go into the game. A folder that runs as it is through an import map may hold `node_modules`: then only the packages
-/// that the map or the game's own files name go in, and no dot files.
-fn sources(source: &Path) -> Result<Vec<web::WebFile>> {
+/// that the map or the game's own files name go in, and of the names that begin with a dot only `.well-known`. Second: what was left
+/// out of the game's own files.
+fn sources(source: &Path) -> Result<(Vec<web::WebFile>, Vec<String>)> {
     if !source.join("node_modules").is_dir() || !has_import_map(source) {
-        return Ok(web::read(source)?.files);
+        let all = web::read(source)?;
+        return Ok((all.files, all.skipped));
     }
+    let dotted = RefCell::new(vec![]);
     let own = |path: &str| {
-        !path.split('/').any(|part| part.starts_with('.'))
-            && !matches!(path, "node_modules" | "package.json" | "package-lock.json")
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name.starts_with('.') && name != ".well-known" {
+            dotted.borrow_mut().push(path.to_string());
+            return false;
+        }
+        !matches!(path, "node_modules" | "package.json" | "package-lock.json")
     };
-    let mut files = web::read_where(source, &own)?.files;
+    let read = web::read_where(source, &own)?;
+    let mut files = read.files;
+    let mut left_out = [read.skipped, dotted.take()].concat();
+    left_out.sort();
     let named = re(r"node_modules/((?:@[\w.-]+/)?[\w.-]+)/");
     let mut packages = BTreeSet::new();
     for f in files.iter().filter(|f| [".html", ".js", ".mjs", ".json"].iter().any(|e| f.name.ends_with(e))) {
@@ -505,7 +518,7 @@ fn sources(source: &Path) -> Result<Vec<web::WebFile>> {
             files.push(f);
         }
     }
-    Ok(files)
+    Ok((files, left_out))
 }
 
 /// The path or address that each script of the game names, rewritten from the page's import map.

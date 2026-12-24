@@ -121,8 +121,8 @@ What `ignis new my-game` writes:
 | `version` | a whole number; the computer compares only this |
 | `icon` | a square PNG, 256, 512 or 1024 pixels |
 | `runtime` | the version of Ignis your program carries |
-| `window` | `width`, `height`; also `mode` (`windowed` or `fullscreen`) and `resizable` |
-| `graphics` | `game` gives ray query and the upscaler (`GRAPHICS.md`); `standard` does not |
+| `window` | `width`, `height`. Read but without effect so far: `mode` (`fullscreen`) and `resizable` (`false`). The game opens in a window that can be resized; F11 or the page itself (`requestFullscreen()` after a click) makes it full screen |
+| `graphics` | `game`: the game has ray query and the upscaler (`GRAPHICS.md`). `standard` is meant to leave them out, but has no effect so far |
 | `update` | optional: where your newest `update.json` lies, like `"https://dl.example.com/my-game/update.json"` (see Versions) |
 | `servers` | the only addresses your game may reach, like `"https://api.example.com"` |
 | `guard` | `signed`: your files are protected against changes, not against reading |
@@ -206,7 +206,8 @@ names the lines that break them.
   on a picture or a sound), or, for a picture or a sound that you only show or play, with
   `Cross-Origin-Resource-Policy: cross-origin`. What comes from a server is not checked by the seal.
 - Use camera, microphone, location or notifications. Shared memory, game pads, full screen, sound without a
-  click, keyboard layout, wake lock and writing to the clipboard work.
+  click, keyboard layout, wake lock and writing to the clipboard work. A program of its own also keeps the screen on by
+  itself while somebody plays, until nothing was pressed or moved for 15 minutes.
 - Show developer tools, extensions or an address bar. Log what you need for a bug report onto the screen.
 - Hold more than about 8,000 files. A file is read whole each time it is asked for, so cut large data into parts:
   the tool warns above 64 MB and refuses above 2 GB.

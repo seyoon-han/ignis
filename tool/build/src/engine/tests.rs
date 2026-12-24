@@ -235,3 +235,32 @@ fn scripts_from_another_server_are_taken_as_recorded() {
     let (_, changes) = project.fitted.unwrap();
     assert!(changes.iter().any(|c| c.starts_with("took 3 scripts")), "{changes:?}");
 }
+
+#[test]
+fn a_folder_with_an_import_map_says_which_of_its_files_stay_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = dir.path().join("web");
+    let page = "<!DOCTYPE html><html><head><script type=\"importmap\">{\"imports\": {\"lib\": \"./node_modules/lib/index.js\"}}</script>\
+                <script type=\"module\" src=\"game.js\"></script></head><body></body></html>";
+    put(&web, "index.html", page.as_bytes());
+    put(&web, "game.js", b"import { one } from 'lib'; console.log(one);");
+    put(&web, "package.json", b"{}");
+    put(&web, "node_modules/lib/index.js", b"export const one = 1;");
+    put(&web, "node_modules/lib/.npmignore", b"x");
+    put(&web, "node_modules/other/index.js", b"export const two = 2;");
+    put(&web, ".well-known/security.txt", b"Contact: mailto:a@example.com");
+    put(&web, ".env", b"SECRET=1");
+    put(&web, ".git/config", b"[core]");
+    put(&web, "levels/.draft.json", b"{}");
+    put(&web, "levels/Thumbs.db", b"x");
+
+    let to = dir.path().join("to");
+    let (_, changes) = fit(&web, &to).unwrap();
+    let out: Vec<_> = changes.iter().filter_map(|c| c.strip_prefix("left out: ")).collect();
+    assert_eq!(out, [".env", ".git", "levels/.draft.json", "levels/Thumbs.db"]);
+    assert_eq!(read(&to, ".well-known/security.txt"), "Contact: mailto:a@example.com");
+    assert_eq!(read(&to, "node_modules/lib/index.js"), "export const one = 1;");
+    for gone in [".env", ".git", "levels/.draft.json", "node_modules/other", "node_modules/lib/.npmignore", "package.json"] {
+        assert!(!to.join(gone).exists(), "{gone}");
+    }
+}

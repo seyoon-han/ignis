@@ -96,7 +96,7 @@ ignis build my-game
 
 This makes two things: a program that carries the runtime, and one small file for players who already have Ignis. Tested on x64 Windows (Windows Server, the graphics also on Windows 11) and on Apple silicon with macOS 27.
 
-One folder, two ways: the rally game at the top of this page is a [web page](https://rallybenchbymatthewabides.xyz) for everybody with a browser, and from the same files a Windows program with its own window, icon and place in the taskbar. [The steps](examples/rallybench/).
+One folder, two ways: the rally game at the top of this page is a [web page](https://rallybenchbymatthewabides.xyz) for everybody with a browser, and from the same files a Windows program with its own window, icon and place in the taskbar. [The steps](examples/rallybench/). While somebody plays such a program, the screen stays on, also when only a gamepad is used.
 
 **What sealed means.** The game's files are signed with a key that only you hold. The launcher checks the runtime at the start. The runtime checks each part of the game before its first use and ends the game if a part was changed. There is no address bar, no developer tools and no extensions. On each system we tried 25 start options, environment values and policies that work on an ordinary app window; none has an effect on a sealed game. The game reaches only the servers you list (WebRTC is not limited by that list).
 
@@ -186,7 +186,7 @@ Hardware ray queries and the upscalers exist only in the runtime, and only for g
 | Ray queries for your own WGSL shaders | Runtime, Windows and macOS | Works today |
 | DLSS super resolution and ray reconstruction (SDK 310.9.16) | Runtime, NVIDIA RTX on Windows | Works today |
 | MetalFX upscaler (from macOS 14.4) and denoiser (from macOS 26); tested on macOS 27 | Runtime, Apple silicon | Works today |
-| FSR 3.1.6 | Runtime, other cards on Windows | In progress: runs, but never tried on an AMD or Intel card |
+| FSR 3.1.6 | Runtime, other cards on Windows | In progress: runs, but never tried on an AMD or Intel card, and needs the Visual C++ runtime on the PC |
 | Path traced light, in compute shaders or with the card's ray tracing hardware | WebGPU; hardware in the runtime | Works today |
 | Distance field light, for cards that cannot trace enough rays | WebGPU | Works today |
 | Raster with sun and lamp shadows and a grid of light probes | WebGPU | Works today |
@@ -206,6 +206,29 @@ Cards we have tested: RTX 5090, L40S, Apple M5 Max and M2 Max. DLSS 5: an experi
 The kit draws characters from glTF files: skinned meshes with a skeleton, blend shapes for the face, animation clips and textures. It keeps the four strongest bones of each point and refuses a mesh with more than 512 blend shapes.
 
 **MetaHuman.** Exported as glTF by Unreal Engine or Blender, a MetaHuman consists of these same parts, so the kit should draw it. We have not tried such an export yet. The strand hair, the logic of the face rig and the layered skin and eye materials do not come along. Want to be the first? It is [task 9](CONTRIBUTING.md#first-tasks). MetaHuman is a product of Epic Games; this project has no connection with them.
+
+## Is a game faster or slower in Ignis?
+
+On a strong PC with an RTX 5090, a game runs about as fast in Ignis as in Chrome and Edge, and Edge starts most smoothly. On a computer with 8 processor threads, a game stutters much less in Ignis while it loads. That computer was one rented server with an L40S, not a usual gaming PC. We have not measured an ordinary PC with 8 threads.
+
+| Computer | What | Ignis | Chrome 159 | Edge 159 | Result for Ignis |
+|---|---|---|---|---|---|
+| RTX 5090 | Rally game, 3840×2160: frames per second | 169 (168-170) | 167 (166-167) | 167 (166-167) | 1 % higher than Chrome and Edge ² |
+| RTX 5090 | Rally game, 2560×1440: frames per second | 282 (270-282) | 270 (266-280) | 270 (268-280) | the same |
+| RTX 5090 | Rally game, 3840×2160: from opening the page to the first frame, s | 7.14 (7.04-7.20) | 6.98 (6.81-7.10) | 7.43 (7.42-7.54) | the same as Chrome, 4 % earlier than Edge |
+| RTX 5090 | Rally game, 2560×1440: time lost to stutter, ms | 502 (442-565) | 605 (588-662) | 384 (367-408) | 17 % less than Chrome, 31 % more than Edge |
+| RTX 5090 | Rally game, 3840×2160: slowest 1 % of the frames, ms | 17.1 (15.1-20.3) | 16.9 (16.0-21.9) | 13.0 (12.0-14.4) | the same as Chrome, 32 % longer than Edge |
+| L40S | Rally game, 3840×2160: frames per second | 112 (110-114) | 102 (101-102) | 102 (100-102) | 10 % higher than Chrome, 11 % higher than Edge ¹ |
+| L40S | Rally game, 2560×1440: frames per second while Ignis is still compiling | 155 (153-158) | 178 (177-183) | 173 (173-184) | 13 % lower than Chrome, 10 % lower than Edge |
+| L40S | Rally game, 3840×2160: time lost to stutter, ms | 274 (249-299) | 1687 (919-1784) | 1788 (1002-2164) | 6.2 times less than Chrome, 6.5 times less than Edge |
+
+<sub>¹ The file name makes this difference, not our work: named `chrome.exe`, Ignis makes 101 frames per second here, as many as Chrome, and Chrome named `ignis.exe` makes 110. ² We have not tested whether the file name makes this difference, too.</sub>
+
+- **Why it stutters less on the server:** Ignis compiles shaders at a lower priority than the game's own work, on at most six threads. With 8 threads this takes longer, and until it is done Ignis makes fewer frames per second at 2560×1440.
+- **First frame:** on the PC it comes 0.16 s later than in Chrome (median). The ranges overlap, and we do not know the reason yet.
+- **How we measured:** the game is [RallyBench: Trollvei 84](https://github.com/matthewthedude/rallybench) by Matthew Abides, its files unchanged. A script starts the next frame as soon as the last one is done, so a frame here is not a frame on the screen. Every run is a first start with empty browser caches; we have not measured a second start. After seeing part of the numbers we changed the stutter rows to count the whole run.
+- Median (lowest-highest) of 5 runs on the PC and 3 on the server, Ignis twice as many, on 24 December 2026. "The same" means that the ranges overlap. Chrome 159.0.8154.113, Edge 159.0.4402.72 on the PC and 159.0.4402.78 on the server, an Ignis preview on Chromium 159.0.8154.113.
+- This is a page in the browser, one game, two computers. It says nothing about AMD or Intel cards, or macOS. All rows, the conditions and what we gave up: [docs/SPEED.md](docs/SPEED.md).
 
 ## What is missing, and what comes next
 
@@ -246,7 +269,7 @@ Found a security hole? Please [report it in private](SECURITY.md).
 | [`mcp/`](mcp/README.md) | The server for agents: Rust |
 | [`browser/`](browser/README.md) | The runtime: [patches](docs/PATCHES.md) for Chromium 159 and the build script |
 | [`examples/`](examples/README.md), [`tests/`](tests/README.md) | The rally game by Matthew Abides, small examples of ours; pages that test the runtime |
-| [`docs/`](docs/START.md) | [First hour](docs/START.md), [graphics](docs/GRAPHICS.md), [packaging](docs/PACKAGING.md), [patches](docs/PATCHES.md) |
+| [`docs/`](docs/START.md) | [First hour](docs/START.md), [graphics](docs/GRAPHICS.md), [packaging](docs/PACKAGING.md), [patches](docs/PATCHES.md), [speed](docs/SPEED.md) |
 
 ## Licence
 

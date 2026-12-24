@@ -602,7 +602,7 @@ index 0000000000000000000000000000000000000000..862142d81c3a2e1b7980d1f9719f33b8
 +#endif  // COMPONENTS_IGNIS_LOCKDOWN_FINISHED_GAME_H_
 diff --git a/components/ignis/lockdown/finished_game_unittest.cc b/components/ignis/lockdown/finished_game_unittest.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..b6af3be0000deed017540b13610c5a3e43c41f80
+index 0000000000000000000000000000000000000000..96222c7fbd2a469140c9f1fa42132738681aa403
 --- /dev/null
 +++ b/components/ignis/lockdown/finished_game_unittest.cc
 @@ -0,0 +1,120 @@
@@ -715,7 +715,7 @@ index 0000000000000000000000000000000000000000..b6af3be0000deed017540b13610c5a3e
 +
 +#endif  // BUILDFLAG(IS_WIN)
 +
-+TEST_F(IgnisFinishedGameTest, AWindowIsCalledByTheGamesName) {
++TEST(IgnisFinishedGameNameTest, AWindowIsCalledByTheGamesName) {
 +  FinishedGame game;
 +  game.name = u"First Light";
 +  EXPECT_EQ(GameWindowTitle(&game, "Installed"), u"First Light");
