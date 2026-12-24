@@ -76,13 +76,15 @@ pub fn launcher_source(g: &Game, publisher: &str) -> Vec<(&'static str, String)>
     let identity = serde_json::json!({ "id": g.id, "publisher": publisher });
     let workspace = "[workspace]\nresolver = \"2\"\nmembers = [\"launcher\", \"record\", \"pack\"]\n\n[profile.release]\n\
                      lto = \"thin\"\ncodegen-units = 1\nstrip = true\npanic = \"abort\"\n";
+    // The stand-ins at its end are for the tests of this folder.
+    let launcher = include_str!("../../launcher/Cargo.toml").split("\n# Stand-ins").next().expect("a first part");
     let mut files = vec![
         ("Cargo.toml", workspace.to_string()),
         ("Cargo.lock", include_str!("../launcher.lock").to_string()),
         // Also for a build by hand from this folder: the program must not need vcruntime140.dll.
         (".cargo/config.toml", "[target.'cfg(windows)']\nrustflags = [\"-Ctarget-feature=+crt-static\"]\n".to_string()),
         ("launcher/identity.json", format!("{identity}\n")),
-        ("launcher/Cargo.toml", include_str!("../../launcher/Cargo.toml").to_string()),
+        ("launcher/Cargo.toml", launcher.to_string()),
         ("record/Cargo.toml", include_str!("../../record/Cargo.toml").to_string()),
         ("pack/Cargo.toml", include_str!("../../pack/Cargo.toml").to_string()),
         ("launcher.rc", windows_resources(g)),
@@ -91,11 +93,19 @@ pub fn launcher_source(g: &Game, publisher: &str) -> Vec<(&'static str, String)>
         ($($to:literal <- $from:literal),+ $(,)?) => { $(files.push(($to, include_str!($from).to_string()));)+ };
     }
     source! {
+        "launcher/build.rs" <- "../../launcher/build.rs",
         "launcher/src/main.rs" <- "../../launcher/src/main.rs",
         "launcher/src/lib.rs" <- "../../launcher/src/lib.rs",
         "launcher/src/app_switches.rs" <- "../../launcher/src/app_switches.rs",
         "launcher/src/dialog.rs" <- "../../launcher/src/dialog.rs",
         "launcher/src/rights.rs" <- "../../launcher/src/rights.rs",
+        "launcher/src/shop.rs" <- "../../launcher/src/shop.rs",
+        "launcher/src/shop/epic.rs" <- "../../launcher/src/shop/epic.rs",
+        "launcher/src/shop/child.rs" <- "../../launcher/src/shop/child.rs",
+        "launcher/src/shop/library.rs" <- "../../launcher/src/shop/library.rs",
+        "launcher/src/shop/link.rs" <- "../../launcher/src/shop/link.rs",
+        "launcher/src/shop/steam.rs" <- "../../launcher/src/shop/steam.rs",
+        "launcher/src/shop/words.rs" <- "../../launcher/src/shop/words.rs",
         "launcher/src/system.rs" <- "../../launcher/src/system.rs",
         "record/src/lib.rs" <- "../../record/src/lib.rs",
         "record/src/bundle.rs" <- "../../record/src/bundle.rs",
@@ -131,9 +141,11 @@ Before upload
 2. macOS only: sign the runtime with your own Developer ID first and put the signed runtime into the
    runtime slot. Signing changes the files, and the launcher checks every one of them.
    `ignis build` writes the game's name and icon into its copy of the runtime; give it the same identity
-   with --sign-macos IDENTITY, so that it can sign the runtime's app again.
+   with --sign-macos IDENTITY, so that it can sign the runtime's app again. It signs the shop's library
+   (--shop-library-macos) with it as well: macOS loads none that another team signed.
 3. Run `ignis build` again with --launcher-windows FILE and --launcher-macos FILE.
 4. Sign the launcher (Windows) and the finished .app from the outside, without --deep (macOS).
    macOS: then notarize and staple.
 5. Steam: remove \"Preview\" from steam/app_build.vdf when its output looks right.
+   Epic: epic/upload-<system> shows the builds that are there; with the word \"upload\" behind it, it uploads.
 ";

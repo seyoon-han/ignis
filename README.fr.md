@@ -81,7 +81,7 @@ Le serveur est arrêté tant que vous ne le lancez pas. Chaque agent a son propr
 | Pas de ray tracing matériel, pas d'upscaler | Ajoute les deux à WebGPU : des ray queries dans vos shaders, et DLSS ou MetalFX derrière un seul appel | ✅ Fonctionne aujourd'hui, [testé sur peu de cartes](#graphismes) |
 | Un écran vide pendant la compilation des shaders | Le kit démarre avec un éclairage plus simple et bascule une seule fois, quand le reste est prêt | ✅ Fonctionne aujourd'hui |
 | Aucun chemin vers une boutique | Écrit le dossier et les scripts pour un envoi sur Steam ou Epic | 🚧 En cours : [jamais essayé avec un vrai compte](#boutiques) |
-| Pas de connexion, de succès ni d'amis de la boutique | Un seul petit ensemble d'appels en JavaScript pour les deux boutiques : connexion, succès, invitation d'amis dans un salon | 🚧 En cours : [testé avec des substituts, pas dans la préversion](#boutiques) |
+| Pas de connexion, de succès ni d'amis de la boutique | Un seul petit ensemble d'appels en JavaScript pour les deux boutiques : connexion, succès, invitation d'amis dans un salon | 🚧 En cours : [testé avec des substituts, pas encore avec les vraies boutiques](#boutiques) |
 | Le multijoueur par WebSocket : un paquet perdu retarde tout le reste | Des salons pour jeux web, chiffrés, par UDP. C'est votre serveur de jeu qui décide de ce qui est vrai. | 🔒 [Fonctionne dans nos builds](#le-multijoueur-et-le-module-de-sécurité), privé |
 | Pas d'anti-triche | Un module de sécurité optionnel : vérifie le jeu avant et pendant son exécution, et répond à votre serveur de jeu | 🔒 [Fonctionne dans nos builds sous Windows](#le-multijoueur-et-le-module-de-sécurité), privé |
 
@@ -154,7 +154,7 @@ Ces douze exports sont passés par `ignis build`. Pour les variantes Gzip, Brotl
 
 `ignis build my-game --channel steam` écrit le dossier d'envoi, `app_build.vdf` et les scripts de depot, réglés pour qu'une première exécution n'envoie rien. Nous ne l'avons pas essayé avec un vrai compte Steam. Si vous y avez une application et voulez bien l'essayer avec nous, [dites-le-nous](CONTRIBUTING.md#game-developers). Pour les autres boutiques, vous avez un dossier ordinaire sous Windows et un `.app` sous macOS.
 
-**Steam et Epic, en cours et pas dans cette préversion.** Votre jeu s'adresse à un seul module pour la boutique : qui joue (un ticket que votre serveur vérifie), les succès, la langue et l'invitation d'amis dans un salon. Les mêmes lignes de code marchent dans les deux boutiques, et sur un site web le module dit simplement qu'il n'y a pas de boutique. La bibliothèque de la boutique tourne dans un petit processus à part ; si elle plante, le jeu ne s'arrête pas. Tout cela a réussi nos tests sous Windows et macOS avec des substituts que nous avons écrits à la place des bibliothèques des boutiques. Aucune vraie boutique ne l'a encore vu. L'overlay n'est pas dessiné par-dessus le jeu.
+**Steam et Epic, en cours.** Votre jeu s'adresse à un seul module pour la boutique : qui joue (un ticket que votre serveur vérifie), les succès, la langue et l'invitation d'amis dans un salon. Les mêmes lignes de code marchent dans les deux boutiques, et sur un site web le module dit simplement qu'il n'y a pas de boutique. La bibliothèque de la boutique tourne dans un petit processus à part ; si elle plante, le jeu ne s'arrête pas. Tout cela a réussi nos tests sous Windows et macOS avec des substituts que nous avons écrits à la place des bibliothèques des boutiques. Aucune vraie boutique ne l'a encore vu. L'overlay n'est pas dessiné par-dessus le jeu. Ce que demande une boutique, les appels et l'envoi : [docs/STORES.md](docs/STORES.md) (en anglais).
 
 ## Le multijoueur et le module de sécurité
 
@@ -203,7 +203,7 @@ Les ray queries matérielles et les upscalers n'existent que dans le runtime, et
 | Ray queries pour vos propres shaders WGSL | Runtime, Windows et macOS | ✅ Fonctionne aujourd'hui |
 | DLSS super resolution et ray reconstruction (SDK 310.9.16) | Runtime, NVIDIA RTX sous Windows | ✅ Fonctionne aujourd'hui |
 | Upscaler MetalFX (à partir de macOS 14.4) et débruiteur MetalFX (à partir de macOS 26) ; testés sous macOS 27 | Runtime, Apple silicon | ✅ Fonctionne aujourd'hui |
-| FSR 3.1.6 | Runtime, autres cartes sous Windows | 🚧 En cours : tourne, mais jamais essayé sur une carte AMD ou Intel, et demande le runtime Visual C++ sur le PC |
+| FSR 3.1.6 | Runtime, autres cartes sous Windows | 🚧 En cours : tourne sans rien installer d'autre, mais jamais essayé sur une carte AMD ou Intel |
 | Éclairage en path tracing, dans des compute shaders ou avec le matériel de ray tracing de la carte | WebGPU ; matériel dans le runtime | ✅ Fonctionne aujourd'hui |
 | Éclairage par champs de distance, pour les cartes qui ne peuvent pas tracer assez de rayons | WebGPU | ✅ Fonctionne aujourd'hui |
 | Rastérisation avec ombres du soleil et des lampes et une grille de light probes | WebGPU | ✅ Fonctionne aujourd'hui |
@@ -249,7 +249,7 @@ Sur un PC puissant avec une RTX 5090, un jeu tourne à peu près aussi vite dans
 
 </details>
 
-<sub>¹ C'est le nom du fichier qui fait cette différence, pas notre travail : nommé `chrome.exe`, Ignis fait ici 101 images par seconde, autant que Chrome, et Chrome nommé `ignis.exe` en fait 110. ² Nous n'avons pas testé si le nom du fichier fait aussi cette différence.</sub>
+<sub>¹ C'est le nom du fichier qui fait cette différence, pas notre travail : dans une nouvelle mesure avec les noms échangés, Ignis nommé `chrome.exe` a fait 101 images par seconde, autant que Chrome dans le même test, et Chrome nommé `ignis.exe` en a fait 110. ² Nous n'avons pas testé si le nom du fichier fait aussi cette différence.</sub>
 
 - **Pourquoi il saccade moins sur le serveur :** Ignis compile les shaders avec une priorité plus basse que le travail du jeu lui-même, sur six threads au plus. Avec 8 threads, cela prend plus de temps, et tant que ce n'est pas fini, Ignis fait moins d'images par seconde en 2560×1440.
 - **Première image :** sur le PC, elle arrive 0.16 s plus tard que dans Chrome (médiane). Les plages se chevauchent, et nous n'en connaissons pas encore la raison.
@@ -296,7 +296,7 @@ Vous avez trouvé une faille de sécurité ? Merci de [la signaler en privé](S
 | [`mcp/`](mcp/README.md) | Le serveur pour les agents : Rust |
 | [`browser/`](browser/README.md) | Le runtime : les [patchs](docs/PATCHES.md) pour Chromium 159 et le script de build |
 | [`examples/`](examples/README.md), [`tests/`](tests/README.md) | Le jeu de rallye de Matthew Abides, de petits exemples de notre part ; des pages qui testent le runtime |
-| [`docs/`](docs/START.md) | [Première heure](docs/START.md), [graphismes](docs/GRAPHICS.md), [empaquetage](docs/PACKAGING.md), [patchs](docs/PATCHES.md), [vitesse](docs/SPEED.md) |
+| [`docs/`](docs/START.md) | [Première heure](docs/START.md), [graphismes](docs/GRAPHICS.md), [empaquetage](docs/PACKAGING.md), [boutiques](docs/STORES.md), [patchs](docs/PATCHES.md), [vitesse](docs/SPEED.md) |
 
 ## Licence
 

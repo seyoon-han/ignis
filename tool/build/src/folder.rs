@@ -20,6 +20,7 @@ pub struct Given {
     pub target: Option<Platform>,
     pub channel: Option<Channel>,
     pub launcher: Option<PathBuf>,
+    pub shop_library: Option<PathBuf>,
     pub fetch: bool,
     /// The `ignis.game.json` of a web export, where it is not the one in `<folder>-ignis/`.
     pub game: Option<PathBuf>,
@@ -108,6 +109,7 @@ pub fn prepare(folder: &Path, given: Given) -> Result<Ready> {
         accept_vulnerable: None,
         allowed_findings: vec![],
         launchers: BTreeMap::new(),
+        shop_libraries: given.shop_library.iter().map(|f| (platform, f.clone())).collect(),
         sign_macos: given.sign_macos.clone(),
     };
     let (launcher, key_is_new) = match given.launcher {
@@ -346,6 +348,7 @@ fn compile_launcher(dir: &Path, options: &Options, platform: Platform) -> Result
         accept_vulnerable: None,
         allowed_findings: vec![],
         launchers: BTreeMap::new(),
+        shop_libraries: options.shop_libraries.clone(),
         sign_macos: options.sign_macos.clone(),
     };
     let (_, key_is_new) = build(&first)?;

@@ -1,5 +1,5 @@
 diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
-index 0666c02290..79d304eaf2 100644
+index 0666c022908874dcc42bed0936bf71a3c43a092d..79d304eaf2c8d4103e99a2c403d79e8833d87ac9 100644
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
 @@ -1123,6 +1123,8 @@ source_set("browser") {
@@ -12,7 +12,7 @@ index 0666c02290..79d304eaf2 100644
      "host_zoom_map_impl.cc",
      "host_zoom_map_impl.h",
 diff --git a/content/browser/gpu/gpu_process_host.cc b/content/browser/gpu/gpu_process_host.cc
-index b40f374b35..6ad96d3c5b 100644
+index b40f374b35e15aefff98ecbc19bcdd485670f86c..6ad96d3c5b84788155eb9dea4db51d2e3057e7f4 100644
 --- a/content/browser/gpu/gpu_process_host.cc
 +++ b/content/browser/gpu/gpu_process_host.cc
 @@ -48,6 +48,7 @@
@@ -46,7 +46,7 @@ index b40f374b35..6ad96d3c5b 100644
      // gone. This may happen if the worker is destroyed (or being destroyed) in
 diff --git a/content/browser/ignis/game_tier.cc b/content/browser/ignis/game_tier.cc
 new file mode 100644
-index 0000000000..976abd3498
+index 0000000000000000000000000000000000000000..976abd34984c41a1c6136cc65783bddbb7bcccb9
 --- /dev/null
 +++ b/content/browser/ignis/game_tier.cc
 @@ -0,0 +1,66 @@
@@ -118,16 +118,18 @@ index 0000000000..976abd3498
 +}  // namespace content::ignis
 diff --git a/content/browser/ignis/game_tier.h b/content/browser/ignis/game_tier.h
 new file mode 100644
-index 0000000000..9bff71528f
+index 0000000000000000000000000000000000000000..ebc365235f997b6e3d0a27e518be02034ec11542
 --- /dev/null
 +++ b/content/browser/ignis/game_tier.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,25 @@
 +// Copyright 2026 The Ignis Authors
 +
 +#ifndef CONTENT_BROWSER_IGNIS_GAME_TIER_H_
 +#define CONTENT_BROWSER_IGNIS_GAME_TIER_H_
 +
 +#include <string>
++
++#include "content/public/browser/ignis_game_tier.h"
 +
 +namespace url {
 +class Origin;
@@ -138,10 +140,6 @@ index 0000000000..9bff71528f
 +// Comma separated list of origins that get the game tier (development).
 +inline constexpr char kGameOriginsSwitch[] = "ignis-game-origins";
 +
-+// The single policy for the game graphics tier: signed isolated apps, and
-+// origins listed on the command line.
-+bool IsGameOrigin(const url::Origin& origin);
-+
 +// Marks a WebGPU isolation key when `origin` has the game tier. Empty keys
 +// (opaque origins, frames already gone) stay empty.
 +std::string TagIsolationKey(std::string key, const url::Origin& origin);
@@ -150,7 +148,7 @@ index 0000000000..9bff71528f
 +
 +#endif  // CONTENT_BROWSER_IGNIS_GAME_TIER_H_
 diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
-index d3bfe06433..4945358abb 100644
+index d3bfe064331fbed28239ce40b6161d240574e1c9..4945358abb3c29e88dae9dff332b5d9772a571ad 100644
 --- a/content/browser/renderer_host/navigation_request.cc
 +++ b/content/browser/renderer_host/navigation_request.cc
 @@ -62,6 +62,7 @@
@@ -177,8 +175,46 @@ index d3bfe06433..4945358abb 100644
    // View-source URLs can't be prerendered or loaded in a fenced frame.
    if (IsInPrimaryMainFrame()) {
      NavigationEntry* entry = GetNavigationEntry();
+diff --git a/content/public/browser/BUILD.gn b/content/public/browser/BUILD.gn
+index 08510753e671aefae3e57b11b25ef7de999a68c5..32653a1be361ee360f33eda8cbd6f256a287bd08 100644
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -756,6 +756,7 @@ source_set("browser_sources") {
+   if (!is_android) {
+     sources += [
+       "direct_sockets_delegate.h",
++      "ignis_game_tier.h",
+ 
+       # Some Web Authentication related targets only apply to desktop because
+       # Android provides its own native implementation of that API.
+diff --git a/content/public/browser/ignis_game_tier.h b/content/public/browser/ignis_game_tier.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..62f610a8e673d40fd8c39b8b2424a545b5d26a30
+--- /dev/null
++++ b/content/public/browser/ignis_game_tier.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Ignis Authors
++
++#ifndef CONTENT_PUBLIC_BROWSER_IGNIS_GAME_TIER_H_
++#define CONTENT_PUBLIC_BROWSER_IGNIS_GAME_TIER_H_
++
++#include "content/common/content_export.h"
++
++namespace url {
++class Origin;
++}
++
++namespace content::ignis {
++
++// The single policy for the game tier: signed isolated apps, and origins listed
++// on the command line.
++CONTENT_EXPORT bool IsGameOrigin(const url::Origin& origin);
++
++}  // namespace content::ignis
++
++#endif  // CONTENT_PUBLIC_BROWSER_IGNIS_GAME_TIER_H_
 diff --git a/gpu/command_buffer/service/webgpu_decoder_impl.cc b/gpu/command_buffer/service/webgpu_decoder_impl.cc
-index 6d94a4f2e4..2c01a9dcd9 100644
+index 6d94a4f2e46c2d6511953deb7ffd3158e7636477..2c01a9dcd96fafe7e6f52c34efd7841c3cfac72f 100644
 --- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
 +++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
 @@ -53,6 +53,7 @@
@@ -302,7 +338,7 @@ index 6d94a4f2e4..2c01a9dcd9 100644
    for (auto& callback : deferred_request_adapter_callbacks_) {
      std::move(callback).Run(true);
 diff --git a/gpu/config/BUILD.gn b/gpu/config/BUILD.gn
-index d780ec1a7a..65368ccf80 100644
+index d780ec1a7aacb9f96f21a8e8f6f9e923463e4771..65368ccf80b030254d90837439c27b8c9e7d0914 100644
 --- a/gpu/config/BUILD.gn
 +++ b/gpu/config/BUILD.gn
 @@ -110,6 +110,7 @@ component("config") {
@@ -315,7 +351,7 @@ index d780ec1a7a..65368ccf80 100644
      "gpu_test_expectations_parser.cc",
 diff --git a/gpu/config/ignis_game_tier.h b/gpu/config/ignis_game_tier.h
 new file mode 100644
-index 0000000000..e1a3151132
+index 0000000000000000000000000000000000000000..e1a3151132f580d587d41fb53b3f1958d928444f
 --- /dev/null
 +++ b/gpu/config/ignis_game_tier.h
 @@ -0,0 +1,17 @@
@@ -337,7 +373,7 @@ index 0000000000..e1a3151132
 +
 +#endif  // GPU_CONFIG_IGNIS_GAME_TIER_H_
 diff --git a/third_party/blink/renderer/core/workers/dedicated_worker.cc b/third_party/blink/renderer/core/workers/dedicated_worker.cc
-index 93b6fbf7a8..e7ecef61da 100644
+index 93b6fbf7a8106aa5b1fd58d7250373dce74f9ad2..e7ecef61da77a1afc9fece9498053031a2999c10 100644
 --- a/third_party/blink/renderer/core/workers/dedicated_worker.cc
 +++ b/third_party/blink/renderer/core/workers/dedicated_worker.cc
 @@ -584,6 +584,9 @@ DedicatedWorker::CreateGlobalScopeCreationParams(
@@ -351,7 +387,7 @@ index 93b6fbf7a8..e7ecef61da 100644
    // Store the creator's document policy for inheritance by local-scheme
    // workers.
 diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
-index 229d1470ea..9cf8159e9a 100644
+index 229d1470ea107402b9617929cc7f4e700dbab757..9cf8159e9a7df692a848a6898225656bded64081 100644
 --- a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
 +++ b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
 @@ -132,6 +132,8 @@ DedicatedWorkerGlobalScope::ParseCreationParams(
@@ -392,7 +428,7 @@ index 229d1470ea..9cf8159e9a 100644
  
    // Clear inherited Storage Access API status when the worker has an opaque
 diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h
-index 037432147a..68c085e3c5 100644
+index 037432147a37cf00086125674d70eb2c0b67ef80..68c085e3c508e55adcc41b962d740a70c1312288 100644
 --- a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h
 +++ b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h
 @@ -205,6 +205,7 @@ class CORE_EXPORT DedicatedWorkerGlobalScope final : public WorkerGlobalScope {
@@ -404,7 +440,7 @@ index 037432147a..68c085e3c5 100644
    };
  
 diff --git a/third_party/blink/renderer/core/workers/global_scope_creation_params.h b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
-index 676e95ed3f..1b63ce2f34 100644
+index 676e95ed3fc6f783a8518e4bc677d2ee4523133a..1b63ce2f3468225d162d442f6486db47cf265a23 100644
 --- a/third_party/blink/renderer/core/workers/global_scope_creation_params.h
 +++ b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
 @@ -266,6 +266,9 @@ struct CORE_EXPORT GlobalScopeCreationParams final {
@@ -418,7 +454,7 @@ index 676e95ed3f..1b63ce2f34 100644
    // Shared and service worker scripts have no ResourceTiming entry.
    KURL dedicated_worker_script_initiator_url;
 diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
-index 1ecb4016cb..56228f254f 100644
+index 1ecb4016cb92ed1f9a25f2783f173940efd6b561..56228f254f8847619feddd606f9e0fa1509ed489 100644
 --- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
 +++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
 @@ -7802,12 +7802,14 @@

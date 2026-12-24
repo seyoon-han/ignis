@@ -115,3 +115,64 @@ pub fn detect() -> std::io::Result<Env> {
         ("TMP".into(), temp.into()),
     ])
 }
+
+/// End at once with this code. The way out of `main` would first run the ends of a shop's library, which can hang if
+/// one of its threads does.
+#[cfg(unix)]
+pub fn end(code: i32) -> ! {
+    // SAFETY: a plain call. Nothing of ours waits to be written.
+    unsafe { libc::_exit(code) }
+}
+
+#[cfg(windows)]
+pub fn end(code: i32) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: a plain call. Nothing of ours waits to be written.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    std::process::abort()
+}
+
+/// Does this process have the rights of an administrator, given by the player or by the shop's program?
+pub fn is_elevated() -> bool {
+    #[cfg(not(windows))]
+    return false;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let (mut token, mut is, mut size) = (std::ptr::null_mut(), TOKEN_ELEVATION { TokenIsElevated: 0 }, 0);
+        // SAFETY: plain calls; every result has a place of its size.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let room = size_of::<TOKEN_ELEVATION>() as u32;
+            GetTokenInformation(token, TokenElevation, (&raw mut is).cast(), room, &mut size);
+            CloseHandle(token);
+        }
+        is.TokenIsElevated != 0
+    }
+}
+
+/// First of all in the program. Windows looks for a library that is asked for by its name alone in the program's own
+/// folder before its own, and whoever can write into the game's folder could lay one there. After this call it looks only
+/// in the folder of Windows, and in one that a library in this process names itself (SetDllDirectory, AddDllDirectory): a
+/// shop's library may bring more from the shop's own folder. A full path stays a full path. For the libraries that this
+/// program itself names: `build.rs`.
+pub fn libraries_from_windows_only() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_LIBRARY_SEARCH_USER_DIRS, SetDefaultDllDirectories,
+        };
+        use windows_sys::Win32::System::Threading::{ProcessImageLoadPolicy, SetProcessMitigationPolicy};
+        // PreferSystem32Images of PROCESS_MITIGATION_IMAGE_LOAD_POLICY.
+        let prefer_system32 = 4u32;
+        // SAFETY: plain calls. If one fails (an old Windows), the other one still helps.
+        unsafe {
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);
+            SetProcessMitigationPolicy(ProcessImageLoadPolicy, (&raw const prefer_system32).cast(), size_of::<u32>());
+        }
+    }
+}

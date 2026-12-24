@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>fsr</title><script src="common.js"></script><body><script>
+// Which upscaler a page gets, and what it is told. For win/no-vcruntime.ps1, which starts the browser with NVIDIA's upscaler switched off, so that an NVIDIA card is served like all others.
+runPage('fsr', async (report) => {
+  const device = await openDevice(navigator.gpu, [UPSCALE]), size = [1280, 720], quality = 'performance';
+  const s = await device.getUpscalerSupport({ outputSize: size, quality });
+  const u = await device.createUpscaler({ maxInputSize: [640, 360], outputSize: size, quality });
+  const reason = await Promise.race([u.fallback, new Promise((r) => setTimeout(r, 1500, ''))]);
+  report.check('fsr', ['temporal', 'learned'].includes(s.kind) && u.kind === s.kind, { supported: s.supported, supportKind: s.kind, kind: u.kind, reason });
+  await new Promise((r) => setTimeout(r, 1500));   // the script looks which files the graphics process has loaded
+});
+</script>

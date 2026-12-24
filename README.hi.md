@@ -81,7 +81,7 @@ Windows पर ब्राउज़र का path `"C:\Program Files\Google\Ch
 | न hardware ray tracing, न upscaler | दोनों को WebGPU में जोड़ता है: आपके shaders में ray queries, और एक ही call से DLSS या MetalFX | ✅ आज काम करता है, [कुछ ही कार्डों पर टेस्ट हुआ](#ग्राफ़िक्स) |
 | Shaders compile होने तक खाली स्क्रीन | किट पहले सरल lighting से शुरू करती है और बाकी तैयार होने पर एक बार में बदल जाती है | ✅ आज काम करता है |
 | स्टोर तक पहुँचने का कोई रास्ता नहीं | Steam या Epic पर अपलोड के लिए फ़ोल्डर और scripts लिखता है | 🚧 काम जारी है: [असली अकाउंट से कभी नहीं आज़माया](#गेम-स्टोर) |
-| न स्टोर login, न achievements, न दोस्त | दोनों स्टोर के लिए JavaScript calls का एक ही छोटा सेट: login, achievements, दोस्तों को रूम में बुलाना | 🚧 काम जारी है: [डमी लाइब्रेरी के साथ टेस्ट हुआ, प्रीव्यू में नहीं है](#गेम-स्टोर) |
+| न स्टोर login, न achievements, न दोस्त | दोनों स्टोर के लिए JavaScript calls का एक ही छोटा सेट: login, achievements, दोस्तों को रूम में बुलाना | 🚧 काम जारी है: [डमी लाइब्रेरी के साथ टेस्ट हुआ, असली स्टोर के साथ अभी नहीं](#गेम-स्टोर) |
 | WebSocket पर मल्टीप्लेयर: एक packet खोया तो बाकी सब रुक जाते हैं | वेब गेम के लिए रूम, encrypted, UDP पर। सच क्या है, यह आपका गेम सर्वर तय करता है। | 🔒 [हमारे builds में काम करता है](#मल्टीप्लेयर-और-सिक्योरिटी-मॉड्यूल), private |
 | कोई anti-cheat नहीं | एक वैकल्पिक सिक्योरिटी मॉड्यूल: गेम को चलने से पहले और चलने के दौरान जाँचता है, और आपके गेम सर्वर को जवाब देता है | 🔒 [Windows पर हमारे builds में काम करता है](#मल्टीप्लेयर-और-सिक्योरिटी-मॉड्यूल), private |
 
@@ -154,7 +154,7 @@ ignis build my-game
 
 `ignis build my-game --channel steam` अपलोड का फ़ोल्डर, `app_build.vdf` और depot scripts लिखता है। Settings ऐसी हैं कि पहली बार चलाने पर कुछ भी अपलोड नहीं होता। असली Steam अकाउंट से हमने इसे नहीं आज़माया है। अगर वहाँ आपका कोई app है और आप इसे हमारे साथ आज़माना चाहें, तो [हमें बताएँ](CONTRIBUTING.md#game-developers)। दूसरे स्टोर के लिए आपके पास Windows पर एक साधारण फ़ोल्डर और macOS पर एक `.app` होता है।
 
-**Steam और Epic: काम जारी है, इस प्रीव्यू में नहीं है।** आपका गेम स्टोर से जुड़ी हर बात एक ही मॉड्यूल से पूछता है: कौन खेल रहा है (एक ticket, जिसे आपका सर्वर जाँचता है), achievements, भाषा, और दोस्तों को रूम में बुलाना। कोड की वही लाइनें दोनों स्टोर में काम करती हैं, और वेबसाइट पर मॉड्यूल बस इतना कहता है कि यहाँ कोई स्टोर नहीं है। स्टोर की लाइब्रेरी अपने अलग छोटे process में चलती है, इसलिए वहाँ crash होने से गेम बंद नहीं होता। यह सब Windows और macOS पर हमारे टेस्ट पास कर चुका है, लेकिन स्टोर की असली लाइब्रेरी की जगह हमारी लिखी डमी लाइब्रेरी के साथ। किसी असली स्टोर ने इसे अभी नहीं देखा है। Overlay गेम के ऊपर नहीं दिखता।
+**Steam और Epic: काम जारी है।** आपका गेम स्टोर से जुड़ी हर बात एक ही मॉड्यूल से पूछता है: कौन खेल रहा है (एक ticket, जिसे आपका सर्वर जाँचता है), achievements, भाषा, और दोस्तों को रूम में बुलाना। कोड की वही लाइनें दोनों स्टोर में काम करती हैं, और वेबसाइट पर मॉड्यूल बस इतना कहता है कि यहाँ कोई स्टोर नहीं है। स्टोर की लाइब्रेरी अपने अलग छोटे process में चलती है, इसलिए वहाँ crash होने से गेम बंद नहीं होता। यह सब Windows और macOS पर हमारे टेस्ट पास कर चुका है, लेकिन स्टोर की असली लाइब्रेरी की जगह हमारी लिखी डमी लाइब्रेरी के साथ। किसी असली स्टोर ने इसे अभी नहीं देखा है। Overlay गेम के ऊपर नहीं दिखता। स्टोर आपसे क्या माँगता है, calls और अपलोड के बारे में: [docs/STORES.md](docs/STORES.md) (अंग्रेज़ी में)।
 
 ## मल्टीप्लेयर और सिक्योरिटी मॉड्यूल
 
@@ -203,7 +203,7 @@ Hardware ray queries और upscalers सिर्फ़ runtime में ह�
 | आपके अपने WGSL shaders के लिए ray queries | Runtime, Windows और macOS | ✅ आज काम करता है |
 | DLSS super resolution और ray reconstruction (SDK 310.9.16) | Runtime, Windows पर NVIDIA RTX | ✅ आज काम करता है |
 | MetalFX upscaler (macOS 14.4 से) और denoiser (macOS 26 से); macOS 27 पर टेस्ट किया | Runtime, Apple silicon | ✅ आज काम करता है |
-| FSR 3.1.6 | Runtime, Windows पर दूसरे कार्ड | 🚧 काम जारी है: चलता है, लेकिन AMD या Intel कार्ड पर कभी नहीं आज़माया, और PC पर Visual C++ runtime चाहिए |
+| FSR 3.1.6 | Runtime, Windows पर दूसरे कार्ड | 🚧 काम जारी है: अलग से कुछ इंस्टॉल किए बिना चलता है, लेकिन AMD या Intel कार्ड पर कभी नहीं आज़माया |
 | Path traced light, compute shaders में या कार्ड के ray tracing hardware से | WebGPU; hardware वाला runtime में | ✅ आज काम करता है |
 | Distance field light, उन कार्डों के लिए जो काफ़ी rays trace नहीं कर सकते | WebGPU | ✅ आज काम करता है |
 | Raster, सूरज और लैंप की shadows और light probes के grid के साथ | WebGPU | ✅ आज काम करता है |
@@ -249,7 +249,7 @@ RTX 5090 वाले तेज़ PC पर गेम Ignis में लगभ
 
 </details>
 
-<sub>¹ यह फ़र्क फ़ाइल के नाम से आता है, हमारे काम से नहीं: `chrome.exe` नाम देने पर Ignis यहाँ 101 FPS देता है, यानी Chrome जितना, और `ignis.exe` नाम वाला Chrome 110 देता है। ² यह फ़र्क भी फ़ाइल के नाम से आता है या नहीं, यह हमने टेस्ट नहीं किया है।</sub>
+<sub>¹ यह फ़र्क फ़ाइल के नाम से आता है, हमारे काम से नहीं: नाम आपस में बदलकर दोबारा मापने पर `chrome.exe` नाम वाले Ignis ने 101 FPS दिए, यानी उसी टेस्ट के Chrome जितने, और `ignis.exe` नाम वाले Chrome ने 110। ² यह फ़र्क भी फ़ाइल के नाम से आता है या नहीं, यह हमने टेस्ट नहीं किया है।</sub>
 
 - **सर्वर पर कम क्यों अटकता है:** Ignis shaders को गेम के अपने काम से कम priority पर compile करता है, ज़्यादा से ज़्यादा छह threads पर। 8 threads के साथ इसमें ज़्यादा समय लगता है, और पूरा होने तक 2560×1440 पर Ignis का FPS कम रहता है।
 - **पहला frame:** PC पर यह Chrome से 0.16 s देर से आता है (median)। दोनों की ranges overlap करती हैं, और वजह हमें अभी नहीं पता।
@@ -296,7 +296,7 @@ RTX 5090 वाले तेज़ PC पर गेम Ignis में लगभ
 | [`mcp/`](mcp/README.md) | एजेंटों के लिए सर्वर: Rust |
 | [`browser/`](browser/README.md) | Runtime: Chromium 159 के लिए [patches](docs/PATCHES.md) और build script |
 | [`examples/`](examples/README.md), [`tests/`](tests/README.md) | Matthew Abides का रैली गेम, हमारे छोटे examples; runtime को टेस्ट करने वाले पेज |
-| [`docs/`](docs/START.md) | [पहला घंटा](docs/START.md), [ग्राफ़िक्स](docs/GRAPHICS.md), [packaging](docs/PACKAGING.md), [patches](docs/PATCHES.md), [speed](docs/SPEED.md) (सब अंग्रेज़ी में) |
+| [`docs/`](docs/START.md) | [पहला घंटा](docs/START.md), [ग्राफ़िक्स](docs/GRAPHICS.md), [packaging](docs/PACKAGING.md), [गेम स्टोर](docs/STORES.md), [patches](docs/PATCHES.md), [speed](docs/SPEED.md) (सब अंग्रेज़ी में) |
 
 ## लाइसेंस
 

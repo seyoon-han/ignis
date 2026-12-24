@@ -81,7 +81,7 @@ Der Server ist aus, bis du ihn startest. Jeder Agent hat ein eigenes Token und s
 | Kein Hardware-Raytracing, kein Upscaler | Ergänzt beides in WebGPU: Ray Queries in deinen Shadern, und DLSS oder MetalFX hinter einem einzigen Aufruf | ✅ Funktioniert schon, [auf wenigen Karten getestet](#grafik) |
 | Ein leerer Bildschirm, während Shader kompilieren | Das Kit startet mit einfacherem Licht und wechselt einmal, sobald der Rest fertig ist | ✅ Funktioniert schon |
 | Kein Weg in einen Store | Schreibt den Ordner und die Skripte für einen Upload zu Steam oder Epic | 🚧 In Arbeit: [nie mit einem echten Konto ausprobiert](#stores) |
-| Store-Login, Errungenschaften und Freunde fehlen | Ein kleiner Satz von JavaScript-Aufrufen für beide Stores: Login, Errungenschaften, Freunde in einen Raum einladen | 🚧 In Arbeit: [mit Attrappen getestet, nicht in der Vorschau](#stores) |
+| Store-Login, Errungenschaften und Freunde fehlen | Ein kleiner Satz von JavaScript-Aufrufen für beide Stores: Login, Errungenschaften, Freunde in einen Raum einladen | 🚧 In Arbeit: [mit Attrappen getestet, noch nicht mit den echten Stores](#stores) |
 | Multiplayer über einen WebSocket: Ein verlorenes Paket hält alle anderen auf | Räume für Webspiele, verschlüsselt, über UDP. Was gilt, entscheidet dein Gameserver. | 🔒 [Funktioniert in unseren Builds](#multiplayer-und-das-sicherheitsmodul), nicht öffentlich |
 | Kein Anti-Cheat | Ein optionales Sicherheitsmodul: prüft das Spiel vor dem Start und während es läuft, und gibt deinem Gameserver Auskunft | 🔒 [Funktioniert in unseren Builds unter Windows](#multiplayer-und-das-sicherheitsmodul), nicht öffentlich |
 
@@ -154,7 +154,7 @@ Diese zwölf gingen durch `ignis build`. Für die Unity-Varianten Gzip, Brotli, 
 
 `ignis build my-game --channel steam` schreibt den Upload-Ordner, `app_build.vdf` und die Depot-Skripte, so eingestellt, dass ein erster Lauf nichts hochlädt. Mit einem echten Steam-Konto haben wir es nicht ausprobiert. Wenn du dort eine App hast und es mit uns ausprobieren würdest, [sag uns Bescheid](CONTRIBUTING.md#game-developers). Für andere Stores hast du unter Windows einen gewöhnlichen Ordner und unter macOS eine `.app`.
 
-**Steam und Epic, in Arbeit und nicht in dieser Vorschau.** Für alles rund um den Store hat dein Spiel ein einziges Modul: wer spielt (ein Ticket, das dein Server prüft), Errungenschaften, die Sprache, Freunde in einen Raum einladen. Dieselben Codezeilen funktionieren in beiden Stores, und auf einer Website sagt das Modul einfach, dass es keinen Store gibt. Die Bibliothek des Stores läuft in einem kleinen eigenen Prozess, ein Absturz dort beendet das Spiel also nicht. All das hat unsere Tests unter Windows und macOS bestanden, mit Attrappen, die wir anstelle der Store-Bibliotheken geschrieben haben. Ein echter Store hat es noch nicht gesehen. Das Overlay wird nicht über das Spiel gezeichnet.
+**Steam und Epic, in Arbeit.** Für alles rund um den Store hat dein Spiel ein einziges Modul: wer spielt (ein Ticket, das dein Server prüft), Errungenschaften, die Sprache, Freunde in einen Raum einladen. Dieselben Codezeilen funktionieren in beiden Stores, und auf einer Website sagt das Modul einfach, dass es keinen Store gibt. Die Bibliothek des Stores läuft in einem kleinen eigenen Prozess, ein Absturz dort beendet das Spiel also nicht. All das hat unsere Tests unter Windows und macOS bestanden, mit Attrappen, die wir anstelle der Store-Bibliotheken geschrieben haben. Ein echter Store hat es noch nicht gesehen. Das Overlay wird nicht über das Spiel gezeichnet. Was ein Store von dir verlangt, die Aufrufe und der Upload: [docs/STORES.md](docs/STORES.md) (auf Englisch).
 
 ## Multiplayer und das Sicherheitsmodul
 
@@ -203,7 +203,7 @@ Ray Queries in Hardware und die Upscaler gibt es nur in der Runtime, und nur fü
 | Ray Queries für deine eigenen WGSL-Shader | Runtime, Windows und macOS | ✅ Funktioniert schon |
 | DLSS Super Resolution und Ray Reconstruction (SDK 310.9.16) | Runtime, NVIDIA RTX unter Windows | ✅ Funktioniert schon |
 | MetalFX-Upscaler (ab macOS 14.4) und Denoiser (ab macOS 26), getestet unter macOS 27 | Runtime, Apple Silicon | ✅ Funktioniert schon |
-| FSR 3.1.6 | Runtime, andere Karten unter Windows | 🚧 In Arbeit: läuft, aber nie auf einer Karte von AMD oder Intel ausprobiert, und braucht die Visual-C++-Runtime auf dem PC |
+| FSR 3.1.6 | Runtime, andere Karten unter Windows | 🚧 In Arbeit: läuft, ohne dass man sonst etwas installieren muss, aber nie auf einer Karte von AMD oder Intel ausprobiert |
 | Licht per Path Tracing, in Compute-Shadern oder mit der Raytracing-Hardware der Karte | WebGPU, Hardware in der Runtime | ✅ Funktioniert schon |
 | Licht über Distanzfelder, für Karten, die nicht genug Strahlen verfolgen können | WebGPU | ✅ Funktioniert schon |
 | Rasterisierung mit Schatten von Sonne und Lampen und einem Gitter aus Light Probes | WebGPU | ✅ Funktioniert schon |
@@ -249,7 +249,7 @@ Auf einem starken PC mit einer RTX 5090 läuft ein Spiel in Ignis etwa so schnel
 
 </details>
 
-<sub>¹ Diesen Unterschied macht der Dateiname, nicht unsere Arbeit: Heißt die Datei `chrome.exe`, schafft Ignis hier 101 Bilder pro Sekunde, so viele wie Chrome, und Chrome schafft unter dem Namen `ignis.exe` 110. ² Ob auch diesen Unterschied der Dateiname macht, haben wir nicht getestet.</sub>
+<sub>¹ Diesen Unterschied macht der Dateiname, nicht unsere Arbeit: Als wir mit vertauschten Namen noch einmal gemessen haben, schaffte Ignis als `chrome.exe` 101 Bilder pro Sekunde, so viele wie Chrome im selben Test, und Chrome als `ignis.exe` 110. ² Ob auch diesen Unterschied der Dateiname macht, haben wir nicht getestet.</sub>
 
 - **Warum es auf dem Server weniger ruckelt:** Ignis kompiliert Shader mit niedrigerer Priorität als die eigene Arbeit des Spiels, auf höchstens sechs Threads. Mit 8 Threads dauert das länger, und bis es fertig ist, schafft Ignis bei 2560×1440 weniger Bilder pro Sekunde.
 - **Erster Frame:** Auf dem PC kommt er 0.16 s später als in Chrome (Median). Die Spannen überschneiden sich, und den Grund kennen wir noch nicht.
@@ -296,7 +296,7 @@ Du hast eine Sicherheitslücke gefunden? Bitte [melde sie vertraulich](SECURITY.
 | [`mcp/`](mcp/README.md) | Der Server für Agenten: Rust |
 | [`browser/`](browser/README.md) | Die Runtime: [Patches](docs/PATCHES.md) für Chromium 159 und das Build-Skript |
 | [`examples/`](examples/README.md), [`tests/`](tests/README.md) | Das Rallyespiel von Matthew Abides, kleine Beispiele von uns; Seiten, die die Runtime testen |
-| [`docs/`](docs/START.md) | [Erste Stunde](docs/START.md), [Grafik](docs/GRAPHICS.md), [Verpacken](docs/PACKAGING.md), [Patches](docs/PATCHES.md), [Geschwindigkeit](docs/SPEED.md) (alles auf Englisch) |
+| [`docs/`](docs/START.md) | [Erste Stunde](docs/START.md), [Grafik](docs/GRAPHICS.md), [Verpacken](docs/PACKAGING.md), [Stores](docs/STORES.md), [Patches](docs/PATCHES.md), [Geschwindigkeit](docs/SPEED.md) (alles auf Englisch) |
 
 ## Lizenz
 

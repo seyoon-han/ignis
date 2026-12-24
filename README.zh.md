@@ -81,7 +81,7 @@ ignis run my-game --browser "/Applications/Google Chrome.app"
 | 没有硬件光线追踪，没有超分 | 把两者都加进 WebGPU：在你的着色器里用光线查询，DLSS 或 MetalFX 只需一次调用 | ✅ 现在可用，[只测过少数显卡](#图形) |
 | 编译着色器时画面空白 | 套件先用较简单的光照起步，等其余部分就绪后一次性切换 | ✅ 现在可用 |
 | 没有上架商店的途径 | 写好上传到 Steam 或 Epic 所需的文件夹和脚本 | 🚧 开发中：[从未用真实账号试过](#商店) |
-| 没有商店登录、成就和好友 | 一小组 JavaScript 调用，两家商店通用：登录、成就、邀请好友进房间 | 🚧 开发中：[用模拟库测试过，不在预览版里](#商店) |
+| 没有商店登录、成就和好友 | 一小组 JavaScript 调用，两家商店通用：登录、成就、邀请好友进房间 | 🚧 开发中：[用模拟库测试过，还没有在真实的商店里试过](#商店) |
 | 用 WebSocket 联机：丢一个包，后面的全被堵住 | 面向 Web 游戏的房间，加密，走 UDP。以你的游戏服务器的判定为准。 | 🔒 [在我们的构建中可用](#多人联机与安全模块)，不公开 |
 | 没有反作弊 | 可选的安全模块：在启动前和运行中检查游戏，并向你的游戏服务器作出答复 | 🔒 [在我们的 Windows 构建中可用](#多人联机与安全模块)，不公开 |
 
@@ -154,7 +154,7 @@ ignis build my-game
 
 `ignis build my-game --channel steam` 会写好上传文件夹、`app_build.vdf` 和 depot 脚本，并设置成第一次运行时不上传任何东西。我们还没有用真实的 Steam 账号试过。如果你在那里有应用，愿意和我们一起试，请[告诉我们](CONTRIBUTING.md#game-developers)。对于其他商店，你得到的是 Windows 上的一个普通文件夹和 macOS 上的一个 `.app`。
 
-**Steam 和 Epic：开发中，不在这个预览版里**。你的游戏通过一个模块使用商店功能：谁在玩（一张由你的服务器验证的票据）、成就、语言，以及邀请好友进房间。同样几行代码在两家商店都能用；放在网站上时，模块只会说明这里没有商店。商店的库运行在自己的小进程里，所以它崩溃了也不会让游戏退出。这些都在 Windows 和 macOS 上通过了我们的测试，用的是我们自己编写的、代替商店库的模拟库。还没有在任何真实的商店里跑过。商店的游戏内覆盖层（overlay）不会显示在游戏画面上。
+**Steam 和 Epic：开发中**。你的游戏通过一个模块使用商店功能：谁在玩（一张由你的服务器验证的票据）、成就、语言，以及邀请好友进房间。同样几行代码在两家商店都能用；放在网站上时，模块只会说明这里没有商店。商店的库运行在自己的小进程里，所以它崩溃了也不会让游戏退出。这些都在 Windows 和 macOS 上通过了我们的测试，用的是我们自己编写的、代替商店库的模拟库。还没有在任何真实的商店里跑过。商店的游戏内覆盖层（overlay）不会显示在游戏画面上。商店的要求、调用方法和上传步骤见 [docs/STORES.md](docs/STORES.md)（英文）。
 
 ## 多人联机与安全模块
 
@@ -203,7 +203,7 @@ requestAnimationFrame(tick);
 | 供你自己的 WGSL 着色器使用的光线查询 | 运行时，Windows 和 macOS | ✅ 现在可用 |
 | DLSS 超分辨率和光线重建（SDK 310.9.16） | 运行时，Windows 上的 NVIDIA RTX | ✅ 现在可用 |
 | MetalFX 超分（macOS 14.4 起）和降噪器（macOS 26 起）；在 macOS 27 上测试 | 运行时，Apple 芯片 | ✅ 现在可用 |
-| FSR 3.1.6 | 运行时，Windows 上的其他显卡 | 🚧 开发中：能运行，但从未在 AMD 或 Intel 显卡上试过，而且 PC 上需要有 Visual C++ 运行库 |
+| FSR 3.1.6 | 运行时，Windows 上的其他显卡 | 🚧 开发中：无需另外安装任何东西就能运行，但从未在 AMD 或 Intel 显卡上试过 |
 | 路径追踪光照，用计算着色器或显卡的光线追踪硬件 | WebGPU；硬件方式在运行时中 | ✅ 现在可用 |
 | 距离场光照，适合追踪不了足够多光线的显卡 | WebGPU | ✅ 现在可用 |
 | 光栅化，带太阳和灯光阴影以及光照探针网格 | WebGPU | ✅ 现在可用 |
@@ -249,7 +249,7 @@ requestAnimationFrame(tick);
 
 </details>
 
-<sub>¹ 这个差距来自文件名，而不是我们的改动：把 Ignis 改名为 `chrome.exe`，它在这里每秒 101 帧，和 Chrome 一样；把 Chrome 改名为 `ignis.exe`，则是每秒 110 帧。² 这个差距是否也来自文件名，我们没有测试过。</sub>
+<sub>¹ 这个差距来自文件名，而不是我们的改动：我们互换文件名后又测了一次：名为 `chrome.exe` 的 Ignis 每秒 101 帧，和同一次测试里的 Chrome 一样；名为 `ignis.exe` 的 Chrome 则是每秒 110 帧。² 这个差距是否也来自文件名，我们没有测试过。</sub>
 
 - **为什么在服务器上卡顿更少**：Ignis 编译着色器的优先级低于游戏自身的工作，最多用六个线程。只有 8 个线程时，编译要花更长时间，在完成之前，Ignis 在 2560×1440 下的每秒帧数较低。
 - **首帧**：在 PC 上比 Chrome 晚 0.16 秒（中位数）。两者的区间有重叠，原因我们还不知道。
@@ -296,7 +296,7 @@ requestAnimationFrame(tick);
 | [`mcp/`](mcp/README.md) | 给智能体用的服务器：Rust |
 | [`browser/`](browser/README.md) | 运行时：Chromium 159 的[补丁](docs/PATCHES.md)和构建脚本 |
 | [`examples/`](examples/README.md)、[`tests/`](tests/README.md) | Matthew Abides 的拉力赛游戏和我们的小示例；测试运行时的页面 |
-| [`docs/`](docs/START.md) | [第一个小时](docs/START.md)、[图形](docs/GRAPHICS.md)、[打包](docs/PACKAGING.md)、[补丁](docs/PATCHES.md)、[速度](docs/SPEED.md)（均为英文） |
+| [`docs/`](docs/START.md) | [第一个小时](docs/START.md)、[图形](docs/GRAPHICS.md)、[打包](docs/PACKAGING.md)、[商店](docs/STORES.md)、[补丁](docs/PATCHES.md)、[速度](docs/SPEED.md)（均为英文） |
 
 ## 许可证
 

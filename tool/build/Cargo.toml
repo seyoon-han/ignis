@@ -23,6 +23,7 @@ ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 editpe = { version = "0.2.4", default-features = false, features = ["std"] }
 flate2 = "1"
 hex = "0.4"
+ignis-launcher = { path = "../launcher" }
 ignis-pack = { path = "../pack" }
 ignis-record = { path = "../record" }
 oxc_allocator = "0.164"
@@ -41,5 +42,4 @@ thiserror = "2"
 zeroize = "1.9"
 
 [dev-dependencies]
-ignis-launcher = { path = "../launcher" }
 tempfile = "3"

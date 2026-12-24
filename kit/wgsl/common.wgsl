@@ -1,6 +1,7 @@
 const PI = 3.14159265359; const INV_PI = 0.31830988618; const NOHIT = 0xffffffffu;
-const MASK_OPAQUE = 125u; const MASK_GLASS = 2u; const MASK_ALL = 127u; const MASK_PRIMARY = 19u; const MASK_STILL = 13u; const MASK_EXACT = 112u; // bit 4 bodies and cut-outs (bit 5 the same, hidden from the camera), bit 6 blended surfaces (rays only: the camera gets them in the blending pass); the distance field holds only MASK_STILL, its rays test MASK_EXACT themselves. bit 0 opaque, bit 1 glass, bit 2 hidden from the camera (casts shadows and shows in reflections), bit 3 coarse stand-in of a cluster-LOD mesh (light only: the camera sees the clusters)
-struct Portal { o: vec4f, u: vec4f, v: vec4f, n: vec4f }
+// Who meets what (bits of the ray mask, scene.js instMask): bit 0 solid, bit 1 glass, bit 2 solid but not for the camera (hidden objects, coarse stand-ins of cluster-LOD meshes), bit 4 bodies and cut-outs (every route traces them exactly), bit 5 the same but not for the camera, and blended surfaces (the camera gets those in the blending pass).
+const MASK_GLASS = 2u; const MASK_OPAQUE = 53u; const MASK_ALL = 55u; const MASK_PRIMARY = 19u; const MASK_STILL = 5u /* what the distance field holds */; const MASK_EXACT = 48u /* its rays test these themselves */;
+struct Portal { o: vec4f, u: vec4f, v: vec4f, n: vec4f, lo: vec4f, hi: vec4f } // an opening the sky shines through into a room: corner, edges (w = 1 / length), normal into the room; lo, hi: the room it belongs to
 struct Cam { pos: vec4f, right: vec4f, up: vec4f, fwd: vec4f } // right/up are scaled by tan(fov/2) (right also by aspect); fwd is unit
 struct Frame {
   cam: Cam, prev: Cam,
@@ -18,7 +19,8 @@ struct Frame {
   sky: vec4f,           // sky radiance scale rgb, near plane distance
   lodv: vec4u,          // x: 1 when cluster LOD surfaces are in the picture; rays start above those by the larger of y (error of their stand-in in the ray tree, m) and distance * z (error of the visible cut)
 }
-const F_REF = 1u; const F_SIMPLE = 2u; const F_WHITE = 4u; const F_ENVONLY = 8u; const F_NOSUN = 16u; const F_CACHE = 32u; const F_HALTON = 64u; const F_RESTIR = 512u; const F_BLENDS = 1024u;
+const F_REF = 1u; const F_SIMPLE = 2u; const F_WHITE = 4u; const F_ENVONLY = 8u; const F_NOSUN = 16u; const F_CACHE = 32u; const F_HALTON = 64u; const F_RESTIR = 512u; const F_BLENDS = 1024u; const F_LOTS = 4194304u; /* for tests: no certain end of a path in rooms; bits 20 and 21: so many bounces more before it */ const F_ASKSUN = 8388608u; /* for tests: the sun is asked everywhere */ const F_PATCH = 2048u; /* sun_points.wgsl runs in this picture */
+// kind: 0 solid, 1 glass, 2 thin glass
 struct Material { base: vec3f, kind: u32, emissive: vec3f, rough: f32, metal: f32, ior: f32, diff: i32, nor: i32, arm: i32, op: u32, bits: u32, xf: u32 }
 // op: opacity and strength of the normal map as two halves. bits: 0-11 layer of the emissive image + 1 (in texDiff), 12-19 cutoff, then the flags, 24-31 mean of the emissive image (square root). xf: four records in the same array, one per image (base, normal, arm, emissive):
 // base and emissive = the two rows of its UV transform, kind = UV set

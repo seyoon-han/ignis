@@ -80,7 +80,7 @@ Google Chrome covers the browser process in all 10 new profiles we looked at, th
 
 ## Repeat it
 
-Our measuring script is not in the repository yet. The game has a tool of its own (Node 22.18 or newer). In a copy of the game run `npm install` and `npm run dev`. In a second window set the variable `CHROME` to the program file of the browser and run:
+The scripts that made these tables are in [`tests/speed`](../tests/speed/README.md), for Windows and a card of NVIDIA. For a quick look, the game has a tool of its own (Node 22.18 or newer). In a copy of the game run `npm install` and `npm run dev`. In a second window set the variable `CHROME` to the program file of the browser and run:
 
 ```
 node tools/bench.mjs hz=500 s=10 to=700 scale=1 quality=ultra "more=&w=3840&h=2160"

@@ -29,6 +29,17 @@ fn the_package_names_the_address_only_if_the_game_does() {
     assert_eq!(web_manifest(&m)["update_manifest_url"], "https://games.studio.com/cats/update.json");
 }
 
+/// Browser patch 0044 looks for exactly this entry, in the signed package.
+#[test]
+fn a_game_without_the_game_tier_says_so_in_the_package() {
+    let mut m = manifest();
+    assert_eq!(web_manifest(&m).get("ignis_graphics"), None);
+    m["graphics"] = json!("standard");
+    assert_eq!(web_manifest(&m)["ignis_graphics"], "standard");
+    m.as_object_mut().unwrap().remove("graphics");
+    assert_eq!(web_manifest(&m)["ignis_graphics"], "standard");
+}
+
 #[test]
 fn update_json_has_version_name_size_and_hash_of_the_package() {
     let game = Game::parse(manifest().to_string().as_bytes()).unwrap();

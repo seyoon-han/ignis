@@ -460,6 +460,19 @@ fn code_without_trusted_types_is_reported() {
     assert!(!warned("trustedTypes.createPolicy('default', {}); new Worker('/w.js')"));
 }
 
+/// Chromium's early log, when somebody has started the runtime where it lies. The launcher deletes such a file, so it must
+/// not be on the list of the game.
+#[test]
+fn the_log_of_the_runtime_is_no_part_of_a_game() {
+    let i = Input::new();
+    write(&i.runtime("windows/files/debug.log"), "ERROR");
+    build(&i.options()).unwrap();
+    let out = i.path("out/windows");
+    assert!(out.join("runtime/runtime.exe").exists() && !out.join("runtime/debug.log").exists());
+    let list = FileList::scan(&out.join("runtime")).unwrap();
+    assert!(!list.files.is_empty() && list.files.iter().all(|f| f.path != "debug.log"));
+}
+
 #[test]
 fn a_runtime_with_known_holes_is_refused_unless_told_so() {
     let list = |fixed: &[&str]| {

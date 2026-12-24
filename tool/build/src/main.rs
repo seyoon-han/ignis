@@ -17,7 +17,9 @@ ignis build <folder>    a program for this computer, in <folder>/dist/. The fold
                         (ignis new) or a finished web export (Unity, Godot, Vite, webpack): then
                         the program, settings and key go into <folder>-ignis/ beside it
                         [--browser PATH | --runtimes DIR] [--launcher FILE] [--out DIR]
-                        [--target windows|macos] [--channel direct|steam] [--advisories FILE]
+                        [--target windows|macos] [--channel direct|steam|epic] [--advisories FILE]
+                        [--shop-library FILE]  Steam's or Epic's own library, from your copy of their
+                        SDK: with it the game can log in and unlock achievements (`ignis:shop`)
                         [--game FILE]  a web export whose ignis.game.json is kept elsewhere: the
                         key and dist/ then go beside that file
                         --fetch (also run and check): download the scripts that an import map takes
@@ -25,8 +27,9 @@ ignis build <folder>    a program for this computer, in <folder>/dist/. The fold
 ignis build --web DIR --game ignis.game.json --runtimes DIR --out DIR
             (--advisories FILE | --skip-advisories)
             [--key FILE]                  default: <game>.secret beside ignis.game.json
-            [--target windows|macos|all]  [--channel steam|direct]
+            [--target windows|macos|all]  [--channel steam|epic|direct]
             [--launcher-windows FILE]     [--launcher-macos FILE]
+            [--shop-library-windows FILE] [--shop-library-macos FILE]
             [--sign-macos IDENTITY]       only for a runtime that you signed: it takes the game's name and is
                                           signed again with this identity
             [--accept-vulnerable-runtime REASON]
@@ -97,12 +100,14 @@ fn run(args: &[String]) -> Res<()> {
         Some(t) => return Err(format!("unknown target {t:?}").into()),
     };
     let channel = match take("channel").as_deref() {
-        None | Some("steam") => Channel::Steam,
-        Some("direct") => Channel::Direct,
-        Some(c) => return Err(format!("unknown channel {c:?}").into()),
+        None => Channel::Steam,
+        Some(c) => Channel::parse(c).ok_or(format!("unknown channel {c:?}"))?,
     };
-    let launchers = [(Platform::Windows, "launcher-windows"), (Platform::Macos, "launcher-macos")];
-    let launchers = launchers.into_iter().filter_map(|(p, n)| Some((p, PathBuf::from(take(n)?)))).collect();
+    let mut files = |what: &str| -> BTreeMap<Platform, PathBuf> {
+        let all = [Platform::Windows, Platform::Macos].into_iter();
+        all.filter_map(|p| Some((p, PathBuf::from(take(&format!("{what}-{}", p.name()))?)))).collect()
+    };
+    let (launchers, shop_libraries) = (files("launcher"), files("shop-library"));
     let key = match take("key") {
         Some(k) => PathBuf::from(k),
         None => {
@@ -123,6 +128,7 @@ fn run(args: &[String]) -> Res<()> {
         accept_vulnerable: take("accept-vulnerable-runtime"),
         allowed_findings: allowed,
         launchers,
+        shop_libraries,
         sign_macos: take("sign-macos"),
     };
     if let Some(name) = o.keys().next() {
@@ -238,7 +244,10 @@ fn check_game(args: &[String]) -> Res<()> {
 }
 
 fn build_folder(dir: &str, args: &[String]) -> Res<()> {
-    let names = ["browser", "runtimes", "launcher", "out", "target", "channel", "advisories", "fetch", "game", "sign-macos"];
+    let names = [
+        "browser", "runtimes", "launcher", "out", "target", "channel", "advisories", "fetch", "game", "sign-macos",
+        "shop-library",
+    ];
     let f = flags(args, &names)?;
     let target = match f.get("target").copied() {
         None => None,
@@ -248,9 +257,7 @@ fn build_folder(dir: &str, args: &[String]) -> Res<()> {
     };
     let channel = match f.get("channel").copied() {
         None => None,
-        Some("direct") => Some(Channel::Direct),
-        Some("steam") => Some(Channel::Steam),
-        Some(c) => return Err(format!("unknown channel {c:?}").into()),
+        Some(c) => Some(Channel::parse(c).ok_or(format!("unknown channel {c:?}"))?),
     };
     let path = |name: &str| f.get(name).map(PathBuf::from);
     let given = folder::Given {
@@ -260,6 +267,7 @@ fn build_folder(dir: &str, args: &[String]) -> Res<()> {
         target,
         channel,
         launcher: path("launcher"),
+        shop_library: path("shop-library"),
         fetch: f.contains_key("fetch"),
         game: path("game"),
         sign_macos: f.get("sign-macos").map(|s| s.to_string()),

@@ -11,8 +11,8 @@ a way for computers that give you nothing: the same files then run in other brow
 | `temporal-upscale` | draw fewer pixels, show a sharp picture | Ignis has an upscaler for the card |
 | `temporal-denoise` | clean a noisy ray traced picture while upscaling it | the card and system have such a denoiser |
 
-Only your **game** gets them: an installed game or a built program with `"graphics": "game"` in
-`ignis.game.json`, and your folder under `ignis run`. An ordinary website does not, in Ignis or elsewhere.
+Only your **game** gets them: a built program with `"graphics": "game"` in `ignis.game.json`, a game installed in Ignis, and
+your folder under `ignis run` unless its `ignis.game.json` says otherwise. An ordinary website does not, in Ignis or elsewhere.
 These interfaces are young and may still change.
 
 ## What falls back to what
@@ -28,6 +28,17 @@ These interfaces are young and may still change.
 The first picture is drawn with `plain`, whose shaders are ready first; the rest is made while the game runs and
 fades in once. `await kit.full` waits for it. Then see what you got: `kit.info.hwRayQuery`, `kit.stats.upscaler`,
 `kit.stats.denoiser`, `kit.route`.
+
+## A room lit from outside
+
+<p>
+<img src="assets/public-room-day.jpg" width="49%" alt="A room by day: sun falls through a window and a door onto the floor and a wooden chest. The rest of the room, with a red wall, a table, a shelf and a barrel, is lit by light that comes back from the walls.">
+<img src="assets/public-room-dusk.jpg" width="49%" alt="The same room at dusk: the low sun throws two orange patches onto the walls, a ball on the shelf glows, and the room is dark and warm.">
+</p>
+
+Drawn by the kit in Ignis at 2560×1440, with ray query and DLSS, on a server with an L40S. Models: Poly Haven.
+
+Tell the kit where the windows and doors are (`kit.portals`), and leave the exposure to it: `kit/README.md`, "Rooms and exposure".
 
 ## Example: ask, then use what you got
 

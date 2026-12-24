@@ -1,0 +1,546 @@
+A finished game leaves nothing in the registry of the person who played it.
+
+A shop removes only the folder of a game, and nobody runs anything afterwards. Every stand-alone game (--ignis-app) used
+to write into the key of the installed browser, HKCU\Software\Ignis, also where that browser was never installed:
+- PreferenceMACs\Default: second copies of the check values of the protected settings, under the name of the profile
+  folder, which is "Default" in the browser and in every game, so each start overwrote those of the others. (No setting
+  was lost by that: Chromium resets a setting only when the value in the profile's own file is wrong.)
+- BLBeacon, ThirdParty: whether the blocking of foreign libraries failed at the last start. Starts of a game and of the
+  browser counted together. A game now always starts with the blocking and does not count.
+- usagestats, UsageStatsInSample, metricsid*, StabilityMetrics, FirstNotDefault: statistics. A game sends none; it set
+  what the person had chosen for the browser to "no".
+Now a game neither writes these nor reads them (install_static::IsStandaloneGame()). The check values in the profile, the
+file "Variations" there and the blocking of foreign libraries work as before.
+Two more things that Windows keeps for ever:
+- No jump list. It had the browser's tasks ("New window"), which in a game only started the game again.
+- The sandbox of the network process needs an entry below ...\CurrentVersion\AppContainer\Mappings and a folder
+  %LOCALAPPDATA%\Packages\cr.sb.net<number> (Windows starts no process in a container without them). The game deletes both
+  when it ends; after a crash they stay until its next end.
+macOS has none of these. There a game wrote its own path as LastRunAppBundlePath into the preferences of the browser, whose
+bundle id it has; the browser's installed apps look there for the program that they start. Now it does not.
+The installed browser is as before. Linux has none of this.
+What stays on purpose, in files: %LOCALAPPDATA%\Ignis Games\<id> (saves) and Ignis Trust\<id> (newest list of a maker).
+Tests: app_container_unittest.cc, clean_exit_beacon_unittest.cc.
+
+diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.cc
+index 03e85138695201d4d2ded51d5b47ecab1e161c71..4746d82a92878ba1cde5316fdad371e94cb2ecf1 100644
+--- a/chrome/app/chrome_exe_main_win.cc
++++ b/chrome/app/chrome_exe_main_win.cc
+@@ -58,6 +58,7 @@
+ #include "components/ignis/lockdown/start_filter.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/result_codes.h"
++#include "sandbox/win/src/app_container_base.h"
+ #include "third_party/crashpad/crashpad/util/win/initial_client_data.h"
+ 
+ #if defined(WIN_CONSOLE_APP)
+@@ -398,6 +399,12 @@ int main() {
+   int rc = loader->Launch(instance, exe_entry_point_ticks);
+   delete loader;
+ 
++  // The sandbox of the network process needs an entry in the registry and a
++  // folder in "Packages". Nobody else would remove those of a game.
++  if (process_type.empty() && command_line->HasSwitch(ignis::kIgnisAppSwitch)) {
++    sandbox::AppContainerBase::DeleteUsedProfiles();
++  }
++
+   // Process shutdown is hard and some process types have been crashing during
+   // shutdown. TerminateCurrentProcessImmediately is safer and faster.
+   if (process_type == switches::kUtilityProcess) {
+diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
+index e8857aa0cb43b5d7cfadfb7725d05c98738cfa11..849bb33f35d9fc0a424a0608d94ad2befc75b967 100644
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -1393,8 +1393,9 @@ - (void)applicationDidFinishLaunching:(NSNotification*)notify {
+           g_browser_process->profile_manager(), self);
+ 
+   // Record the path to the (browser) app bundle; this is used by the app mode
+-  // shim.
+-  if (base::apple::AmIBundled()) {
++  // shim. A stand-alone game has the bundle id of the browser that is installed
++  // on this Mac: its path would make the browser's installed apps start the game.
++  if (base::apple::AmIBundled() && !ignis::IsStandaloneApp()) {
+     base::ThreadPool::PostTask(
+         FROM_HERE,
+         {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
+diff --git a/chrome/browser/metrics/chrome_metrics_services_manager_client.cc b/chrome/browser/metrics/chrome_metrics_services_manager_client.cc
+index 306a3243369702d70a31926d90377eb2d328eff4..28c091dfffa5165c895045810e43b6c7757d1815 100644
+--- a/chrome/browser/metrics/chrome_metrics_services_manager_client.cc
++++ b/chrome/browser/metrics/chrome_metrics_services_manager_client.cc
+@@ -151,6 +151,9 @@ void OnCrosMetricsReportingSettingChange(
+ // backups of metrics data. Unused except on Windows.
+ std::wstring GetRegistryBackupKey() {
+ #if BUILDFLAG(IS_WIN)
++  if (install_static::IsStandaloneGame()) {
++    return std::wstring();
++  }
+   return install_static::GetRegistryPath().append(L"\\StabilityMetrics");
+ #else
+   return std::wstring();
+diff --git a/chrome/browser/prefs/profile_pref_store_manager.cc b/chrome/browser/prefs/profile_pref_store_manager.cc
+index 58c6082a4cf13a2f1f54e2808fc4b6f8c8b577ed..1763ed7963c28129aa139f0ce714bcfbc2e335b4 100644
+--- a/chrome/browser/prefs/profile_pref_store_manager.cc
++++ b/chrome/browser/prefs/profile_pref_store_manager.cc
+@@ -150,6 +150,10 @@ ProfilePrefStoreManager::CreateTrackedPrefStoreConfiguration(
+ #if BUILDFLAG(IS_WIN)
+       base::AsString16(g_preference_validation_registry_path_for_testing
+                            ? *g_preference_validation_registry_path_for_testing
++                       // The check values in the profile are enough, as on the
++                       // other systems.
++                       : install_static::IsStandaloneGame()
++                           ? std::wstring()
+                            : install_static::GetRegistryPath()),
+ #else
+       std::u16string(),
+diff --git a/chrome/browser/safe_browsing/incident_reporting/platform_state_store_win.cc b/chrome/browser/safe_browsing/incident_reporting/platform_state_store_win.cc
+index 33bc80812d294935aac9934852ab9a4b48c23dac..f1f5268590a6854f0a1ebfabb61639f4a1233fd1 100644
+--- a/chrome/browser/safe_browsing/incident_reporting/platform_state_store_win.cc
++++ b/chrome/browser/safe_browsing/incident_reporting/platform_state_store_win.cc
+@@ -52,6 +52,10 @@ PlatformStateStoreLoadResult ClearStoreData(Profile* profile) {
+ 
+ PlatformStateStoreLoadResult ReadStoreData(Profile* profile,
+                                            std::string* data) {
++  if (install_static::IsStandaloneGame()) {
++    data->clear();
++    return PlatformStateStoreLoadResult::CLEARED_NO_DATA;
++  }
+   // Clear any old state if this is a new profile.
+   if (profile->IsNewProfile()) {
+     data->clear();
+@@ -84,6 +88,9 @@ PlatformStateStoreLoadResult ReadStoreData(Profile* profile,
+ }
+ 
+ void WriteStoreData(Profile* profile, const std::string& data) {
++  if (install_static::IsStandaloneGame()) {
++    return;
++  }
+   base::win::RegKey key;
+   if (key.Create(HKEY_CURRENT_USER, GetStateStoreKeyName().c_str(),
+                  KEY_SET_VALUE | KEY_WOW64_32KEY) == ERROR_SUCCESS) {
+diff --git a/chrome/browser/win/chrome_elf_init.cc b/chrome/browser/win/chrome_elf_init.cc
+index a164d02f1be333b96c27215a3bcfd2c6823e1d22..472966aab875a4224f79650d293958ae111dec32 100644
+--- a/chrome/browser/win/chrome_elf_init.cc
++++ b/chrome/browser/win/chrome_elf_init.cc
+@@ -119,6 +119,10 @@ bool IsBrowserLegacyExtensionPointsBlocked() {
+ }  // namespace
+ 
+ void InitializeChromeElf() {
++  // All of this prepares the next start, through the registry.
++  if (install_static::IsStandaloneGame()) {
++    return;
++  }
+   if (base::FieldTrialList::FindFullName(kBrowserBlocklistTrialName) ==
+       kBrowserBlocklistTrialDisabledGroupName) {
+     // Disable the blocklist for all future runs by removing the beacon.
+diff --git a/chrome/browser/win/isolated_browser/isolated_browser_support.cc b/chrome/browser/win/isolated_browser/isolated_browser_support.cc
+index 53bafb678404a9da46044dfa5718c3e463fe89a0..ed6c0f38f9bc15a2897eaced0ed2de07b556401e 100644
+--- a/chrome/browser/win/isolated_browser/isolated_browser_support.cc
++++ b/chrome/browser/win/isolated_browser/isolated_browser_support.cc
+@@ -64,6 +64,9 @@ std::optional<HRESULT> g_launch_result;
+ 
+ base::expected<base::win::RegKey, LONG> GetIsolatedBrowserRegistryKey(
+     REGSAM access) {
++  if (install_static::IsStandaloneGame()) {
++    return base::unexpected(ERROR_FILE_NOT_FOUND);
++  }
+   base::win::RegKey regkey(HKEY_CURRENT_USER);
+ 
+   auto result =
+diff --git a/chrome/browser/win/jumplist.cc b/chrome/browser/win/jumplist.cc
+index 9fe2974cf6e9d1d5593be3a271be2bd7783a4bff..ff77c79bf4b41c01dfbac025b3b52d9b35c62a4d 100644
+--- a/chrome/browser/win/jumplist.cc
++++ b/chrome/browser/win/jumplist.cc
+@@ -239,7 +239,8 @@ JumpList::UpdateTransaction::~UpdateTransaction() = default;
+ 
+ // static
+ bool JumpList::Enabled() {
+-  return JumpListUpdater::IsEnabled();
++  // The tasks are "New window" and the like. Windows keeps the list for ever.
++  return !install_static::IsStandaloneGame() && JumpListUpdater::IsEnabled();
+ }
+ 
+ void JumpList::Shutdown() {
+diff --git a/chrome/chrome_elf/third_party_dlls/beacon.cc b/chrome/chrome_elf/third_party_dlls/beacon.cc
+index d5617acdee1e1758f2127f6a9b33a20161996c16..9d51675a0b749767fbd7c82aae31233e4f277655 100644
+--- a/chrome/chrome_elf/third_party_dlls/beacon.cc
++++ b/chrome/chrome_elf/third_party_dlls/beacon.cc
+@@ -11,6 +11,10 @@
+ namespace third_party_dlls {
+ 
+ bool LeaveSetupBeacon() {
++  // Always with the blocking, and without counting the starts that failed.
++  if (install_static::IsStandaloneGame()) {
++    return true;
++  }
+   HANDLE key_handle = INVALID_HANDLE_VALUE;
+ 
+   if (!nt::CreateRegKey(nt::HKCU,
+@@ -64,6 +68,9 @@ bool LeaveSetupBeacon() {
+ }
+ 
+ bool ResetBeacon() {
++  if (install_static::IsStandaloneGame()) {
++    return true;
++  }
+   HANDLE key_handle = INVALID_HANDLE_VALUE;
+ 
+   if (!nt::CreateRegKey(nt::HKCU,
+diff --git a/chrome/chrome_elf/third_party_dlls/main.cc b/chrome/chrome_elf/third_party_dlls/main.cc
+index 9ee0429a15fb0bad91e4b1d02c41bd10ce359d28..4cf22165ff92af11a3ff778c121dc7770beede08 100644
+--- a/chrome/chrome_elf/third_party_dlls/main.cc
++++ b/chrome/chrome_elf/third_party_dlls/main.cc
+@@ -32,6 +32,9 @@ bool g_third_party_initialized = false;
+ 
+ // Clear all status codes.
+ bool ResetStatusCodes() {
++  if (install_static::IsStandaloneGame()) {
++    return true;
++  }
+   HANDLE key_handle = nullptr;
+ 
+   // If the ThirdParty registry key does not exist, it will be created now.
+@@ -52,6 +55,9 @@ bool ResetStatusCodes() {
+ 
+ // Store a status code for later consumption.
+ void AddStatusCode(ThirdPartyStatus code) {
++  if (install_static::IsStandaloneGame()) {
++    return;
++  }
+   HANDLE key_handle = nullptr;
+ 
+   if (!nt::CreateRegKey(nt::HKCU,
+diff --git a/chrome/chrome_elf/third_party_dlls/packed_list_file.cc b/chrome/chrome_elf/third_party_dlls/packed_list_file.cc
+index 749ec78e1df77db66fc5a244b8e543117653ec44..480da1fef86394864eee38bf1d80dc54e48275a4 100644
+--- a/chrome/chrome_elf/third_party_dlls/packed_list_file.cc
++++ b/chrome/chrome_elf/third_party_dlls/packed_list_file.cc
+@@ -109,6 +109,10 @@ ThirdPartyStatus ReadInArray(HANDLE file,
+ // - Returns false if the value is not found, is not a REG_SZ, or is empty.
+ bool GetFilePathFromRegistry(std::wstring* file_path) {
+   file_path->clear();
++  // The list belongs to the installed browser.
++  if (install_static::IsStandaloneGame()) {
++    return false;
++  }
+   HANDLE key_handle = nullptr;
+ 
+   if (!nt::CreateRegKey(nt::HKCU,
+diff --git a/chrome/install_static/install_util.cc b/chrome/install_static/install_util.cc
+index 0a8af7cc25f065012bb1f3d59ddd61c15067f7e1..0026868eefd26cf380e1c37aa8d2896872154712 100644
+--- a/chrome/install_static/install_util.cc
++++ b/chrome/install_static/install_util.cc
+@@ -27,6 +27,7 @@
+ #include "chrome/install_static/install_modes.h"
+ #include "chrome/install_static/policy_path_parser.h"
+ #include "chrome/install_static/user_data_dir.h"
++#include "components/ignis/lockdown/start_filter.h"
+ 
+ namespace install_static {
+ 
+@@ -474,6 +475,10 @@ bool GetCollectStatsConsent() {
+           out_value == 1);
+ }
+ 
++bool IsStandaloneGame() {
++  return ignis::IsSealedCommandLine(::GetCommandLineW());
++}
++
+ bool GetCollectStatsInSample() {
+   std::wstring registry_path = GetRegistryPath();
+ 
+@@ -488,6 +493,9 @@ bool GetCollectStatsInSample() {
+ }
+ 
+ bool SetCollectStatsInSample(bool in_sample) {
++  if (IsStandaloneGame()) {
++    return false;
++  }
+   std::wstring registry_path = GetRegistryPath();
+ 
+   HANDLE key_handle = INVALID_HANDLE_VALUE;
+diff --git a/chrome/install_static/install_util.h b/chrome/install_static/install_util.h
+index 2bfaab3e5fa17742ebbe4ce7cf55398f5b8e5967..06ba08db4e438bd46635a714ad1649b8bc71f4d3 100644
+--- a/chrome/install_static/install_util.h
++++ b/chrome/install_static/install_util.h
+@@ -182,6 +182,12 @@ const wchar_t* GetSandboxSidPrefix();
+ // Returns the brand-specific safe browsing client name.
+ std::string GetSafeBrowsingName();
+ 
++// True in every process of a stand-alone game. A shop removes only the folder of
++// such a game, so the game keeps nothing in the registry: nobody would delete it.
++// GetRegistryPath() is the key of the installed browser, which is another
++// program: its states and choices are not those of a game.
++bool IsStandaloneGame();
++
+ // Returns true if usage stats collecting is enabled for this user for the
+ // current executable.
+ bool GetCollectStatsConsent();
+diff --git a/chrome/installer/util/beacons.cc b/chrome/installer/util/beacons.cc
+index bbcfeb15c0fb1a9a86916bcb1cf43b1d5c2ebd7e..42cd36028cb21aa73895432886d4c3add31548b2 100644
+--- a/chrome/installer/util/beacons.cc
++++ b/chrome/installer/util/beacons.cc
+@@ -71,6 +71,9 @@ Beacon::Beacon(std::wstring_view name, BeaconType type, BeaconScope scope)
+ Beacon::~Beacon() = default;
+ 
+ void Beacon::Update() {
++  if (install_static::IsStandaloneGame()) {
++    return;
++  }
+   const REGSAM kAccess = KEY_WOW64_32KEY | KEY_QUERY_VALUE | KEY_SET_VALUE;
+   base::win::RegKey key;
+ 
+@@ -89,6 +92,9 @@ void Beacon::Update() {
+ }
+ 
+ void Beacon::Remove() {
++  if (install_static::IsStandaloneGame()) {
++    return;
++  }
+   const REGSAM kAccess = KEY_WOW64_32KEY | KEY_SET_VALUE;
+   base::win::RegKey key;
+ 
+diff --git a/chrome/installer/util/google_update_settings_win.cc b/chrome/installer/util/google_update_settings_win.cc
+index c680e755113d3c2e2df69f610531be0d0e8373bb..73d9b5bbc233d73689da9191d5d28b7090b76416 100644
+--- a/chrome/installer/util/google_update_settings_win.cc
++++ b/chrome/installer/util/google_update_settings_win.cc
+@@ -67,6 +67,9 @@ base::LazyThreadPoolSequencedTaskRunner g_collect_stats_consent_task_runner =
+ bool ReadGoogleUpdateStrKeyFromRoot(HKEY root,
+                                     const wchar_t* const name,
+                                     std::wstring* value) {
++  if (install_static::IsStandaloneGame()) {
++    return false;
++  }
+   RegKey key;
+   return key.Open(root, install_static::GetClientStateKeyPath().c_str(),
+                   KEY_QUERY_VALUE | KEY_WOW64_32KEY) == ERROR_SUCCESS &&
+@@ -123,6 +126,9 @@ std::optional<std::wstring> ReadGoogleUpdateCohortStrKey(
+ // per-user data should use install_details::GetRegistryPath().
+ bool WriteUserGoogleUpdateStrKey(const wchar_t* const name,
+                                  const std::wstring& value) {
++  if (install_static::IsStandaloneGame()) {
++    return false;
++  }
+   RegKey key;
+   return key.Create(HKEY_CURRENT_USER,
+                     install_static::GetClientStateKeyPath().c_str(),
+@@ -204,6 +210,11 @@ google_update::Tristate GetCollectStatsConsentImpl(
+     decltype(&install_static::GetClientStateKeyPath) state_key_fn_ptr,
+     decltype(&install_static::GetClientStateMediumKeyPath)
+         state_medium_key_fn_ptr) {
++  // What the person chose in the installed browser is not for a game, and a game
++  // does not change it.
++  if (install_static::IsStandaloneGame()) {
++    return google_update::TRISTATE_FALSE;
++  }
+   const bool system_install = install_static::IsSystemInstall();
+   DWORD value = google_update::TRISTATE_NONE;
+   bool have_value = false;
+@@ -256,6 +267,9 @@ bool GoogleUpdateSettings::GetCollectStatsConsent() {
+ }
+ 
+ bool GoogleUpdateSettings::SetCollectStatsConsent(bool consented) {
++  if (install_static::IsStandaloneGame()) {
++    return false;
++  }
+   DWORD value =
+       consented ? google_update::TRISTATE_TRUE : google_update::TRISTATE_FALSE;
+ 
+diff --git a/components/metrics/clean_exit_beacon.cc b/components/metrics/clean_exit_beacon.cc
+index 8cf5716327ecddce1d1d6468697e34018ac26d9c..d82132997902deb0cf23c58050bb1f157a1e9c85 100644
+--- a/components/metrics/clean_exit_beacon.cc
++++ b/components/metrics/clean_exit_beacon.cc
+@@ -360,7 +360,9 @@ void CleanExitBeacon::WriteBeaconValue(bool exited_cleanly,
+ 
+ #if BUILDFLAG(IS_WIN)
+   base::win::RegKey regkey;
+-  if (regkey.Create(HKEY_CURRENT_USER, backup_registry_key_.c_str(),
++  // An empty name would be HKEY_CURRENT_USER itself.
++  if (!backup_registry_key_.empty() &&
++      regkey.Create(HKEY_CURRENT_USER, backup_registry_key_.c_str(),
+                     KEY_ALL_ACCESS) == ERROR_SUCCESS) {
+     regkey.WriteValue(base::ASCIIToWide(prefs::kStabilityExitedCleanly).c_str(),
+                       exited_cleanly ? 1u : 0u);
+@@ -377,7 +379,8 @@ std::optional<bool> CleanExitBeacon::ExitedCleanly() {
+ #if BUILDFLAG(IS_WIN)
+   base::win::RegKey regkey;
+   DWORD value = 0u;
+-  if (regkey.Open(HKEY_CURRENT_USER, backup_registry_key_.c_str(),
++  if (!backup_registry_key_.empty() &&
++      regkey.Open(HKEY_CURRENT_USER, backup_registry_key_.c_str(),
+                   KEY_ALL_ACCESS) == ERROR_SUCCESS &&
+       regkey.ReadValueDW(
+           base::ASCIIToWide(prefs::kStabilityExitedCleanly).c_str(), &value) ==
+diff --git a/components/metrics/clean_exit_beacon_unittest.cc b/components/metrics/clean_exit_beacon_unittest.cc
+index 517379df21012f8a74964d0ddee24992a57bffee..c953118cc87e9b4cd683178b4dfd62b441c0b74a 100644
+--- a/components/metrics/clean_exit_beacon_unittest.cc
++++ b/components/metrics/clean_exit_beacon_unittest.cc
+@@ -28,6 +28,14 @@
+ #include "components/variations/variations_test_utils.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++
++#include "base/strings/utf_string_conversions.h"
++#include "base/test/test_reg_util_win.h"
++#include "base/win/registry.h"
++#endif
++
+ namespace metrics {
+ namespace {
+ 
+@@ -159,6 +167,21 @@ TEST_F(CleanExitBeaconTest, InitWithoutUserDataDir) {
+       "Variations.ExtendedSafeMode.BeaconFileStateAtStartup", 0);
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++TEST_F(CleanExitBeaconTest, IgnisWithoutABackupKeyNothingIsWritten) {
++  registry_util::RegistryOverrideManager registry;
++  ASSERT_NO_FATAL_FAILURE(registry.OverrideRegistry(HKEY_CURRENT_USER));
++  TestCleanExitBeacon beacon(&prefs_, user_data_dir_.GetPath());
++  beacon.WriteBeaconValue(/*exited_cleanly=*/false);
++  EXPECT_FALSE(base::win::RegKey(HKEY_CURRENT_USER, L"", KEY_READ)
++                   .HasValue(base::ASCIIToWide(prefs::kStabilityExitedCleanly)
++                                 .c_str()));
++  // The file has it.
++  EXPECT_FALSE(TestCleanExitBeacon(&prefs_, user_data_dir_.GetPath())
++                   .exited_cleanly());
++}
++#endif
++
+ INSTANTIATE_TEST_SUITE_P(
+     All,
+     BadBeaconFileTest,
+diff --git a/sandbox/win/src/app_container_base.cc b/sandbox/win/src/app_container_base.cc
+index 1554bceb302e23c1d5b78bf66710b2236c4df337..6ab4d2806748481c896f9de15690094599c3dc2a 100644
+--- a/sandbox/win/src/app_container_base.cc
++++ b/sandbox/win/src/app_container_base.cc
+@@ -10,8 +10,11 @@
+ 
+ #include <utility>
+ 
++#include "base/containers/flat_set.h"
+ #include "base/files/file_util.h"
++#include "base/no_destructor.h"
+ #include "base/path_service.h"
++#include "base/synchronization/lock.h"
+ #include "base/types/expected.h"
+ #include "base/win/scoped_handle.h"
+ #include "base/win/security_descriptor.h"
+@@ -145,6 +148,17 @@ bool CreateProfileDirectory(base::wcstring_view package_name,
+   return true;
+ }
+ 
++// The names of the profiles that this process has used.
++struct UsedProfiles {
++  static UsedProfiles& Get() {
++    static base::NoDestructor<UsedProfiles> used;
++    return *used;
++  }
++
++  base::Lock lock;
++  base::flat_set<std::wstring> names;
++};
++
+ class ProfileLock {
+  public:
+   ProfileLock()
+@@ -186,6 +200,11 @@ std::unique_ptr<AppContainerBase> AppContainerBase::CreateProfile(
+     return nullptr;
+   }
+ 
++  {
++    UsedProfiles& used = UsedProfiles::Get();
++    base::AutoLock used_lock(used.lock);
++    used.names.emplace(package_name);
++  }
+   HRESULT hr = RegisterSid(*package_sid, package_name, display_name);
+   if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
+     return std::make_unique<AppContainerBase>(
+@@ -248,6 +267,19 @@ bool AppContainerBase::Delete(base::wcstring_view package_name) {
+          base::DeletePathRecursively(*profile_path) && result;
+ }
+ 
++// static
++void AppContainerBase::DeleteUsedProfiles() {
++  base::flat_set<std::wstring> names;
++  {
++    UsedProfiles& used = UsedProfiles::Get();
++    base::AutoLock used_lock(used.lock);
++    names.swap(used.names);
++  }
++  for (const std::wstring& name : names) {
++    Delete(name);
++  }
++}
++
+ AppContainerBase::AppContainerBase(std::wstring_view package_name,
+                                    base::win::Sid package_sid,
+                                    AppContainerType type)
+diff --git a/sandbox/win/src/app_container_base.h b/sandbox/win/src/app_container_base.h
+index 700475146bf5c52e603b6852396ad54fe4cfdb4d..4f0f770eb457abccc7f80f47058f5f78fafb3b13 100644
+--- a/sandbox/win/src/app_container_base.h
++++ b/sandbox/win/src/app_container_base.h
+@@ -72,6 +72,10 @@ class AppContainerBase final : public AppContainer {
+   // package doesn't already exist.
+   static bool Delete(base::wcstring_view package_name);
+ 
++  // Deletes the profiles that this process has asked CreateProfile() for. Call
++  // it when no process runs in them any more. The next start makes them again.
++  static void DeleteUsedProfiles();
++
+   // Build an impersontion token from an existing token.
+   // `token` specify the base token to create the new token from. Must have
+   // TOKEN_DUPLICATE access. The token is created with the impersonation
+diff --git a/sandbox/win/src/app_container_unittest.cc b/sandbox/win/src/app_container_unittest.cc
+index 6bd11f270227b8c9a3da6a087ef181fbf49237ea..5bb895f8d738119a4d94c37ab9c5c5f2e77adf7d 100644
+--- a/sandbox/win/src/app_container_unittest.cc
++++ b/sandbox/win/src/app_container_unittest.cc
+@@ -295,6 +295,34 @@ TEST(AppContainerTest, CreateAndDeleteAppContainerProfile) {
+   EXPECT_FALSE(ProfileExist(package_name));
+ }
+ 
++TEST(AppContainerTest, IgnisDeleteUsedProfiles) {
++  if (!features::IsAppContainerSandboxSupported()) {
++    return;
++  }
++  const std::wstring used = GenerateRandomPackageName();
++  const std::wstring used_again = GenerateRandomPackageName();
++  const std::wstring opened = GenerateRandomPackageName();
++  ASSERT_TRUE(AppContainerBase::CreateProfile(used, L"Name"));
++  // Left behind by an earlier process.
++  ASSERT_TRUE(AppContainerBase::CreateProfile(used_again, L"Name"));
++  ASSERT_TRUE(AppContainerBase::CreateProfile(used_again, L"Name"));
++  AppContainerBase::DeleteUsedProfiles();
++  EXPECT_FALSE(ProfileExist(used));
++  EXPECT_FALSE(ProfileExist(used_again));
++  // The next one is as the first.
++  std::unique_ptr<AppContainerBase> container =
++      AppContainerBase::CreateProfile(used, L"Name");
++  ASSERT_TRUE(container);
++  EXPECT_TRUE(ProfileExist(used));
++  CheckProfileDirectoryLayout(container.get());
++  AppContainerBase::DeleteUsedProfiles();
++  EXPECT_FALSE(ProfileExist(used));
++  // Opening alone makes no profile, and there is nothing to delete.
++  ASSERT_TRUE(AppContainerBase::Open(opened));
++  AppContainerBase::DeleteUsedProfiles();
++  EXPECT_FALSE(ProfileExist(opened));
++}
++
+ TEST(AppContainerTest, CreateAndOpenAppContainer) {
+   if (!features::IsAppContainerSandboxSupported())
+     return;
+diff --git a/services/preferences/tracked/tracked_persistent_pref_store_factory.cc b/services/preferences/tracked/tracked_persistent_pref_store_factory.cc
+index e1de1d19426d2748d10ff9b32d3217f7d86c8b5f..c082897dd8daa83cc7cfe4aba5ca8f7feef9e9bc 100644
+--- a/services/preferences/tracked/tracked_persistent_pref_store_factory.cc
++++ b/services/preferences/tracked/tracked_persistent_pref_store_factory.cc
+@@ -54,6 +54,9 @@ GetExternalVerificationPrefHashStorePair(
+     const prefs::mojom::TrackedPersistentPrefStoreConfiguration& config,
+     scoped_refptr<TempScopedDirCleaner> temp_dir_cleaner) {
+ #if BUILDFLAG(IS_WIN)
++  if (config.registry_path.empty()) {
++    return std::make_pair(nullptr, nullptr);
++  }
+   return std::make_pair(
+       std::make_unique<PrefHashStoreImpl>(config.registry_seed,
+                                           false /* use_super_hmac */,

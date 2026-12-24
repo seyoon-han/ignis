@@ -253,6 +253,57 @@ fn settings_that_contradict_each_other_are_refused() {
     );
 }
 
+fn epic() -> Value {
+    json!({
+        "organization": "o-aaaabbbb", "product": "0123abcd", "artifacts": {"windows": "a1", "macos": "a2"},
+        "login": {"client": "xyza7891", "client_secret": "AbC+/=9", "sandboxes": [
+            {"sandbox": "live1", "deployment": "d1"}, {"sandbox": "dev1", "deployment": "d2"}]}
+    })
+}
+
+#[test]
+fn ids_at_epic_are_plain_words() {
+    parse(&with("/epic", epic())).unwrap();
+    let changed = |pointer: &str, v: Value| {
+        let mut e = epic();
+        *e.pointer_mut(pointer).unwrap() = v;
+        e
+    };
+    let mut no_login = epic();
+    no_login.as_object_mut().unwrap().remove("login");
+    parse(&with("/epic", no_login)).unwrap();
+    let long = "a".repeat(65);
+    // Each of these would change what the upload tool or a script does.
+    for id in ["", "-mode=UploadBinary", "a b", "a\"b", "$(id)", "a`b", "a;b", "a%b", "a\nb", "é", "../a", "_a", &long] {
+        for at in ["/organization", "/product", "/artifacts/windows", "/artifacts/macos", "/login/client",
+                   "/login/sandboxes/0/sandbox", "/login/sandboxes/1/deployment"] {
+            refused("/epic", &[changed(at, json!(id))]);
+        }
+    }
+    for secret in ["", "a b", "a\"b", "$(id)", "a`b", "a\nb", "é", &"a".repeat(129)] {
+        refused("/epic", &[changed("/login/client_secret", json!(secret))]);
+    }
+    refused(
+        "/epic",
+        &[
+            changed("/artifacts/macos", json!("a1")),
+            changed("/login/sandboxes", json!([])),
+            changed("/login/sandboxes/1/sandbox", json!("live1")),
+            json!({"organization": "o", "product": "p", "artifacts": {}, "upload_secret": "x"}),
+        ],
+    );
+}
+
+#[test]
+fn achievements_have_names_that_every_shop_takes() {
+    parse(&with("/achievements", json!(["first_win", "ACH_2"]))).unwrap();
+    let many: Vec<String> = (0..501).map(|n| format!("a{n}")).collect();
+    refused(
+        "/achievements",
+        &[json!([""]), json!(["a b"]), json!(["first-win"]), json!(["a", "a"]), json!(["ü"]), json!(["a".repeat(65)]), json!(many)],
+    );
+}
+
 #[test]
 fn unknown_and_repeated_fields_are_refused() {
     refused("/switches", &[json!("--no-sandbox")]);
@@ -400,7 +451,37 @@ fn record() -> Record {
         package: Seal { size: 1000, block_size: 300, block_sha256: Hash([1; 32]) },
         program: "app".into(),
         runtime: FileList::scan(d.path()).unwrap(),
+        shop: None,
     }
+}
+
+/// The shop's folder holds the one library of this shop for this system, and nothing else.
+#[test]
+fn the_library_of_the_shop_has_one_name() {
+    let list = |names: &[&str]| {
+        let d = TempDir::new().unwrap();
+        names.iter().for_each(|n| std::fs::write(d.path().join(n), n).unwrap());
+        Some(FileList::scan(d.path()).unwrap())
+    };
+    let epic: ignis_record::game::Epic = serde_json::from_value(epic()).unwrap();
+    let with = |channel, names: &[&str], login: bool| {
+        let mut r = record();
+        r.channel = channel;
+        r.game.epic = Some(epic.clone());
+        if !login {
+            r.game.epic.as_mut().unwrap().login = None;
+        }
+        r.shop = list(names);
+        r.validate().is_ok()
+    };
+    assert!(with(Channel::Steam, &["libsteam_api.dylib"], false));
+    assert!(with(Channel::Epic, &["libEOSSDK-Mac-Shipping.dylib"], true));
+    assert!(!with(Channel::Epic, &["libEOSSDK-Mac-Shipping.dylib"], false));
+    assert!(!with(Channel::Epic, &["libsteam_api.dylib"], true));
+    assert!(!with(Channel::Steam, &["steam_api64.dll"], true));
+    assert!(!with(Channel::Direct, &["libsteam_api.dylib"], true));
+    assert!(!with(Channel::Steam, &["libsteam_api.dylib", "more.dylib"], true));
+    assert!(!with(Channel::Steam, &[], true));
 }
 
 #[test]

@@ -98,6 +98,7 @@ impl Input {
             accept_vulnerable: None,
             allowed_findings: vec![],
             launchers: BTreeMap::new(),
+            shop_libraries: BTreeMap::new(),
             sign_macos: None,
         }
     }

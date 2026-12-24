@@ -36,7 +36,19 @@ impl Platform {
 #[serde(rename_all = "kebab-case")]
 pub enum Channel {
     Steam,
+    Epic,
     Direct,
+}
+
+impl Channel {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "steam" => Self::Steam,
+            "epic" => Self::Epic,
+            "direct" => Self::Direct,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +62,20 @@ pub struct Record {
     /// Path of the program inside the runtime folder.
     pub program: String,
     pub runtime: FileList,
+    /// The shop's own library, for the launcher. A build without it has no shop to talk to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shop: Option<FileList>,
+}
+
+/// The one name under which a launcher looks for the library of a shop.
+pub fn shop_library(channel: Channel, platform: Platform) -> Option<&'static str> {
+    Some(match (channel, platform) {
+        (Channel::Steam, Platform::Windows) => "steam_api64.dll",
+        (Channel::Steam, Platform::Macos) => "libsteam_api.dylib",
+        (Channel::Epic, Platform::Windows) => "EOSSDK-Win64-Shipping.dll",
+        (Channel::Epic, Platform::Macos) => "libEOSSDK-Mac-Shipping.dylib",
+        (Channel::Direct, _) => return None,
+    })
 }
 
 impl Record {
@@ -85,6 +111,18 @@ impl Record {
         }
         if self.channel == Channel::Steam && self.game.steam.is_none() {
             return Err(Error::Record("Steam build without a Steam app id".into()));
+        }
+        if self.channel == Channel::Epic && self.game.epic.is_none() {
+            return Err(Error::Record("Epic build without the ids of the game at Epic".into()));
+        }
+        if let Some(shop) = &self.shop {
+            let name = shop_library(self.channel, self.platform);
+            if shop.files.len() != 1 || !shop.links.is_empty() || name != Some(&shop.files[0].path) {
+                return Err(Error::Record("the shop's folder holds one file, the library of the shop".into()));
+            }
+            if self.channel == Channel::Epic && self.game.epic.as_ref().is_none_or(|e| e.login.is_none()) {
+                return Err(Error::Record("Epic's library without \"epic.login\"".into()));
+            }
         }
         if self.platform == Platform::Windows && !self.runtime.links.is_empty() {
             return Err(Error::Record("links in a Windows runtime".into()));

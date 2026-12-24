@@ -81,7 +81,7 @@ The server is off until you start it. Each agent has a token of its own and sees
 | No hardware ray tracing, no upscaler | Adds both to WebGPU: ray queries in your shaders, and DLSS or MetalFX behind one call | ✅ Works today, [tested on few cards](#graphics) |
 | A blank screen while shaders compile | The kit starts with simpler light and changes over once, when the rest is ready | ✅ Works today |
 | No way into a shop | Writes the folder and the scripts for an upload to Steam or Epic | 🚧 In progress: [never tried with a real account](#shops) |
-| No shop login, achievements or friends | One small set of calls in JavaScript for both shops: login, achievements, inviting friends into a room | 🚧 In progress: [tested with stand-ins, not in the preview](#shops) |
+| No shop login, achievements or friends | One small set of calls in JavaScript for both shops: login, achievements, inviting friends into a room | 🚧 In progress: [tested with stand-ins, not yet with the real shops](#shops) |
 | Multiplayer on a WebSocket: one lost packet holds up the rest | Rooms for web games, encrypted, over UDP. Your game server decides what is true. | 🔒 [Works in our builds](#multiplayer-and-the-security-module), private |
 | No anti-cheat | An optional security module: checks the game before and while it runs, and answers your game server | 🔒 [Works in our builds on Windows](#multiplayer-and-the-security-module), private |
 
@@ -154,7 +154,7 @@ These twelve went through `ignis build`. For Unity's Gzip, Brotli, PWA and WebGP
 
 `ignis build my-game --channel steam` writes the upload folder, `app_build.vdf` and the depot scripts, set so that a first run uploads nothing. We have not tried it with a real Steam account. If you have an app there and would try it with us, [tell us](CONTRIBUTING.md#game-developers). For other shops you have an ordinary folder on Windows and an `.app` on macOS.
 
-**Steam and Epic, in progress and not in this preview.** Your game asks one module for the shop: who is playing (a ticket that your server checks), achievements, the language, and inviting friends into a room. The same lines of code work in both shops, and on a website the module simply says that there is no shop. The shop's library runs in a small process of its own, so a crash there does not end the game. All of this passed our tests on Windows and macOS with stand-ins that we wrote for the shops' libraries. No real shop has seen it yet. The overlay is not drawn over the game.
+**Steam and Epic, in progress.** Your game asks one module for the shop: who is playing (a ticket that your server checks), achievements, the language, and inviting friends into a room. The same lines of code work in both shops, and on a website the module simply says that there is no shop. The shop's library runs in a small process of its own, so a crash there does not end the game. All of this passed our tests on Windows and macOS with stand-ins that we wrote for the shops' libraries. No real shop has seen it yet. The overlay is not drawn over the game. What a shop asks of you, the calls and the upload: [docs/STORES.md](docs/STORES.md).
 
 ## Multiplayer and the security module
 
@@ -203,7 +203,7 @@ Hardware ray queries and the upscalers exist only in the runtime, and only for g
 | Ray queries for your own WGSL shaders | Runtime, Windows and macOS | ✅ Works today |
 | DLSS super resolution and ray reconstruction (SDK 310.9.16) | Runtime, NVIDIA RTX on Windows | ✅ Works today |
 | MetalFX upscaler (from macOS 14.4) and denoiser (from macOS 26); tested on macOS 27 | Runtime, Apple silicon | ✅ Works today |
-| FSR 3.1.6 | Runtime, other cards on Windows | 🚧 In progress: runs, but never tried on an AMD or Intel card, and needs the Visual C++ runtime on the PC |
+| FSR 3.1.6 | Runtime, other cards on Windows | 🚧 In progress: runs with nothing else installed, but never tried on an AMD or Intel card |
 | Path traced light, in compute shaders or with the card's ray tracing hardware | WebGPU; hardware in the runtime | ✅ Works today |
 | Distance field light, for cards that cannot trace enough rays | WebGPU | ✅ Works today |
 | Raster with sun and lamp shadows and a grid of light probes | WebGPU | ✅ Works today |
@@ -249,7 +249,7 @@ On a strong PC with an RTX 5090, a game runs about as fast in Ignis as in Chrome
 
 </details>
 
-<sub>¹ The file name makes this difference, not our work: named `chrome.exe`, Ignis makes 101 frames per second here, as many as Chrome, and Chrome named `ignis.exe` makes 110. ² We have not tested whether the file name makes this difference, too.</sub>
+<sub>¹ The file name makes this difference, not our work: when we measured again with the names exchanged, Ignis named `chrome.exe` made 101 frames per second, as many as Chrome in the same test, and Chrome named `ignis.exe` made 110. ² We have not tested whether the file name makes this difference, too.</sub>
 
 - **Why it stutters less on the server:** Ignis compiles shaders at a lower priority than the game's own work, on at most six threads. With 8 threads this takes longer, and until it is done Ignis makes fewer frames per second at 2560×1440.
 - **First frame:** on the PC it comes 0.16 s later than in Chrome (median). The ranges overlap, and we do not know the reason yet.
@@ -296,7 +296,7 @@ Found a security hole? Please [report it in private](SECURITY.md).
 | [`mcp/`](mcp/README.md) | The server for agents: Rust |
 | [`browser/`](browser/README.md) | The runtime: [patches](docs/PATCHES.md) for Chromium 159 and the build script |
 | [`examples/`](examples/README.md), [`tests/`](tests/README.md) | The rally game by Matthew Abides, small examples of ours; pages that test the runtime |
-| [`docs/`](docs/START.md) | [First hour](docs/START.md), [graphics](docs/GRAPHICS.md), [packaging](docs/PACKAGING.md), [patches](docs/PATCHES.md), [speed](docs/SPEED.md) |
+| [`docs/`](docs/START.md) | [First hour](docs/START.md), [graphics](docs/GRAPHICS.md), [packaging](docs/PACKAGING.md), [shops](docs/STORES.md), [patches](docs/PATCHES.md), [speed](docs/SPEED.md) |
 
 ## Licence
 

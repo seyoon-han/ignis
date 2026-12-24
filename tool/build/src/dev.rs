@@ -2,8 +2,8 @@
 //! loaded again after every change, with its messages in the terminal. For the developer's own computer
 //! only: it listens on 127.0.0.1.
 
-use crate::{At, Error, Result, app, browser, engine};
-use ignis_record::game::Game;
+use crate::{At, Error, Result, app, browser, engine, importmap};
+use ignis_record::game::{Game, Graphics};
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
@@ -72,6 +72,7 @@ pub fn run(o: &Options) -> Result<()> {
     })?;
     let port = listener.local_addr().at(&dir)?.port();
     let url = format!("http://127.0.0.1:{port}/");
+    let tier = tier(game.as_ref(), port);
     let servers = game.map_or_else(Vec::new, |g| g.servers);
     let project = project.fitted.is_some().then(|| Mutex::new(project));
     let site = Arc::new(Site { root, project, source, start, servers, port, said: Mutex::default() });
@@ -88,7 +89,11 @@ pub fn run(o: &Options) -> Result<()> {
                 let ignis = program.components().any(|p| p.as_os_str() == "Ignis" || p.as_os_str() == "Ignis.app");
                 let profile = dir.join(".ignis").join(if ignis { "profile" } else { "profile-other" });
                 c.arg(format!("--user-data-dir={}", profile.display()));
-                c.arg(format!("--ignis-game-origins=http://127.0.0.1:{port}"));
+                if let Some(switch) = &tier {
+                    c.arg(switch);
+                } else {
+                    println!("\"graphics\" is \"standard\": no ray query, no upscaler, as in the finished game");
+                }
                 c.args(["--no-first-run", "--no-default-browser-check"]);
                 // The profile holds test data only: keep the system's keychain out of it.
                 if cfg!(target_os = "macos") {
@@ -106,6 +111,13 @@ pub fn run(o: &Options) -> Result<()> {
         std::thread::spawn(move || drop(serve(stream, &site)));
     }
     Ok(())
+}
+
+/// The switch that makes the page a game for the browser. As in the finished program: "standard", also when the line
+/// is missing, is what any website gets. A folder without settings has not decided yet and gets everything.
+fn tier(game: Option<&Game>, port: u16) -> Option<String> {
+    let all = game.is_none_or(|g| g.graphics == Graphics::Game);
+    all.then(|| format!("--ignis-game-origins=http://127.0.0.1:{port}"))
 }
 
 fn serve(mut stream: TcpStream, site: &Site) -> std::io::Result<()> {
@@ -133,6 +145,7 @@ fn serve(mut stream: TcpStream, site: &Site) -> std::io::Result<()> {
     }
     match (method, path) {
         ("GET", "/.ignis/dev.js") => answer(&mut stream, site, "200 OK", "text/javascript", include_bytes!("dev.js")),
+        ("GET", SHOP_FILE) => answer(&mut stream, site, "200 OK", "text/javascript", shop_file().unwrap_or(b"")),
         ("GET", "/.ignis/events") => events(&mut stream, site),
         ("POST", "/.ignis/log") => {
             if headers.get("origin") != Some(&format!("http://{host}")) {
@@ -148,6 +161,8 @@ fn serve(mut stream: TcpStream, site: &Site) -> std::io::Result<()> {
             Some((name, mut data)) => {
                 if name.ends_with(".html") || name.ends_with(".htm") {
                     data = with_helper(&data);
+                } else if name.ends_with(".js") || name.ends_with(".mjs") {
+                    data = without_shop(data);
                 }
                 let kind = app::content_type(&name);
                 answer(&mut stream, site, "200 OK", kind, if method == "HEAD" { &[] } else { &data })
@@ -203,6 +218,30 @@ fn with_helper(page: &[u8]) -> Vec<u8> {
     });
     let at = after.unwrap_or(0);
     [&page[..at], b"<script src=\"/.ignis/dev.js\"></script>", &page[at..]].concat()
+}
+
+const SHOP: &str = "ignis:shop";
+const SHOP_FILE: &str = "/.ignis/shop.js";
+
+/// The file of the kit that says "there is no shop".
+fn shop_file() -> Option<&'static [u8]> {
+    crate::embedded::KIT.iter().find(|(name, _)| *name == "shop.js").map(|(_, data)| *data)
+}
+
+/// Only a finished game has the module `ignis:shop`. Here a script that imports it gets the file that says so, whatever the page's
+/// import map had for it: the map is not there any more, as in the finished game.
+fn without_shop(script: Vec<u8>) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(&script) else { return script };
+    if !text.contains(SHOP) || shop_file().is_none() {
+        return script;
+    }
+    let mut new = text.to_string();
+    for import in importmap::imports(text).unwrap_or_default().iter().rev() {
+        if import.name.as_deref() == Some(SHOP) {
+            new.replace_range(import.at.start as usize..import.at.end as usize, &format!("\"{SHOP_FILE}\""));
+        }
+    }
+    new.into_bytes()
 }
 
 fn report(site: &Site, message: &str) {
@@ -268,4 +307,38 @@ fn events(stream: &mut TcpStream, site: &Site) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_game_gets_here_what_it_gets_when_it_is_finished() {
+        let game = |line: &str| {
+            let text = format!(
+                r#"{{"format":1,"id":"com.example.g","name":"G","version":1,"display_version":"1","icon":"i.png",
+                "runtime":"159.0.1.2",{line}"guard":"signed"}}"#
+            );
+            Game::parse(text.as_bytes()).unwrap()
+        };
+        let all = Some("--ignis-game-origins=http://127.0.0.1:81".to_string());
+        assert_eq!(tier(Some(&game(r#""graphics":"game","#)), 81), all);
+        assert_eq!(tier(Some(&game(r#""graphics":"standard","#)), 81), None);
+        assert_eq!(tier(Some(&game("")), 81), None);
+        assert_eq!(tier(None, 81), all);
+    }
+
+    #[test]
+    fn a_script_gets_no_shop_here() {
+        let new = |text: &str| String::from_utf8(without_shop(text.as_bytes().to_vec())).unwrap();
+        assert_eq!(
+            new("import { shop } from 'ignis:shop';\nawait import(\"ignis:shop\"); // ignis:shop\n"),
+            "import { shop } from \"/.ignis/shop.js\";\nawait import(\"/.ignis/shop.js\"); // ignis:shop\n"
+        );
+        for same in ["import './a.js'; const name = 'ignis:shop';", "no script: ignis:shop {"] {
+            assert_eq!(new(same), same);
+        }
+        assert!(std::str::from_utf8(shop_file().unwrap()).unwrap().contains("export const { shop, ShopError }"));
+    }
 }

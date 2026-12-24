@@ -2,12 +2,12 @@
 
 use crate::advisories::Advisories;
 use crate::key::GameKey;
-use crate::{app, brand, bundle, emit, icon, runtime, secrets, web, At, Error, Result};
+use crate::{app, brand, bundle, emit, epic, icon, library, runtime, secrets, web, At, Error, Result};
 use ignis_pack::manifest::Hash;
 use ignis_record::bundle::PACKAGE_FILE;
 use ignis_record::files::FileList;
-use ignis_record::game::Game;
-use ignis_record::record::{Channel, Platform, RECORD_FILE, Record};
+use ignis_record::game::{Epic, Game, Steam};
+use ignis_record::record::{Channel, Platform, RECORD_FILE, Record, shop_library};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -28,6 +28,8 @@ pub struct Options {
     pub allowed_findings: Vec<String>,
     /// Compiled launchers, if there are any yet.
     pub launchers: BTreeMap<Platform, PathBuf>,
+    /// The shop's own library, from the studio's copy of the shop's SDK. Without it the game has no shop to talk to.
+    pub shop_libraries: BTreeMap<Platform, PathBuf>,
     /// The identity that signs the runtime's app again after it took the game's name, when somebody signed it.
     pub sign_macos: Option<String>,
 }
@@ -71,22 +73,10 @@ pub fn build(o: &Options) -> Result<(Report, bool)> {
         return Err(Error::Option(format!("{} exists already: delete it or give another --out", o.out.display())));
     }
     let game = Game::parse(&fs::read(&o.game).at(&o.game)?)?;
-    let steam = match (o.channel, &game.steam) {
-        (Channel::Direct, _) => None,
-        (Channel::Steam, None) => {
-            return Err(Error::Option("--channel steam needs \"steam\" in ignis.game.json (or build with --channel direct)".into()));
-        }
-        (Channel::Steam, Some(s)) => {
-            let depot = |p| if p == Platform::Windows { s.depots.windows } else { s.depots.macos };
-            let mut depots = vec![];
-            for p in &o.targets {
-                let id = depot(*p)
-                    .ok_or_else(|| Error::Option(format!("steam.depots.{} is not set", p.name())))?;
-                depots.push((*p, id));
-            }
-            Some((s, depots))
-        }
-    };
+    let shop = Shop::of(o, &game)?;
+    for p in &o.targets {
+        check_library(o, &game, *p)?;
+    }
     // Neither the runtime's files nor the finished folder can carry the mark on a Windows disk, and macOS
     // then starts nothing.
     if cfg!(windows) && o.targets.contains(&Platform::Macos) {
@@ -150,7 +140,7 @@ pub fn build(o: &Options) -> Result<(Report, bool)> {
     // Everything is written next to the final place and moved there in one step at the end.
     let part = PathBuf::from(format!("{}.partial", o.out.display()));
     fs::create_dir(&part).at(&part)?;
-    let result = write(o, &game, &key, steam, &web, icons, &runtimes, warnings, &part);
+    let result = write(o, &game, &key, shop, &web, icons, &runtimes, warnings, &part);
     let result = result.map(|mut report| {
         if policy_missing.is_some() {
             report.ready_to_upload = false;
@@ -198,14 +188,93 @@ fn note_build(file: &Path, version: u64, package: &Hash) -> Result<Option<String
     Ok(None)
 }
 
-type Targets = Vec<(Platform, u32)>;
+/// Every shop gives its library one name per system, so the name shows a file of another shop or system.
+fn check_library(o: &Options, game: &Game, p: Platform) -> Result<()> {
+    let Some(file) = o.shop_libraries.get(&p) else { return Ok(()) };
+    let refuse = |why: String| Err(Error::Option(format!("the shop's library for {}: {why}", p.name())));
+    let Some(name) = shop_library(o.channel, p) else {
+        return refuse("--channel direct has no shop".into());
+    };
+    if file.file_name() != Some(name.as_ref()) || !file.is_file() {
+        return refuse(format!("{} is not {name}", file.display()));
+    }
+    if let Err(why) = library::check(&fs::read(file).at(file)?, o.channel, p) {
+        return refuse(format!("{} {why}", file.display()));
+    }
+    if o.channel == Channel::Epic && game.epic.as_ref().is_none_or(|e| e.login.is_none()) {
+        return refuse("it needs \"login\" in \"epic\" of ignis.game.json: client and sandboxes".into());
+    }
+    Ok(())
+}
+
+/// What the build is for, with an id for every system it is built for.
+enum Shop<'a> {
+    None,
+    Steam(&'a Steam, Vec<(Platform, u32)>),
+    Epic(&'a Epic, Vec<(Platform, &'a str)>),
+}
+
+impl<'a> Shop<'a> {
+    fn of(o: &Options, game: &'a Game) -> Result<Self> {
+        fn each<T: Copy>(o: &Options, field: &str, windows: Option<T>, macos: Option<T>) -> Result<Vec<(Platform, T)>> {
+            let one = |p: &Platform| {
+                let id = if *p == Platform::Windows { windows } else { macos };
+                id.map(|id| (*p, id)).ok_or_else(|| Error::Option(format!("{field}.{} is not set", p.name())))
+            };
+            o.targets.iter().map(one).collect()
+        }
+        let missing = |name: &str| {
+            Error::Option(format!("--channel {name} needs \"{name}\" in ignis.game.json (or build with --channel direct)"))
+        };
+        Ok(match o.channel {
+            Channel::Direct => Self::None,
+            Channel::Steam => {
+                let s = game.steam.as_ref().ok_or_else(|| missing("steam"))?;
+                Self::Steam(s, each(o, "steam.depots", s.depots.windows, s.depots.macos)?)
+            }
+            Channel::Epic => {
+                let e = game.epic.as_ref().ok_or_else(|| missing("epic"))?;
+                let (windows, macos) = (e.artifacts.windows.as_deref(), e.artifacts.macos.as_deref());
+                Self::Epic(e, each(o, "epic.artifacts", windows, macos)?)
+            }
+        })
+    }
+
+    /// The scripts of the shop's own upload tool. None of them uploads anything at its first run.
+    fn write_scripts(&self, game: &Game, report: &Report, out: &Path) -> Result<()> {
+        match self {
+            Self::None => {}
+            Self::Steam(s, depots) => {
+                put(&out.join("steam/app_build.vdf"), emit::app_build(game, s, depots).as_bytes())?;
+                for (p, depot) in depots {
+                    let file = out.join(format!("steam/depot_{}.vdf", p.name()));
+                    put(&file, emit::depot_build(*depot, *p).as_bytes())?;
+                }
+            }
+            Self::Epic(e, artifacts) => {
+                let dir = out.join("epic");
+                put(&dir.join("leave-out.txt"), epic::LEAVE_OUT.as_bytes())?;
+                for (p, artifact) in artifacts {
+                    let programs = epic::programs(game, *p, &report.targets[p.name()].files);
+                    if !programs.is_empty() {
+                        put(&dir.join(format!("programs-{}.txt", p.name())), programs.as_bytes())?;
+                    }
+                    for (name, text) in epic::scripts(game, e, *p, artifact) {
+                        put(&dir.join(name), text.as_bytes())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn write(
     o: &Options,
     game: &Game,
     key: &GameKey,
-    steam: Option<(&ignis_record::game::Steam, Targets)>,
+    shop: Shop,
     web: &web::WebBuild,
     icons: icon::Icons,
     runtimes: &[(Platform, runtime::Runtime)],
@@ -242,17 +311,20 @@ fn write(
 
     for (p, rt) in runtimes {
         let top = out.join(p.name());
-        let (game_dir, runtime_dir, launcher) = match p {
-            Platform::Windows => {
-                (top.join("game"), top.join("runtime"), top.join(format!("{}.exe", game.program())))
-            }
+        let (game_dir, runtime_dir, shop_dir, launcher) = match p {
+            Platform::Windows => (
+                top.join("game"),
+                top.join("runtime"),
+                top.join("shop"),
+                top.join(format!("{}.exe", game.program())),
+            ),
             Platform::Macos => {
                 let contents = top.join(format!("{}.app/Contents", game.program()));
                 put(&contents.join("Info.plist"), emit::info_plist(game, &rt.info.min_os).as_bytes())?;
                 put(&contents.join("PkgInfo"), b"APPL????")?;
                 put(&contents.join("Resources/icon.icns"), &icons.icns)?;
                 let program = contents.join("MacOS").join(game.program());
-                (contents.join("Resources/game"), contents.join("Frameworks"), program)
+                (contents.join("Resources/game"), contents.join("Frameworks"), contents.join("PlugIns/shop"), program)
             }
         };
         copy_runtime(rt, &runtime_dir)?;
@@ -272,6 +344,25 @@ fn write(
                 rt.list.clone()
             }
         };
+        let library = match o.shop_libraries.get(p) {
+            Some(from) => {
+                let to = shop_dir.join(from.file_name().expect("checked"));
+                copy(from, &to, false)?;
+                if let (Platform::Macos, Some(identity)) = (p, &o.sign_macos) {
+                    brand::sign_library(&to, identity)?;
+                }
+                Some(FileList::scan(&shop_dir)?)
+            }
+            None => {
+                if o.channel != Channel::Direct {
+                    warnings.push(format!(
+                        "{}: no library of the shop (--shop-library): the game runs, but `ignis:shop` answers \"none\"",
+                        p.name()
+                    ));
+                }
+                None
+            }
+        };
         let record = Record {
             format: 2,
             platform: *p,
@@ -280,6 +371,7 @@ fn write(
             package: seal.clone(),
             program: rt.info.program.clone(),
             runtime: list.clone(),
+            shop: library,
         };
         put(&game_dir.join(RECORD_FILE), &record.seal(&key.key)?)?;
         copy(&package, &game_dir.join(PACKAGE_FILE), false)?;
@@ -294,7 +386,11 @@ fn write(
         }
         // Read back what was written, the way the launcher will.
         let back = fs::read(game_dir.join(RECORD_FILE)).at(&game_dir)?;
-        Record::open(&back, &publisher)?.runtime.verify(&runtime_dir)?;
+        let back = Record::open(&back, &publisher)?;
+        back.runtime.verify(&runtime_dir)?;
+        if let Some(list) = &back.shop {
+            list.verify(&shop_dir)?;
+        }
         let files = FileList::scan(&top)?;
         report.targets.insert(
             p.name(),
@@ -308,15 +404,7 @@ fn write(
     }
     fs::remove_dir_all(&tmp).at(&tmp)?;
 
-    if let Some((s, depots)) = steam {
-        put(&out.join("steam/app_build.vdf"), emit::app_build(game, s, &depots).as_bytes())?;
-        for (p, depot) in &depots {
-            put(
-                &out.join(format!("steam/depot_{}.vdf", p.name())),
-                emit::depot_build(*depot, *p).as_bytes(),
-            )?;
-        }
-    }
+    shop.write_scripts(game, &report, out)?;
     let src = out.join("launcher-src");
     for (name, text) in emit::launcher_source(game, &publisher_hex) {
         put(&src.join(name), text.as_bytes())?;

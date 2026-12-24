@@ -48,6 +48,10 @@ const BLOCKS_MAGIC: &[u8; 8] = b"IGNBLK01";
 /// The Finder writes this file into any folder a player opens. It is not code and nothing loads it.
 const TOLERATED: &str = ".DS_Store";
 
+/// Chromium's log on Windows, for what goes wrong before somebody says where the log belongs: beside the program. Browser
+/// patch 0043 stops that; for a file that is there all the same see [`FileList::verify_but`].
+pub const RUNTIME_LOG: &str = "debug.log";
+
 /// What is on disk, by name only. Links are reported, never followed.
 struct Found {
     files: Vec<String>,
@@ -209,6 +213,12 @@ impl FileList {
 
     /// Compare a folder with this list: nothing missing, nothing changed, nothing extra.
     pub fn verify(&self, root: &Path) -> Result<()> {
+        self.verify_but(root, None).map(drop)
+    }
+
+    /// The same, but directly in the folder there may be one more file with exactly the name `also`: an ordinary file, no
+    /// link and no folder. Nobody opens it here. The result says whether it is there.
+    pub fn verify_but(&self, root: &Path, also: Option<&str>) -> Result<bool> {
         self.validate()?;
         let mut found = Found { files: vec![], links: vec![] };
         walk(root, "", &mut found)?;
@@ -217,8 +227,12 @@ impl FileList {
         if let Some(p) = listed.difference(&files).next() {
             return Err(Error::Missing(p.to_string()));
         }
-        if let Some(p) = files.difference(&listed).find(|p| p.rsplit('/').next() != Some(TOLERATED)) {
-            return Err(Error::Extra(p.to_string()));
+        let mut there = false;
+        for p in files.difference(&listed).filter(|p| p.rsplit('/').next() != Some(TOLERATED)) {
+            if also != Some(p) {
+                return Err(Error::Extra(p.to_string()));
+            }
+            there = true;
         }
         for l in &found.links {
             if !self.links.contains(l) {
@@ -245,7 +259,7 @@ impl FileList {
                 _ => return Err(Error::Changed(f.path.clone())),
             }
         }
-        Ok(())
+        Ok(there)
     }
 
     pub fn total_size(&self) -> u64 {

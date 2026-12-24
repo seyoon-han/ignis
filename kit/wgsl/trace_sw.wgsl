@@ -53,4 +53,3 @@ fn traceRay(O: vec3f, D: vec3f, tmax: f32, mask: u32, mode: u32) -> Hit {
 }
 fn closest(o: vec3f, d: vec3f, tmax: f32, mask: u32) -> Hit { return traceRay(o, d, tmax, mask, 0u); }
 // share of the light that comes through from there: 0 behind something solid, less than 1 behind glass
-fn shadowRay(o: vec3f, d: vec3f, dist: f32) -> f32 { if (traceRay(o, d, dist, MASK_OPAQUE, 1u).tri != NOHIT) { return 0.0; } glassT = 1.0; _ = traceRay(o, d, dist, MASK_GLASS, 2u); return glassT; }

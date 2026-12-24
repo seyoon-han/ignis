@@ -1,0 +1,112 @@
+Ignis: a page is told why there is no FSR. AMD's library needs three files of Microsoft's C++ runtime (msvcp140.dll, vcruntime140.dll,
+vcruntime140_1.dll). On a PC without them it did not load, and the reason in the console was "The driver does not support it on this GPU."
+Chromium 0026 ships the files; if the library still does not load, the reason names it and Windows' error.
+
+diff --git a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp
+index b103c39..ee871a1 100644
+--- a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp
++++ b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.cpp
+@@ -32,6 +32,7 @@
+ #include <utility>
+ 
+ #include "absl/base/no_destructor.h"
++#include "absl/strings/str_format.h"
+ 
+ namespace dawn::native::d3d12 {
+ 
+@@ -40,6 +41,7 @@ namespace {
+ struct GlobalState {
+     std::mutex mutex;
+     std::weak_ptr<UpscaleLibraries> libraries;
++    std::string fsrLoadFailure;
+ };
+ 
+ GlobalState& GetGlobalState() {
+@@ -82,6 +84,17 @@ UpscalePreload PreloadUpscaleLibraries(const wchar_t* installDir,
+ #endif
+ #if defined(DAWN_UPSCALE_FFX)
+     libraries->fsr = Load(libraries->installDir, L"amd_fidelityfx_upscaler_dx12.dll");
++    if (libraries->fsr == nullptr) {
++        // The error is the same (126) without the library and without a file that it needs, like
++        // Microsoft's C++ runtime, which not every PC has.
++        const DWORD error = GetLastError();
++        GlobalState& state = GetGlobalState();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        state.fsrLoadFailure = absl::StrFormat(
++            "FSR is missing because Windows could not load amd_fidelityfx_upscaler_dx12.dll or a "
++            "file that it needs (error %u).",
++            error);
++    }
+ #endif
+     if (libraries->dlss == nullptr && libraries->dlssd == nullptr && libraries->fsr == nullptr) {
+         return nullptr;
+@@ -99,4 +112,10 @@ UpscalePreload GetUpscaleLibraries() {
+     return state.libraries.lock();
+ }
+ 
++std::string GetFSRLoadFailure() {
++    GlobalState& state = GetGlobalState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    return state.fsrLoadFailure;
++}
++
+ }  // namespace dawn::native::d3d12
+diff --git a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h
+index 13eb58e..2cfe2cf 100644
+--- a/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h
++++ b/src/dawn/native/d3d12/UpscaleLibrariesD3D12.h
+@@ -56,6 +56,9 @@ class UpscaleLibraries {
+ // Null if there is none, or if the host has dropped it. Can be called on any thread.
+ UpscalePreload GetUpscaleLibraries();
+ 
++// A sentence for the application if PreloadUpscaleLibraries could not load FSR, else empty.
++std::string GetFSRLoadFailure();
++
+ }  // namespace dawn::native::d3d12
+ 
+ #endif  // SRC_DAWN_NATIVE_D3D12_UPSCALELIBRARIESD3D12_H_
+diff --git a/src/dawn/native/d3d12/UpscalerD3D12.cpp b/src/dawn/native/d3d12/UpscalerD3D12.cpp
+index 12f0323..3713834 100644
+--- a/src/dawn/native/d3d12/UpscalerD3D12.cpp
++++ b/src/dawn/native/d3d12/UpscalerD3D12.cpp
+@@ -43,6 +43,7 @@
+ #include "src/dawn/native/d3d12/PhysicalDeviceD3D12.h"
+ #include "src/dawn/native/d3d12/TextureD3D12.h"
+ #include "src/dawn/native/d3d12/UpscaleFSRD3D12.h"
++#include "src/dawn/native/d3d12/UpscaleLibrariesD3D12.h"
+ #include "src/dawn/native/d3d12/UpscaleNGXD3D12.h"
+ #include "src/dawn/native/utils/NativeHelpers.h"
+ 
+@@ -59,15 +60,26 @@ std::unique_ptr<UpscaleEngine> CreateEngine(Device* device,
+         failure->message = "The upscalers of the GPU vendors are disabled.";
+         return nullptr;
+     }
+-    if (device->IsToggleEnabled(Toggle::D3D12DisableDLSS)) {
++    const bool useNGX = !device->IsToggleEnabled(Toggle::D3D12DisableDLSS);
++    std::unique_ptr<UpscaleEngine> engine;
++    if (useNGX) {
++        engine = CreateNGXUpscaleEngine(device, descriptor, failure);
++    } else {
+         failure->message = "There is no upscaler of the GPU vendor for this descriptor.";
+-        return CreateFSRUpscaleEngine(device, descriptor);
+     }
+-    if (std::unique_ptr<UpscaleEngine> engine =
+-            CreateNGXUpscaleEngine(device, descriptor, failure)) {
+-        return engine;
++    if (engine == nullptr) {
++        engine = CreateFSRUpscaleEngine(device, descriptor);
++    }
++    // FSR does not denoise.
++    if (engine == nullptr && !descriptor.denoise) {
++        if (const std::string fsrFailure = GetFSRLoadFailure(); !fsrFailure.empty()) {
++            // What DLSS says only matters on a GPU that has it.
++            const bool hasNGX =
++                useNGX && ToBackend(device->GetPhysicalDevice())->GetNGXSupport().upscale;
++            failure->message = hasNGX ? failure->message + " " + fsrFailure : fsrFailure;
++        }
+     }
+-    return CreateFSRUpscaleEngine(device, descriptor);
++    return engine;
+ }
+ 
+ // The kind when nothing but the built-in filter is left.

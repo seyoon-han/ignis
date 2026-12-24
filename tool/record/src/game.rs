@@ -35,6 +35,11 @@ pub struct Game {
     pub guard: Guard,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steam: Option<Steam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epic: Option<Epic>,
+    /// What `shop.unlock()` may name. The same names stand in the settings of each shop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub achievements: Vec<String>,
     /// Address of the `update.json` of the newest build, for a game that is installed in the browser: the
     /// browser asks there about once a day. Not used by a stand-alone program: its store updates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,12 +101,53 @@ pub struct Depots {
     pub macos: Option<u32>,
 }
 
+/// The ids of the game in Epic's Developer Portal. Nothing here is a secret: the key of the upload tool never
+/// stands in this file, and what `login` calls `client_secret` ships inside every game that signs in with Epic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Epic {
+    pub organization: String,
+    pub product: String,
+    pub artifacts: Artifacts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<EpicLogin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Artifacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpicLogin {
+    /// A client with the policy "GameClient", never "TrustedServer".
+    pub client: String,
+    pub client_secret: String,
+    /// The Epic launcher names one of these at the start. Another one is not believed.
+    pub sandboxes: Vec<Sandbox>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sandbox {
+    pub sandbox: String,
+    pub deployment: String,
+}
+
 /// `"start": "index.html"` or `"start": ["index.html", "game.wasm", "level1.pak"]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Start {
     pub page: String,
     pub files: Vec<String>,
 }
+
+/// Keeps the signed record small.
+const MAX_ACHIEVEMENTS: usize = 500;
 
 /// More would not make a start faster.
 const MAX_START_FILES: usize = 1000;
@@ -223,8 +269,49 @@ impl Game {
                 return bad("steam", "app and depot ids must be different and not 0");
             }
         }
+        if let Some(e) = &self.epic {
+            check_epic(e)?;
+        }
+        if self.achievements.len() > MAX_ACHIEVEMENTS {
+            return bad("achievements", format!("more than {MAX_ACHIEVEMENTS}"));
+        }
+        let mut names = BTreeSet::new();
+        for a in &self.achievements {
+            if !(1..=64).contains(&a.len()) || !a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return bad("achievements", format!("{a:?}: 1 to 64 letters, digits and _"));
+            }
+            if !names.insert(a) {
+                return bad("achievements", format!("{a:?} is there twice"));
+            }
+        }
         Ok(())
     }
+}
+
+/// The ids end up on the command line of Epic's upload tool.
+fn check_epic(e: &Epic) -> Result<()> {
+    let id = |s: &String| {
+        (1..=64).contains(&s.len())
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+    };
+    let artifacts: Vec<&String> = [&e.artifacts.windows, &e.artifacts.macos].into_iter().flatten().collect();
+    if !id(&e.organization) || !id(&e.product) || !artifacts.iter().all(|a| id(a)) {
+        return bad("epic", "an id has 1 to 64 letters, digits, - and _");
+    }
+    if artifacts.len() == 2 && artifacts[0] == artifacts[1] {
+        return bad("epic.artifacts", "Windows and macOS need an artifact each");
+    }
+    let Some(l) = &e.login else { return Ok(()) };
+    let secret = |s: &str| (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=-_".contains(&b));
+    if !id(&l.client) || !secret(&l.client_secret) {
+        return bad("epic.login", "client and client_secret must be the ones of the Developer Portal");
+    }
+    let mut seen = BTreeSet::new();
+    if !(1..=8).contains(&l.sandboxes.len()) || !l.sandboxes.iter().all(|s| id(&s.sandbox) && id(&s.deployment) && seen.insert(&s.sandbox)) {
+        return bad("epic.login.sandboxes", "1 to 8 different sandboxes, each with its deployment");
+    }
+    Ok(())
 }
 
 fn check_id(id: &str) -> Result<()> {

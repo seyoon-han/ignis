@@ -529,6 +529,8 @@ struct Imports<'a> {
     changed: usize,
     files: usize,
     computed: bool,
+    /// Modules of the program itself that the scripts name.
+    own: BTreeSet<String>,
     fetched: &'a mut Fetched,
     /// Off for files that no page loads.
     fetching: bool,
@@ -569,7 +571,16 @@ impl Imports<'_> {
                 self.computed = true;
                 continue;
             };
+            if spec.starts_with(importmap::OWN) {
+                self.own.insert(spec);
+                continue;
+            }
             let to = match self.map.resolve(&spec, &from) {
+                Ok(to) if to.starts_with(importmap::OWN) => {
+                    edits.push((at, js_string(&to)));
+                    self.own.insert(to);
+                    continue;
+                }
                 Ok(to) => to,
                 Err(why) => {
                     // An `import()` of a name nobody has (a decoder's script asks for Node's "module") fails only if it is reached.
@@ -733,6 +744,7 @@ fn import_maps(copy: &mut Copy, fetched: &mut Fetched) -> Result<()> {
         changed: 0,
         files: 0,
         computed: false,
+        own: BTreeSet::new(),
         fetched,
         fetching: true,
         from: HashMap::new(),
@@ -809,6 +821,7 @@ fn import_maps(copy: &mut Copy, fetched: &mut Fetched) -> Result<()> {
             broken.len()
         ));
     }
+    copy.changes.extend(work.own.iter().map(|name| format!("{name} comes from the program itself")));
     let (changed, files, computed) = (work.changed, work.files, work.computed);
     let pages: Vec<String> = maps.iter().map(|(p, _)| p.clone()).collect();
     let done = if changed == 0 {

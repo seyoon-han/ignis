@@ -12,6 +12,10 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 
+/// Names of modules that the program itself has, such as `ignis:shop`. On a website an import map gives such a name to a file that stands
+/// in for it; a finished game must get the module itself, so the name stays as it is written, and what the map says of it is dropped.
+pub const OWN: &str = "ignis:";
+
 /// Where an address leads, as the browser sees it from `base`: a path from the game's root (`/dir/file`) or a full address. `None` for a
 /// bare name such as `three`.
 pub fn resolve_url(spec: &str, base: &str) -> Option<String> {
@@ -72,7 +76,7 @@ fn entries(value: Option<&serde_json::Value>, base: &str, what: &str) -> Result<
     let map = value.as_object().ok_or_else(|| format!("\"{what}\" is not an object"))?;
     let mut out: Entries = map
         .iter()
-        .filter(|(key, _)| !key.is_empty())
+        .filter(|(key, _)| !key.is_empty() && !key.starts_with(OWN))
         .map(|(key, to)| {
             let to = to
                 .as_str()

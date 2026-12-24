@@ -20,11 +20,11 @@ pub enum Error {
     Package(String),
     #[error("unsafe path or link: {0}")]
     UnsafePath(String),
-    #[error("runtime file is missing: {0}")]
+    #[error("file is missing: {0}")]
     Missing(String),
-    #[error("runtime file was changed: {0}")]
+    #[error("file was changed: {0}")]
     Changed(String),
-    #[error("runtime folder contains a file that is not on the list: {0}")]
+    #[error("folder contains a file that is not on the list: {0}")]
     Extra(String),
 }
 

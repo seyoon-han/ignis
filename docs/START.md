@@ -175,4 +175,5 @@ To update it, open the newer file the same way, or let Ignis look for new versio
 ## Next
 
 - `GRAPHICS.md`: ray query, denoiser, upscaler.
-- `PACKAGING.md`: versions, updates, saves, signing, channels.
+- `PACKAGING.md`: versions, updates, saves, signing.
+- `STORES.md`: a build for Steam or the Epic Games Store (in progress).

@@ -121,11 +121,12 @@ What `ignis new my-game` writes:
 | `version` | a whole number; the computer compares only this |
 | `icon` | a square PNG, 256, 512 or 1024 pixels |
 | `runtime` | the version of Ignis your program carries |
-| `window` | `width`, `height`. Read but without effect so far: `mode` (`fullscreen`) and `resizable` (`false`). The game opens in a window that can be resized; F11 or the page itself (`requestFullscreen()` after a click) makes it full screen |
-| `graphics` | `game`: the game has ray query and the upscaler (`GRAPHICS.md`). `standard` is meant to leave them out, but has no effect so far |
+| `window` | `width`, `height`: the size of the whole window, frame and title bar included, at the first start, in the middle of the screen. Later starts open it as the player left it. `mode`: `windowed`, or `fullscreen` to start in full screen each time; F11 (on the Mac Control+Command+F) or the page itself leaves it. `resizable`: `false` for a window whose size the player cannot change; full screen stays possible |
+| `graphics` | `game`: the game has ray query and the upscaler (`GRAPHICS.md`). `standard`, also when the line is missing: the game gets what every website gets, and nothing can switch the rest on from outside |
 | `update` | optional: where your newest `update.json` lies, like `"https://dl.example.com/my-game/update.json"` (see Versions) |
 | `servers` | the only addresses your game may reach, like `"https://api.example.com"` |
 | `guard` | `signed`: your files are protected against changes, not against reading |
+| `achievements`, `steam`, `epic` | optional, only for a build for one of these shops (in progress): see [STORES.md](STORES.md) |
 
 ## Versions
 
@@ -172,6 +173,28 @@ installed version again.
   Storage”, so a game that gets a new `name` starts with empty cookies. Saves in `localStorage` and IndexedDB stay.
 - `ignis run` has saves of its own, in `my-game/.ignis/`. Delete that folder to start fresh.
 
+### What stays on the player's computer
+
+A shop or a player removes a program by deleting its folder, and nothing of yours runs after that. This is all that stays:
+
+| Where | What | Belongs to |
+|---|---|---|
+| Windows: `%LOCALAPPDATA%\Ignis Games\<id>` | saves, permissions, web and shader caches, crash notes | this game |
+| Windows: `%LOCALAPPDATA%\Ignis Trust\<number>` | the newest list of blocked games that a program has seen | all games made with the same runtime |
+| Windows: `%USERPROFILE%\AppData\LocalLow\Ignis\GPU Kernel Copies` | NVIDIA's upscaler, prepared once; only with `"graphics": "game"` on an NVIDIA card | all games |
+| macOS: `~/Library/Application Support/Ignis Games/<id>` | saves, permissions, shader caches, crash notes | this game |
+| macOS: `~/Library/Caches/Ignis Games/<id>` | web cache; macOS may empty it | this game |
+| macOS: `~/Library/Application Support/Ignis Trust/<number>` | the newest list of blocked games that a program has seen | all games made with the same runtime |
+| macOS: keychain, “<name of the game> Safe Storage” | the key of the cookies | this game |
+
+`<id>` is the beginning of your game's id: 16 letters on Windows, 32 on macOS. A game writes nothing into the registry of Windows (what
+Windows notes about any program that is started is not in this list). While it runs, Windows keeps an entry and an empty folder
+(`%LOCALAPPDATA%\Packages\cr.sb.net...`) for its sandbox; after a crash both stay until the game's next end.
+
+A program for a shop (`--channel steam` or `epic`) also has these in the folder of its saves: `Shop` (what the shop's own library keeps
+there) and `ignis-crashes.txt` (a line when that library failed or the shop could not be reached). With Epic's library, macOS keeps
+`~/Library/HTTPStorages/<program>`. What Steam or Epic write elsewhere for themselves is not in this list.
+
 ## Signing: two signatures
 
 1. **Your game's key** (the tool does this). The first build makes `<program>.secret`. It signs the package, and
@@ -191,6 +214,23 @@ So sign after the build, not before it.
 A program carries the browser it was built with (on disk about 380 MB on macOS, 600 MB on Windows). Install the new Ignis, set
 `runtime` to its version, raise `version`, build, and give your players the new program. Watch the age of what you
 ship: an old browser with a known hole is a risk for your players.
+
+## What is checked when a game starts
+
+At every start the program looks at its own files.
+
+- `runtime\` must hold exactly the files that you built. If one is changed, missing or foreign, the game does not start, and
+  a message names the file and says how to repair the game. Two names are forgiven, because they come by themselves and
+  nothing opens them: `.DS_Store` of the Finder in any folder, and on Windows an ordinary file `debug.log` directly in
+  `runtime\`, which every start deletes if it may. The runtime writes its own log and its notes about a crash into the
+  game's folder under `%LOCALAPPDATA%\Ignis Games`, never here.
+- The package of the game and the signed record must be the ones that you built.
+- `shop\` (only in builds for Steam and Epic): a changed, missing or foreign file stops the shop, not the game (see
+  [STORES.md](STORES.md)).
+- The top folder and `game\` have no such list. A shop, a player or a tool may leave other files there. Nothing of ours
+  loads them: on Windows the program takes libraries by name only from Windows itself, never from the folder of the game.
+
+Started as administrator, the game keeps those rights, like any other game.
 
 ## What a sealed game cannot do
 

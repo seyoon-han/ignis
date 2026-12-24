@@ -150,12 +150,7 @@ fn a_built_game_starts_only_as_it_was_built() {
     }
 
     // ---------- what is allowed does arrive ----------
-    let ok = run(
-        &app,
-        &[],
-        &[("SteamAppId", "480"), ("LANG", "ko_KR.UTF-8")],
-    );
-    let ok = ok.got.unwrap();
+    let ok = run(&app, &[], &[("SteamAppId", "480"), ("LANG", "ko_KR.UTF-8")]).got.unwrap();
     assert_eq!((&ok["env"]["SteamAppId"], &ok["env"]["LANG"]), (&json!("480"), &json!("ko_KR.UTF-8")));
 
     // Started through a link from somewhere else, the program still finds its own files.
@@ -222,7 +217,7 @@ fn the_command_line_refuses_what_it_does_not_understand() {
     for (extra, text_wanted) in [
         (&["--out", out, "--skip-advisories"][..], "--advisories FILE, or"),
         (&["--out", out, "--target", "linux"], "unknown target"),
-        (&["--out", out, "--channel", "epic"], "unknown channel"),
+        (&["--out", out, "--channel", "gog"], "unknown channel"),
         (&["--out", out, "--no-check", "1"], "unknown option --no-check"),
         (&["--out", out, "--out", out], "given twice"),
         (&["--out", out, "extra"], "unexpected"),

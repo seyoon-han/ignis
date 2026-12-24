@@ -6,6 +6,7 @@
 | Packages in a real browser | `tool/README.md`, "Proof" |
 | The server for agents | `mcp/README.md`, "Proof" |
 | Ray query, upscaler and the game tier of the runtime | `node tests/run.mjs <program of the browser>` |
+| Speed beside Chrome and Edge | [`tests/speed`](speed/README.md) |
 | The runtime's C++ | `python3 browser/build/build.py --work DIR build unit_tests content_unittests components_unittests gpu_unittests`, then start them with `--gtest_filter='*Ignis*'` |
 
 `tests/run.mjs` opens every page of `tests/webgpu-game` and the five ways of `tests/game-tier` in a browser of its own, with a

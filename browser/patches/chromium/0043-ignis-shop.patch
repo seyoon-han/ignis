@@ -1,0 +1,2943 @@
+A finished game talks to the shop it came from: the built-in module "ignis:shop".
+
+One small interface for Steam, the Epic Games Store and no shop: the shop's name, the player's language, a ticket for
+the studio's own server, achievements, a room that friends may join, invitations, and whether the shop's overlay is open.
+- The launcher of the game holds the connection to the shop; its library is in no process of ours. Launcher and browser
+  talk over a pipe that the browser inherits as its standard input: nothing on the command line, no name for others to
+  open, taken away before the first child process starts. Lines of at most 8 KiB out of a list of a few kinds
+  (components/ignis/shop/shop_words.h, tool/launcher/src/shop/words.rs); anything else ends the connection.
+- The browser process asks for the page in the window of a signed app and for nobody else. A page never names or gets an
+  app id, a key, a file, an address or a player.
+- The game learns why there is no shop now (`shop.problem`): foreign files, a library that crashed, a shop that is not
+  running or does not answer. It can say so in its own words; no window of ours does.
+- With two windows an invitation goes to the one whose game listens for it.
+- Nothing waits for ever: the name comes within 3 s, every answer within 12 s, and without a launcher at once.
+- The name "ignis:shop" is unknown to websites and to frames, so an import map can give it a meaning there, for example
+  the file of the kit that says "none".
+An invitation comes over the pipe; no option of the start carries one.
+Two lines outside of our own files, for Windows. Crashpad leaves a handle that is not to be inherited out of its list, as our
+end of the pipe is one. And before Chromium knows where its log belongs it writes none: until now `debug.log` came beside the
+program, where in a finished game every file is on a signed list, and the game did not start again.
+Tests: components/ignis/shop/shop_unittest.cc, chrome/browser/ignis/shop/shop_browsertest.cc.
+
+diff --git a/base/logging.cc b/base/logging.cc
+index 83b049e62491841d5d84338af23c47612ec65695..53fc63b8dff40f52dbf15ed50405ee790be9979b 100644
+--- a/base/logging.cc
++++ b/base/logging.cc
+@@ -206,7 +206,11 @@ const char* log_severity_name(int severity) {
+ 
+ // Specifies the process' logging sink(s), represented as a combination of
+ // LoggingDestination values joined by bitwise OR.
+-uint32_t g_logging_destination = LOG_DEFAULT;
++// Ignis: on Windows as on POSIX, no file before InitLogging() says where. The
++// default place is beside the program, and in the folder of a finished game every
++// file is on a signed list: a line about a crash handler that did not start, and
++// the next start of the game was refused.
++uint32_t g_logging_destination = LOG_TO_SYSTEM_DEBUG_LOG | LOG_TO_STDERR;
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+ // Specifies the format of log header for chrome os.
+diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.cc
+index a156a4b88368d2ab5ba43bd36a2147281d59d7bd..03e85138695201d4d2ded51d5b47ecab1e161c71 100644
+--- a/chrome/app/chrome_exe_main_win.cc
++++ b/chrome/app/chrome_exe_main_win.cc
+@@ -270,6 +270,13 @@ int main() {
+ 
+   SetCwdForBrowserProcess();
+   install_static::InitializeFromPrimaryModule();
++  // The standard input of a finished game is the pipe to its shop (ShopPipe).
++  // It is for this process only. The crash handler starts now and would take
++  // every standard handle that can be inherited.
++  if (std::wstring_view(::GetCommandLineW()).contains(L"--ignis-app=")) {
++    ::SetHandleInformation(::GetStdHandle(STD_INPUT_HANDLE),
++                           HANDLE_FLAG_INHERIT, 0);
++  }
+   SignalInitializeCrashReporting();
+   if (IsBrowserProcess())
+     DisableDelayLoadFailureHooksForMainExecutable();
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 0bcf1038cecc09da348ddabc9f011c9857195825..a25332df4f2966ea187a1c409bc86fc69164b8df 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1471,6 +1471,8 @@ source_set("core") {
+     ]
+   }
+ 
++  deps += [ "//chrome/browser/ignis/shop" ]
++
+   if (is_android) {
+     sources += [
+       "after_startup_task_utils_android.cc",
+diff --git a/chrome/browser/DEPS b/chrome/browser/DEPS
+index a6e5093accaaf2b264f95953d54a072fc4b810b5..6a4a771b8e68d6c8889ad18f208a20355d4b7544 100644
+--- a/chrome/browser/DEPS
++++ b/chrome/browser/DEPS
+@@ -182,6 +182,7 @@ include_rules = [
+   "+components/history/core/test",
+   "+components/history/metrics",
+   "+components/ignis/lockdown",
++  "+components/ignis/shop",
+   "+components/image_fetcher/core",
+   "+components/user_data_importer/common",
+   "+components/infobars/android",
+diff --git a/chrome/browser/chrome_browser_interface_binders.cc b/chrome/browser/chrome_browser_interface_binders.cc
+index 87a5d95c496c9fe7266740e1b019bbfb62b001f9..499ce5e544bb07f1d36073ef1492a0f6d132ebbd 100644
+--- a/chrome/browser/chrome_browser_interface_binders.cc
++++ b/chrome/browser/chrome_browser_interface_binders.cc
+@@ -116,6 +116,7 @@
+ #include "chrome/browser/ui/ignis/start_watch.h"
+ #include "chrome/browser/web_applications/web_install_service_impl.h"
+ #include "third_party/blink/public/mojom/ignis/game_start.mojom.h"
++#include "chrome/browser/ignis/shop/shop_host.h"
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -574,6 +575,7 @@ void PopulateChromeFrameBinders(
+     map->Add<blink::mojom::WebInstallService>(
+         &web_app::WebInstallServiceImpl::CreateIfAllowed);
+   }
++  map->Add<ignis::mojom::ShopHost>(&ignis::ShopHost::Create);
+ #endif
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+diff --git a/chrome/browser/ignis/shop/BUILD.gn b/chrome/browser/ignis/shop/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a60e14b58b249ee03b1960af4f5bd63ae5836e4
+--- /dev/null
++++ b/chrome/browser/ignis/shop/BUILD.gn
+@@ -0,0 +1,51 @@
++# Copyright 2026 The Ignis Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//testing/test.gni")
++
++# The browser's end of import("ignis:shop").
++source_set("shop") {
++  sources = [
++    "shop_host.cc",
++    "shop_host.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/ignis/shop",
++    "//content/public/browser",
++    "//third_party/blink/public/common",
++  ]
++  deps = [
++    "//components/ignis/lockdown:browser_start",
++    "//components/webapps/isolated_web_apps:scheme",
++    "//url",
++  ]
++}
++
++test("ignis_shop_browser_tests") {
++  sources = [ "shop_browsertest.cc" ]
++  defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
++  deps = [
++    ":shop",
++    "//base/test:test_support",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/tabs:tab_strip",
++    "//chrome/browser/ui/web_applications/test:test_support_ui",
++    "//chrome/browser/web_applications",
++    "//chrome/browser/web_applications/isolated_web_apps/test:test_support",
++    "//chrome/test:test_support_ui",
++    "//chrome/test/base:browser_tests_runner",
++    "//components/webapps/isolated_web_apps",
++    "//content/test:test_support",
++    "//net:test_support",
++    "//testing/gtest",
++  ]
++  if (is_mac) {
++    data_deps = [ "//chrome" ]
++    ldflags = [ "-Wl,-ObjC" ]
++  } else {
++    data_deps = [ "//chrome:packed_resources" ]
++  }
++}
+diff --git a/chrome/browser/ignis/shop/shop_browsertest.cc b/chrome/browser/ignis/shop/shop_browsertest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a52d77591a22a0e697e0be9b251926cd47a86c0
+--- /dev/null
++++ b/chrome/browser/ignis/shop/shop_browsertest.cc
+@@ -0,0 +1,349 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/test/test_future.h"
++#include "base/threading/thread_restrictions.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/web_applications/test/isolated_web_app_test_utils.h"
++#include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
++#include "chrome/browser/web_applications/isolated_web_apps/test/isolated_web_app_builder.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/ignis/shop/shop_link.h"
++#include "components/ignis/shop/shop_pipe.h"
++#include "components/webapps/isolated_web_apps/key_distribution/ignis/trust_list.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "content/public/test/test_navigation_observer.h"
++#include "net/dns/mock_host_resolver.h"
++#include "net/test/embedded_test_server/embedded_test_server.h"
++#include "net/test/embedded_test_server/http_response.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace ignis {
++namespace {
++
++class IgnisShopBrowserTest : public web_app::IsolatedWebAppBrowserTestHarness {
++ protected:
++  void SetUpOnMainThread() override {
++    IsolatedWebAppBrowserTestHarness::SetUpOnMainThread();
++    // Not later: the rules are fixed when a test begins.
++    host_resolver()->AddRule("*", "127.0.0.1");
++    SetTrustListReadyForTesting(true);
++  }
++  void TearDownOnMainThread() override {
++    launcher_ = nullptr;
++    ShopLink::SetForTesting(nullptr);
++    SetTrustListReadyForTesting(std::nullopt);
++    IsolatedWebAppBrowserTestHarness::TearDownOnMainThread();
++  }
++
++  // The game was started by a launcher.
++  void AddLauncher() {
++    auto [browser, launcher] = ShopPipe::CreatePairForTesting();
++    launcher_ = std::move(launcher);
++    link_ = std::make_unique<ShopLink>(std::move(browser));
++    ShopLink::SetForTesting(link_.get());
++  }
++
++  content::RenderFrameHost* OpenGame() {
++    auto app =
++        web_app::IsolatedWebAppBuilder(web_app::ManifestBuilder())
++            .AddHtml("/", "<!doctype html><title>Game</title>")
++            .AddHtml("/next", "<!doctype html><title>Next</title>")
++            .BuildBundle();
++    const web_app::IsolatedWebAppUrlInfo info = app->InstallChecked(
++        profile(), web_app::BundledIsolatedWebApp::DoNotTrustKey{});
++    app_id_ = info.app_id();
++    return OpenApp(app_id_);
++  }
++
++  void Say(std::string_view text) {
++    base::ScopedAllowBlockingForTesting allow_blocking;
++    ASSERT_TRUE(launcher_->WriteAll(base::as_byte_span(text)));
++  }
++  // What the browser writes. It writes the next piece only when it knows that the
++  // last one went, so this thread must not stand still.
++  std::string Hear(size_t size) {
++    base::test::TestFuture<std::string> heard;
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock()},
++        base::BindOnce(
++            [](scoped_refptr<ShopPipe> pipe, size_t size) {
++              std::string text(size, '\0');
++              size_t at = 0;
++              while (at < size) {
++                const size_t more = pipe->Read(
++                    base::as_writable_byte_span(text).subspan(at));
++                if (more == 0) {
++                  break;
++                }
++                at += more;
++              }
++              text.resize(at);
++              return text;
++            },
++            launcher_, size),
++        heard.GetCallback());
++    return heard.Take();
++  }
++
++  static content::EvalJsResult Run(content::RenderFrameHost* page,
++                                   std::string_view script) {
++    return content::EvalJs(page, base::StrCat({R"((async () => {
++      const {shop, ShopError} = await import("ignis:shop");
++      const code = promise => promise.then(
++          () => "ok", e => e instanceof ShopError ? e.code : String(e));
++      )",
++                                               script, "})()"}));
++  }
++
++  webapps::AppId app_id_;
++  scoped_refptr<ShopPipe> launcher_;
++  std::unique_ptr<ShopLink> link_;
++};
++
++// A website has no shop, but may say with an import map what the name means.
++IN_PROC_BROWSER_TEST_F(IgnisShopBrowserTest, UnknownOnAWebsite) {
++  AddLauncher();
++  net::EmbeddedTestServer server(net::EmbeddedTestServer::TYPE_HTTPS);
++  server.SetSSLConfig(net::EmbeddedTestServer::CERT_TEST_NAMES);
++  server.RegisterRequestHandler(base::BindRepeating(
++      [](const net::test_server::HttpRequest&)
++          -> std::unique_ptr<net::test_server::HttpResponse> {
++        auto response = std::make_unique<net::test_server::BasicHttpResponse>();
++        response->set_content_type("text/html");
++        response->set_content("<!doctype html><title>Website</title>");
++        return response;
++      }));
++  ASSERT_TRUE(server.Start());
++  ASSERT_TRUE(
++      ui_test_utils::NavigateToURL(browser(), server.GetURL("a.test", "/")));
++  content::RenderFrameHost* const page = browser()
++                                             ->GetTabStripModel()
++                                             ->GetActiveWebContents()
++                                             ->GetPrimaryMainFrame();
++  EXPECT_EQ("TypeError",
++            content::EvalJs(page, "import('ignis:shop').catch(e => e.name)"));
++  ASSERT_TRUE(
++      ui_test_utils::NavigateToURL(browser(), server.GetURL("a.test", "/2")));
++  EXPECT_EQ(5, content::EvalJs(browser()
++                                   ->GetTabStripModel()
++                                   ->GetActiveWebContents()
++                                   ->GetPrimaryMainFrame(),
++                               R"(
++    const map = document.createElement('script');
++    map.type = 'importmap';
++    map.textContent = JSON.stringify({imports: {
++        'ignis:shop': 'data:text/javascript,export default 5'}});
++    document.head.append(map);
++    import('ignis:shop').then(module => module.default))"));
++}
++
++// A game that runs as an app of the browser has no launcher.
++IN_PROC_BROWSER_TEST_F(IgnisShopBrowserTest, NoneWithoutALauncher) {
++  content::RenderFrameHost* const page = OpenGame();
++  EXPECT_EQ("none null null none none true TypeError", Run(page, R"(
++    shop.addEventListener("join", () => {});
++    shop.setRoom("A");
++    let error;
++    try { shop.setRoom("a b"); } catch (e) { error = e.name; }
++    return [shop.name, shop.language, shop.problem,
++            await code(shop.ticket()), await code(shop.unlock("first_win")),
++            shop instanceof EventTarget, error].map(String).join(" ");)"));
++  // What the module's own text gets from the browser is not for the page.
++  EXPECT_EQ("TypeError", content::EvalJs(page, R"(
++      import('ignis:shop/ask').catch(e => e.name))"));
++  ASSERT_TRUE(content::ExecJs(page, R"(new Promise(resolve => {
++      const frame = document.createElement('iframe');
++      frame.src = '/next';
++      frame.onload = resolve;
++      document.body.append(frame);
++    }).then(() => null))"));
++  content::RenderFrameHost* const inner = content::ChildFrameAt(page, 0);
++  ASSERT_TRUE(inner);
++  EXPECT_EQ("/next", inner->GetLastCommittedURL().path());
++  EXPECT_EQ("TypeError",
++            content::EvalJs(inner, "import('ignis:shop').catch(e => e.name)"));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisShopBrowserTest, TalksToTheLauncher) {
++  AddLauncher();
++  // The invitation is older than the page.
++  Say("shop steam ko -\njoin OLD\njoin K7QF-2M\noverlay 1\n");
++  content::RenderFrameHost* const page = OpenGame();
++  EXPECT_EQ("steam ko", Run(page, R"(
++    self.shop = shop;
++    self.code = code;
++    return `${shop.name} ${shop.language}`;)"));
++
++  // It also waits for a listener that comes late.
++  EXPECT_EQ("true K7QF-2M", content::EvalJs(page, R"((async () => {
++    const open = await new Promise(resolve => shop.addEventListener(
++        "overlay", e => resolve(e.open), {once: true}));
++    await new Promise(resolve => setTimeout(resolve, 200));
++    const room = await new Promise(resolve => shop.addEventListener(
++        "join", e => resolve(e.room), {once: true}));
++    return `${open} ${room}`;
++  })())"));
++
++  ASSERT_TRUE(content::ExecJs(page, R"(
++    self.answers = Promise.all([
++        shop.ticket(), code(shop.unlock("first_win")),
++        code(shop.unlock("lost")), code(shop.unlock("a b"))]);
++    shop.setRoom("NEW");
++    null)"));
++  EXPECT_EQ("ticket 1\nunlock 2 first_win\nunlock 3 lost\nroom NEW\n",
++            Hear(51));
++  Say("unlock 3 refused\nunlock 2 ok\nticket 1 ok 14000000ab\n");
++  EXPECT_EQ(R"([{"shop":"steam","ticket":"14000000ab"},"ok","refused","refused"])",
++            content::EvalJs(page, "answers.then(JSON.stringify)"));
++
++  // The launcher ends, the game goes on.
++  ASSERT_TRUE(content::ExecJs(page, R"(
++    self.closed = new Promise(resolve => shop.addEventListener(
++        "overlay", e => resolve(e.open), {once: true}));
++    self.last = code(shop.ticket()); null)"));
++  EXPECT_EQ("ticket 4\n", Hear(9));
++  launcher_ = nullptr;
++  EXPECT_EQ("offline", content::EvalJs(page, "last"));
++  EXPECT_EQ(false, content::EvalJs(page, "closed"));
++  EXPECT_EQ("offline steam library",
++            content::EvalJs(page,
++                            "code(shop.ticket()).then("
++                            "    c => `${c} ${shop.name} ${shop.problem}`)"));
++}
++
++// The game can say in its own words why nobody hears of its achievements.
++IN_PROC_BROWSER_TEST_F(IgnisShopBrowserTest, TellsTheProblem) {
++  AddLauncher();
++  Say("shop epic ko not-running\n");
++  content::RenderFrameHost* const page = OpenGame();
++  EXPECT_EQ("epic not-running", Run(page, R"(
++    self.shop = shop;
++    self.asked = code(shop.unlock("first_win"));
++    return `${shop.name} ${shop.problem}`;)"));
++  EXPECT_EQ("unlock 1 first_win\n", Hear(19));
++  Say("problem no-answer\nunlock 1 offline\n");
++  EXPECT_EQ("offline no-answer",
++            content::EvalJs(page, "asked.then(c => `${c} ${shop.problem}`)"));
++  ASSERT_TRUE(content::ExecJs(page, "self.asked = shop.ticket(); null"));
++  EXPECT_EQ("ticket 2\n", Hear(9));
++  Say("problem -\nticket 2 ok a\n");
++  EXPECT_EQ("a null", content::EvalJs(
++                          page, "asked.then(a => `${a.ticket} ${shop.problem}`)"));
++}
++
++// A game sends its whole list of achievements at every start.
++IN_PROC_BROWSER_TEST_F(IgnisShopBrowserTest, ManyAchievements) {
++  AddLauncher();
++  Say("shop steam ko -\n");
++  content::RenderFrameHost* const page = OpenGame();
++  EXPECT_EQ("steam", Run(page, R"(
++    self.all = Promise.all(Array.from({length: 20},
++                                      (_, i) => code(shop.unlock("a" + i))));
++    return shop.name;)"));
++  // Four at a time, in the order of the game.
++  for (int i = 0; i < 20; ++i) {
++    const std::string line =
++        base::StrCat({"unlock ", base::NumberToString(i + 1), " a",
++                      base::NumberToString(i), "\n"});
++    EXPECT_EQ(line, Hear(line.size()));
++    if (i >= 3) {
++      Say(base::StrCat({"unlock ", base::NumberToString(i - 2), " ok\n"}));
++    }
++  }
++  // One of them was too much for the shop, so the module asks again.
++  Say("unlock 18 ok\nunlock 19 ok\nunlock 20 busy\n");
++  EXPECT_EQ("unlock 21 a19\n", Hear(14));
++  Say("unlock 21 ok\n");
++  EXPECT_EQ("ok 20", content::EvalJs(page, R"(
++      all.then(codes => [...new Set(codes), codes.length].join(" ")))"));
++}
++
++// Each window has its room. An invitation goes to the one that listens for it,
++// and one that nobody heard goes on.
++IN_PROC_BROWSER_TEST_F(IgnisShopBrowserTest, TwoWindows) {
++  AddLauncher();
++  Say("shop steam ko -\n");
++  content::RenderFrameHost* const first = OpenGame();
++  EXPECT_EQ("steam", Run(first, R"(
++    self.shop = shop;
++    shop.setRoom("ONE");
++    self.open = new Promise(resolve => shop.addEventListener(
++        "overlay", e => resolve(e.open)));
++    return shop.name;)"));
++  EXPECT_EQ("room ONE\n", Hear(9));
++  content::RenderFrameHost* const second = OpenApp(app_id_);
++  content::WebContents* const contents =
++      content::WebContents::FromRenderFrameHost(second);
++  ASSERT_NE(first, second);
++  EXPECT_EQ("steam", Run(second, R"(
++    shop.setRoom("TWO");
++    self.room = new Promise(resolve => {
++      // It reads the first one only.
++      let read = false;
++      shop.addEventListener("join", e => {
++        if (!read) resolve(e.room);
++        read = true;
++      });
++    });
++    return shop.name;)"));
++  EXPECT_EQ("room TWO\n", Hear(9));
++  Say("join K7QF\n");
++  EXPECT_EQ("K7QF", content::EvalJs(second, "room"));
++  Say("join LATER\noverlay 1\n");
++  EXPECT_EQ(true, content::EvalJs(first, "open"));
++  ASSERT_TRUE(content::ExecJs(first, R"(
++    self.heard = [];
++    shop.addEventListener("join", e => heard.push(e.room)); null)"));
++  content::WebContentsDestroyedWatcher gone(contents);
++  contents->Close();
++  gone.Wait();
++  EXPECT_EQ("room ONE\n", Hear(9));
++  EXPECT_EQ("LATER", content::EvalJs(first, R"((async () => {
++    while (!heard.length) await new Promise(r => setTimeout(r, 20));
++    return heard.join();
++  })())"));
++}
++
++// Nothing of a page is left when it goes.
++IN_PROC_BROWSER_TEST_F(IgnisShopBrowserTest, NextPage) {
++  AddLauncher();
++  Say("shop epic - -\n");
++  content::RenderFrameHost* page = OpenGame();
++  content::WebContents* const contents =
++      content::WebContents::FromRenderFrameHost(page);
++  EXPECT_EQ("epic null", Run(page, R"(
++    shop.setRoom("A");
++    shop.addEventListener("join", () => {});
++    shop.ticket();
++    return `${shop.name} ${shop.language}`;)"));
++  EXPECT_EQ(16u, Hear(16).size());
++  content::TestNavigationObserver done(contents);
++  ASSERT_TRUE(content::ExecJs(contents, "location.href = '/next'"));
++  done.Wait();
++  EXPECT_EQ("room -\n", Hear(7));
++  Say("ticket 1 ok old\njoin B\n");
++  EXPECT_EQ("B", Run(contents->GetPrimaryMainFrame(), R"(
++    return new Promise(resolve =>
++        shop.addEventListener("join", e => resolve(e.room)));)"));
++}
++
++}  // namespace
++}  // namespace ignis
+diff --git a/chrome/browser/ignis/shop/shop_host.cc b/chrome/browser/ignis/shop/shop_host.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..04923325befa24977811f51a085d74868a77bf1e
+--- /dev/null
++++ b/chrome/browser/ignis/shop/shop_host.cc
+@@ -0,0 +1,175 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ignis/shop/shop_host.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "components/ignis/lockdown/browser_start.h"
++#include "components/webapps/isolated_web_apps/scheme.h"
++#include "content/public/browser/back_forward_cache.h"
++#include "content/public/browser/render_frame_host.h"
++#include "url/origin.h"
++
++namespace ignis {
++
++namespace {
++
++mojom::ShopCode ToMojom(ShopCode code) {
++  switch (code) {
++    case ShopCode::kOk:
++      return mojom::ShopCode::kOk;
++    case ShopCode::kNone:
++      return mojom::ShopCode::kNone;
++    case ShopCode::kOffline:
++      return mojom::ShopCode::kOffline;
++    case ShopCode::kRefused:
++      return mojom::ShopCode::kRefused;
++    case ShopCode::kBusy:
++      return mojom::ShopCode::kBusy;
++  }
++}
++
++mojom::ShopProblem ToMojom(ShopProblem problem) {
++  switch (problem) {
++    case ShopProblem::kNone:
++      return mojom::ShopProblem::kNone;
++    case ShopProblem::kFiles:
++      return mojom::ShopProblem::kFiles;
++    case ShopProblem::kLibrary:
++      return mojom::ShopProblem::kLibrary;
++    case ShopProblem::kNotRunning:
++      return mojom::ShopProblem::kNotRunning;
++    case ShopProblem::kNoAnswer:
++      return mojom::ShopProblem::kNoAnswer;
++  }
++}
++
++}  // namespace
++
++// static
++void ShopHost::Create(content::RenderFrameHost* frame,
++                      mojo::PendingReceiver<mojom::ShopHost> receiver) {
++  const url::Origin& origin = frame->GetLastCommittedOrigin();
++  if (!frame->IsInPrimaryMainFrame() ||
++      origin.scheme() != webapps::kIsolatedAppScheme) {
++    return;
++  }
++  // A game that runs as an app of the browser has no launcher. In a finished
++  // game there is no other app, but then it would not get this one's shop.
++  if (IsStandaloneApp() && origin.host() != GetStandaloneAppId()) {
++    return;
++  }
++  base::MakeSelfDeleting<ShopHost>(*frame, std::move(receiver),
++                                   ShopLink::Get());
++}
++
++ShopHost::ShopHost(content::RenderFrameHost& frame,
++                   mojo::PendingReceiver<mojom::ShopHost> receiver,
++                   ShopLink& link,
++                   base::SelfDeletingPassKey key)
++    : DocumentService(frame, std::move(receiver), key), link_(link) {
++  link_->AddObserver(this);
++  // Nobody can play a page that is only kept, so no friend may join it.
++  content::BackForwardCache::DisableForRenderFrameHost(
++      &frame, content::BackForwardCache::DisabledReason(
++                  content::BackForwardCache::DisabledSource::kEmbedder, 0,
++                  "Ignis shop", /*context=*/"", "ignis-shop"));
++}
++
++ShopHost::~ShopHost() {
++  link_->RemoveObserver(this);
++  // For the next page, or for another window.
++  if (unheard_) {
++    link_->ReturnInvitation(*std::move(unheard_));
++  }
++}
++
++void ShopHost::Hello(HelloCallback callback) {
++  link_->Hello(base::BindOnce(
++      [](base::WeakPtr<ShopHost> self, HelloCallback callback,
++         const std::string& name, const std::string& language) {
++        if (self) {
++          std::move(callback).Run(name, language,
++                                  ToMojom(self->link_->problem()));
++        }
++      },
++      weak_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void ShopHost::Next(NextCallback callback) {
++  if (next_) {
++    ReportBadMessageAndDeleteThis("ignis shop: two questions for the next");
++    return;
++  }
++  next_ = std::move(callback);
++  OnShopEvent();
++}
++
++void ShopHost::WantRooms() {
++  wants_rooms_ = true;
++  OnShopEvent();
++}
++
++void ShopHost::Ticket(TicketCallback callback) {
++  link_->Ticket(base::BindOnce(
++      [](base::WeakPtr<ShopHost> self, TicketCallback callback, ShopCode code,
++         const std::string& ticket) {
++        if (self) {
++          std::move(callback).Run(ToMojom(code), ticket,
++                                  ToMojom(self->link_->problem()));
++        }
++      },
++      weak_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void ShopHost::Unlock(const std::string& achievement,
++                      UnlockCallback callback) {
++  link_->Unlock(achievement,
++                base::BindOnce(
++                    [](base::WeakPtr<ShopHost> self, UnlockCallback callback,
++                       ShopCode code, const std::string&) {
++                      if (self) {
++                        std::move(callback).Run(
++                            ToMojom(code), ToMojom(self->link_->problem()));
++                      }
++                    },
++                    weak_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void ShopHost::SetRoom(const std::optional<std::string>& room) {
++  if (room && !IsShopRoom(*room)) {
++    ReportBadMessageAndDeleteThis("ignis shop: not a room");
++    return;
++  }
++  link_->SetRoom(this, room);
++}
++
++void ShopHost::Heard(const std::string& room) {
++  if (unheard_ == room) {
++    unheard_.reset();
++  }
++}
++
++void ShopHost::OnShopEvent() {
++  // An invitation waits for the first page whose game listens for it.
++  if (!next_) {
++    return;
++  }
++  std::optional<std::string> room;
++  if (wants_rooms_) {
++    room = link_->TakeInvitation();
++  }
++  if (!room && link_->is_overlay_open() == is_overlay_open_) {
++    return;
++  }
++  if (room) {
++    unheard_ = room;
++  }
++  is_overlay_open_ = link_->is_overlay_open();
++  std::move(next_).Run(room, is_overlay_open_);
++}
++
++}  // namespace ignis
+diff --git a/chrome/browser/ignis/shop/shop_host.h b/chrome/browser/ignis/shop/shop_host.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..03d13b69e025253648dc9478b601c3182357e624
+--- /dev/null
++++ b/chrome/browser/ignis/shop/shop_host.h
+@@ -0,0 +1,62 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_IGNIS_SHOP_SHOP_HOST_H_
++#define CHROME_BROWSER_IGNIS_SHOP_SHOP_HOST_H_
++
++#include <optional>
++#include <string>
++
++#include "base/memory/raw_ref.h"
++#include "base/memory/self_deleting.h"
++#include "base/memory/weak_ptr.h"
++#include "components/ignis/shop/shop_link.h"
++#include "content/public/browser/document_service.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "third_party/blink/public/mojom/ignis/shop.mojom.h"
++
++namespace ignis {
++
++// One page's use of the module "ignis:shop".
++class ShopHost final : public content::DocumentService<mojom::ShopHost>,
++                       public ShopLink::Observer {
++ public:
++  // Only for the page in the window of a signed app. In all others the module
++  // does not exist, so their request is dropped.
++  static void Create(content::RenderFrameHost* frame,
++                     mojo::PendingReceiver<mojom::ShopHost> receiver);
++
++  ShopHost(content::RenderFrameHost& frame,
++           mojo::PendingReceiver<mojom::ShopHost> receiver,
++           ShopLink& link,
++           base::SelfDeletingPassKey key);
++
++ private:
++  ~ShopHost() override;
++
++  // mojom::ShopHost:
++  void Hello(HelloCallback callback) override;
++  void Next(NextCallback callback) override;
++  void WantRooms() override;
++  void Ticket(TicketCallback callback) override;
++  void Unlock(const std::string& achievement, UnlockCallback callback) override;
++  void SetRoom(const std::optional<std::string>& room) override;
++  void Heard(const std::string& room) override;
++
++  // ShopLink::Observer:
++  void OnShopEvent() override;
++
++  const raw_ref<ShopLink> link_;
++  NextCallback next_;
++  // What the page knows.
++  bool is_overlay_open_ = false;
++  bool wants_rooms_ = false;
++  // An invitation that the page has, and that no listener of the game heard yet.
++  std::optional<std::string> unheard_;
++  base::WeakPtrFactory<ShopHost> weak_factory_{this};
++};
++
++}  // namespace ignis
++
++#endif  // CHROME_BROWSER_IGNIS_SHOP_SHOP_HOST_H_
+diff --git a/components/BUILD.gn b/components/BUILD.gn
+index 30407235f4ab6a19f70b2c24eac259fec631e5e0..14e44213592434900457b5e34eb4003196c7aadf 100644
+--- a/components/BUILD.gn
++++ b/components/BUILD.gn
+@@ -248,6 +248,7 @@ test("components_unittests") {
+     "//components/history/core/browser:unit_tests",
+     "//components/history/metrics:unit_tests",
+     "//components/ignis/lockdown:unit_tests",
++    "//components/ignis/shop:unit_tests",
+     "//components/image_fetcher/core:unit_tests",
+     "//components/infobars/core:unit_tests",
+     "//components/keyed_service/core:unit_tests",
+diff --git a/components/ignis/lockdown/BUILD.gn b/components/ignis/lockdown/BUILD.gn
+index 83d3caadd857cc175a66f39c6459b12b6ab6f16d..13471f08b58e5cf074d96fcb20f0b3e5ea553e42 100644
+--- a/components/ignis/lockdown/BUILD.gn
++++ b/components/ignis/lockdown/BUILD.gn
+@@ -43,6 +43,7 @@ static_library("browser_start") {
+     ":start_filter",
+     "//base",
+   ]
++  deps = [ "//components/ignis/shop" ]
+ }
+ 
+ source_set("unit_tests") {
+diff --git a/components/ignis/lockdown/browser_start.cc b/components/ignis/lockdown/browser_start.cc
+index 40930e40469835ce3dda3faac75feca599d75f29..f2d8afdd5d5ea55afc968e9b597bcbdae41364d5 100644
+--- a/components/ignis/lockdown/browser_start.cc
++++ b/components/ignis/lockdown/browser_start.cc
+@@ -19,6 +19,8 @@
+ #include "components/ignis/lockdown/app_switches.h"
+ #include "components/ignis/lockdown/finished_game.h"
+ #include "components/ignis/lockdown/start_filter.h"
++#include "components/ignis/shop/shop_link.h"
++#include "components/ignis/shop/shop_pipe.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "base/base_paths_win.h"
+@@ -110,6 +112,8 @@ bool InitializeBrowserStart(base::CommandLine* command_line) {
+   if (profile.empty()) {
+     return false;
+   }
++  // Now, before any child process could inherit it.
++  ShopLink::SetPipe(ShopPipe::TakeStandardInput());
+   SetRunningFinishedGame(command_line->GetSwitchValuePath(kIgnisAppSwitch));
+   // The program name is also only an argument.
+   command_line->SetProgram(base::PathService::CheckedGet(base::FILE_EXE));
+diff --git a/components/ignis/shop/BUILD.gn b/components/ignis/shop/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d8c9aa371ee291f084b7860625860fc12ba8ce3
+--- /dev/null
++++ b/components/ignis/shop/BUILD.gn
+@@ -0,0 +1,41 @@
++# Copyright 2026 The Ignis Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//testing/test.gni")
++
++# The browser's end of the connection to Steam or the Epic Games Store.
++static_library("shop") {
++  sources = [
++    "shop_link.cc",
++    "shop_link.h",
++    "shop_pipe.h",
++    "shop_words.cc",
++    "shop_words.h",
++  ]
++  if (is_win) {
++    sources += [ "shop_pipe_win.cc" ]
++  } else {
++    sources += [ "shop_pipe_posix.cc" ]
++  }
++  public_deps = [ "//base" ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "shop_unittest.cc" ]
++  deps = [
++    ":shop",
++    "//base",
++    "//base/test:test_support",
++    "//testing/gtest",
++  ]
++}
++
++# The same alone: seconds to build.
++test("ignis_shop_unittests") {
++  deps = [
++    ":unit_tests",
++    "//base/test:run_all_unittests",
++  ]
++}
+diff --git a/components/ignis/shop/shop_link.cc b/components/ignis/shop/shop_link.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..647d114dca2f0b369e59555c5e1d2d08debabcbd
+--- /dev/null
++++ b/components/ignis/shop/shop_link.cc
+@@ -0,0 +1,334 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/ignis/shop/shop_link.h"
++
++#include <array>
++#include <utility>
++
++#include "base/check.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/task/task_traits.h"
++#include "base/task/thread_pool.h"
++#include "base/threading/platform_thread.h"
++
++namespace ignis {
++
++namespace {
++
++constexpr char kNoShop[] = "none";
++
++scoped_refptr<ShopPipe>& GivenPipe() {
++  static base::NoDestructor<scoped_refptr<ShopPipe>> pipe;
++  return *pipe;
++}
++
++ShopLink* g_link_for_testing = nullptr;
++
++}  // namespace
++
++// Lives until the launcher closes the pipe, or the process ends.
++class ShopLink::Reader : public base::PlatformThread::Delegate {
++ public:
++  Reader(scoped_refptr<ShopPipe> pipe,
++         base::RepeatingCallback<void(ShopLine)> on_line,
++         base::OnceClosure on_end)
++      : pipe_(std::move(pipe)),
++        on_line_(std::move(on_line)),
++        on_end_(std::move(on_end)),
++        reply_(base::SequencedTaskRunner::GetCurrentDefault()) {}
++
++  // base::PlatformThread::Delegate:
++  void ThreadMain() override {
++    base::PlatformThread::SetName("IgnisShop");
++    ReadLines();
++    reply_->PostTask(FROM_HERE, std::move(on_end_));
++    delete this;
++  }
++
++ private:
++  // Whoever sends anything else than the few lines is not our launcher.
++  void ReadLines() {
++    std::array<uint8_t, 4096> buffer;
++    std::string line;
++    while (const size_t size = pipe_->Read(buffer)) {
++      for (const uint8_t byte : base::span(buffer).first(size)) {
++        const char c = static_cast<char>(byte);
++        if (c != '\n') {
++          if (!base::IsAsciiPrintable(c) || line.size() + 2 > kMaxShopLine) {
++            return;
++          }
++          line.push_back(c);
++          continue;
++        }
++        std::optional<ShopLine> parsed = ParseShopLine(line);
++        if (!parsed) {
++          return;
++        }
++        reply_->PostTask(FROM_HERE, base::BindOnce(on_line_, *std::move(parsed)));
++        line.clear();
++      }
++    }
++  }
++
++  const scoped_refptr<ShopPipe> pipe_;
++  const base::RepeatingCallback<void(ShopLine)> on_line_;
++  base::OnceClosure on_end_;
++  const scoped_refptr<base::SequencedTaskRunner> reply_;
++};
++
++ShopLink::ShopLink(scoped_refptr<ShopPipe> pipe) : pipe_(std::move(pipe)) {
++  if (!pipe_) {
++    name_ = kNoShop;
++  }
++}
++
++ShopLink::~ShopLink() = default;
++
++// static
++ShopLink& ShopLink::Get() {
++  if (g_link_for_testing) {
++    return *g_link_for_testing;
++  }
++  static base::NoDestructor<ShopLink> link(std::exchange(GivenPipe(), nullptr));
++  return *link;
++}
++
++// static
++void ShopLink::SetPipe(scoped_refptr<ShopPipe> pipe) {
++  GivenPipe() = std::move(pipe);
++}
++
++// static
++void ShopLink::SetForTesting(ShopLink* link) {
++  g_link_for_testing = link;
++}
++
++void ShopLink::Hello(HelloCallback callback) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (name_) {
++    std::move(callback).Run(*name_, language_);
++    return;
++  }
++  waiting_.push_back(std::move(callback));
++  Start();
++}
++
++void ShopLink::Ticket(AnswerCallback callback) {
++  Ask(ShopLine::Kind::kTicket, std::string_view(), std::move(callback));
++}
++
++void ShopLink::Unlock(std::string_view achievement, AnswerCallback callback) {
++  Ask(ShopLine::Kind::kUnlock, achievement, std::move(callback));
++}
++
++void ShopLink::SetRoom(const Observer* page, std::optional<std::string> room) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  DCHECK(!room || IsShopRoom(*room));
++  const auto shown = [this] {
++    return rooms_.empty() ? std::string("-") : rooms_.back().second;
++  };
++  const std::string before = shown();
++  std::erase_if(rooms_, [&](const auto& one) { return one.first == page; });
++  if (room) {
++    rooms_.emplace_back(page, *std::move(room));
++  }
++  if (pipe_ && name_ && shown() != before) {
++    room_line_ = base::StrCat({"room ", shown(), "\n"});
++    WriteNext();
++  }
++}
++
++std::optional<std::string> ShopLink::TakeInvitation() {
++  return std::exchange(invitation_, std::nullopt);
++}
++
++void ShopLink::ReturnInvitation(std::string room) {
++  if (!invitation_) {
++    invitation_ = std::move(room);
++    observers_.Notify(&Observer::OnShopEvent);
++  }
++}
++
++void ShopLink::AddObserver(Observer* observer) {
++  observers_.AddObserver(observer);
++}
++
++void ShopLink::RemoveObserver(Observer* observer) {
++  observers_.RemoveObserver(observer);
++  SetRoom(observer, std::nullopt);
++}
++
++void ShopLink::Start() {
++  if (std::exchange(is_started_, true)) {
++    return;
++  }
++  greeting_timer_.Start(FROM_HERE, kGreeting,
++                        base::BindOnce(&ShopLink::OnNoGreeting,
++                                       base::Unretained(this)));
++  auto* const reader = new Reader(
++      pipe_,
++      base::BindRepeating(&ShopLink::OnLine, weak_factory_.GetWeakPtr()),
++      base::BindOnce(&ShopLink::OnEnd, weak_factory_.GetWeakPtr()));
++  if (!base::PlatformThread::CreateNonJoinable(0, reader)) {
++    delete reader;
++    OnEnd();
++  }
++}
++
++void ShopLink::OnLine(ShopLine line) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!pipe_) {
++    return;
++  }
++  if ((line.kind == ShopLine::Kind::kShop) == name_.has_value()) {
++    OnEnd();
++    return;
++  }
++  switch (line.kind) {
++    case ShopLine::Kind::kShop:
++      problem_ = line.problem;
++      Greet(std::move(line.text), std::move(line.language));
++      return;
++    case ShopLine::Kind::kTicket:
++    case ShopLine::Kind::kUnlock: {
++      // An unknown one is late: it has its answer.
++      const auto question = questions_.find(line.id);
++      if (question != questions_.end() && question->second.kind == line.kind) {
++        Answer(line.id, line.code, line.text);
++      }
++      return;
++    }
++    case ShopLine::Kind::kProblem:
++      problem_ = line.problem;
++      return;
++    case ShopLine::Kind::kJoin:
++      invitation_ = std::move(line.text);
++      break;
++    case ShopLine::Kind::kOverlay:
++      is_overlay_open_ = line.open;
++      break;
++  }
++  observers_.Notify(&Observer::OnShopEvent);
++}
++
++void ShopLink::OnNoGreeting() {
++  problem_ = ShopProblem::kNoAnswer;
++  OnEnd();
++}
++
++void ShopLink::OnEnd() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!pipe_) {
++    return;
++  }
++  // The reader still has it until the launcher is gone.
++  pipe_ = nullptr;
++  room_line_.reset();
++  lines_.clear();
++  // Only a library that crashed takes the launcher's part of the shop with it.
++  if (problem_ == ShopProblem::kNone) {
++    problem_ = ShopProblem::kLibrary;
++  }
++  if (!name_) {
++    Greet(kNoShop, std::string());
++  }
++  while (!questions_.empty()) {
++    Answer(questions_.begin()->first, ShopCode::kOffline, std::string());
++  }
++  // Nobody would tell that it closed, and the game would wait for ever.
++  if (std::exchange(is_overlay_open_, false)) {
++    observers_.Notify(&Observer::OnShopEvent);
++  }
++}
++
++void ShopLink::Greet(std::string name, std::string language) {
++  greeting_timer_.Stop();
++  name_ = std::move(name);
++  language_ = std::move(language);
++  for (HelloCallback& callback : std::exchange(waiting_, {})) {
++    std::move(callback).Run(*name_, language_);
++  }
++}
++
++void ShopLink::Ask(ShopLine::Kind kind,
++                   std::string_view achievement,
++                   AnswerCallback callback) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  std::optional<ShopCode> code;
++  if (name_ == kNoShop) {
++    code = ShopCode::kNone;
++  } else if (!pipe_ || !name_) {
++    code = ShopCode::kOffline;
++  } else if (kind == ShopLine::Kind::kUnlock && !IsShopAchievement(achievement)) {
++    code = ShopCode::kRefused;
++  } else if (questions_.size() >= kMostQuestions) {
++    code = ShopCode::kBusy;
++  }
++  if (code) {
++    std::move(callback).Run(*code, std::string());
++    return;
++  }
++  const uint32_t id = ++last_id_;
++  auto timer = std::make_unique<base::OneShotTimer>();
++  timer->Start(FROM_HERE, kAnswer,
++               base::BindOnce(&ShopLink::Answer, base::Unretained(this), id,
++                              ShopCode::kOffline, std::string()));
++  questions_.emplace(id, Question{kind, std::move(callback), std::move(timer)});
++  const std::string number = base::NumberToString(id);
++  Write(kind == ShopLine::Kind::kTicket
++            ? base::StrCat({"ticket ", number, "\n"})
++            : base::StrCat({"unlock ", number, " ", achievement, "\n"}));
++}
++
++void ShopLink::Answer(uint32_t id, ShopCode code, const std::string& ticket) {
++  auto question = questions_.extract(id);
++  CHECK(question);
++  std::move(question.mapped().callback).Run(code, ticket);
++}
++
++void ShopLink::Write(std::string line) {
++  lines_.push_back(std::move(line));
++  WriteNext();
++}
++
++void ShopLink::WriteNext() {
++  if (is_writing_ || !pipe_ || (lines_.empty() && !room_line_)) {
++    return;
++  }
++  std::string text = base::StrCat(std::exchange(lines_, {}));
++  if (room_line_) {
++    base::StrAppend(&text, {*std::exchange(room_line_, std::nullopt)});
++  }
++  if (!writer_) {
++    writer_ = base::ThreadPool::CreateSequencedTaskRunner(
++        {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
++         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN});
++  }
++  is_writing_ = true;
++  writer_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(
++          [](scoped_refptr<ShopPipe> pipe, const std::string& text) {
++            return pipe->WriteAll(base::as_byte_span(text));
++          },
++          pipe_, std::move(text)),
++      base::BindOnce(&ShopLink::OnWritten, weak_factory_.GetWeakPtr()));
++}
++
++void ShopLink::OnWritten(bool success) {
++  is_writing_ = false;
++  if (success) {
++    WriteNext();
++  } else {
++    OnEnd();
++  }
++}
++
++}  // namespace ignis
+diff --git a/components/ignis/shop/shop_link.h b/components/ignis/shop/shop_link.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..97db7a2b234151818b8b19b6e8b6e0b98d94bd46
+--- /dev/null
++++ b/components/ignis/shop/shop_link.h
+@@ -0,0 +1,142 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef COMPONENTS_IGNIS_SHOP_SHOP_LINK_H_
++#define COMPONENTS_IGNIS_SHOP_SHOP_LINK_H_
++
++#include <stdint.h>
++
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/observer_list.h"
++#include "base/observer_list_types.h"
++#include "base/sequence_checker.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/timer/timer.h"
++#include "components/ignis/shop/shop_pipe.h"
++#include "components/ignis/shop/shop_words.h"
++
++namespace ignis {
++
++// The connection of a finished game to its shop, by way of the launcher; see
++// shop_words.h. Every question gets an answer, whatever the launcher does: if
++// it is late, talks nonsense or has ended, that answer is "offline".
++class ShopLink {
++ public:
++  class Observer : public base::CheckedObserver {
++   public:
++    // An invitation came, or the overlay opened or closed.
++    virtual void OnShopEvent() = 0;
++  };
++
++  using HelloCallback =
++      base::OnceCallback<void(const std::string& name,
++                              const std::string& language)>;
++  using AnswerCallback =
++      base::OnceCallback<void(ShopCode code, const std::string& ticket)>;
++
++  // Without a pipe there is no shop.
++  explicit ShopLink(scoped_refptr<ShopPipe> pipe);
++  ShopLink(const ShopLink&) = delete;
++  ShopLink& operator=(const ShopLink&) = delete;
++  ~ShopLink();
++
++  // The one of this process. The first call takes what SetPipe() was given.
++  static ShopLink& Get();
++  static void SetPipe(scoped_refptr<ShopPipe> pipe);
++  static void SetForTesting(ShopLink* link);
++
++  // The name of the shop or "none", and the player's language or "". Takes at
++  // most kGreeting.
++  void Hello(HelloCallback callback);
++
++  void Ticket(AnswerCallback callback);
++  void Unlock(std::string_view achievement, AnswerCallback callback);
++
++  // Friends may come to this room of the game. Each page has its own, or none.
++  // The shop shows the last one that was set, of the pages that are still there.
++  void SetRoom(const Observer* page, std::optional<std::string> room);
++
++  // The last invitation that nobody has taken yet.
++  std::optional<std::string> TakeInvitation();
++  // Whoever took it went without telling the game. A newer one wins.
++  void ReturnInvitation(std::string room);
++  bool is_overlay_open() const { return is_overlay_open_; }
++
++  // As of the last answer. It can change while the game runs.
++  ShopProblem problem() const { return problem_; }
++
++  void AddObserver(Observer* observer);
++  // Its room goes with it.
++  void RemoveObserver(Observer* observer);
++
++  // The launcher takes 2 and 10 seconds at most.
++  static constexpr base::TimeDelta kGreeting = base::Seconds(3);
++  static constexpr base::TimeDelta kAnswer = base::Seconds(12);
++  static constexpr size_t kMostQuestions = 8;
++
++ private:
++  struct Question {
++    ShopLine::Kind kind;
++    AnswerCallback callback;
++    std::unique_ptr<base::OneShotTimer> timer;
++  };
++
++  // Reads on a thread of its own.
++  class Reader;
++
++  void Start();
++  void OnLine(ShopLine line);
++  void OnNoGreeting();
++  void OnEnd();
++  void Greet(std::string name, std::string language);
++  void Ask(ShopLine::Kind kind,
++           std::string_view achievement,
++           AnswerCallback callback);
++  void Answer(uint32_t id, ShopCode code, const std::string& ticket);
++  void Write(std::string line);
++  void WriteNext();
++  void OnWritten(bool success);
++
++  scoped_refptr<ShopPipe> pipe_;
++  bool is_started_ = false;
++  // Set once.
++  std::optional<std::string> name_;
++  std::string language_;
++  ShopProblem problem_ = ShopProblem::kNone;
++  std::vector<HelloCallback> waiting_;
++  base::OneShotTimer greeting_timer_;
++
++  std::map<uint32_t, Question> questions_;
++  uint32_t last_id_ = 0;
++
++  // The last one is what the shop shows.
++  std::vector<std::pair<raw_ptr<const Observer>, std::string>> rooms_;
++  // Only the last line counts, so a page that sets many fills no memory.
++  std::optional<std::string> room_line_;
++  std::vector<std::string> lines_;
++  bool is_writing_ = false;
++  scoped_refptr<base::SequencedTaskRunner> writer_;
++
++  std::optional<std::string> invitation_;
++  bool is_overlay_open_ = false;
++  base::ObserverList<Observer> observers_;
++
++  SEQUENCE_CHECKER(sequence_checker_);
++  base::WeakPtrFactory<ShopLink> weak_factory_{this};
++};
++
++}  // namespace ignis
++
++#endif  // COMPONENTS_IGNIS_SHOP_SHOP_LINK_H_
+diff --git a/components/ignis/shop/shop_pipe.h b/components/ignis/shop/shop_pipe.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..755cc92dbabbc74ed0fb4be44a5a740bb171d5bb
+--- /dev/null
++++ b/components/ignis/shop/shop_pipe.h
+@@ -0,0 +1,52 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef COMPONENTS_IGNIS_SHOP_SHOP_PIPE_H_
++#define COMPONENTS_IGNIS_SHOP_SHOP_PIPE_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/files/platform_file.h"
++#include "base/memory/ref_counted.h"
++
++namespace ignis {
++
++// The browser's end of the pipe to the launcher of a finished game. The
++// launcher passes it on in the place of standard input: a pipe that has no name
++// for others to open, and nothing on the command line.
++//
++// Reading and writing block, and may happen at the same time on two threads.
++class ShopPipe : public base::RefCountedThreadSafe<ShopPipe> {
++ public:
++  explicit ShopPipe(base::ScopedPlatformFile file);
++  ShopPipe(const ShopPipe&) = delete;
++  ShopPipe& operator=(const ShopPipe&) = delete;
++
++  // Takes the pipe of this process, and leaves nothing in its place, so that no
++  // child process inherits it. Null if standard input is something else. Call it
++  // once, while the process has only one thread.
++  static scoped_refptr<ShopPipe> TakeStandardInput();
++
++  // The browser's end and the launcher's end, as the launcher makes them.
++  static std::pair<scoped_refptr<ShopPipe>, scoped_refptr<ShopPipe>>
++  CreatePairForTesting();
++
++  // 0 at the end, also after an error.
++  size_t Read(base::span<uint8_t> buffer);
++  bool WriteAll(base::span<const uint8_t> data);
++
++ private:
++  friend class base::RefCountedThreadSafe<ShopPipe>;
++  ~ShopPipe();
++
++  const base::ScopedPlatformFile file_;
++};
++
++}  // namespace ignis
++
++#endif  // COMPONENTS_IGNIS_SHOP_SHOP_PIPE_H_
+diff --git a/components/ignis/shop/shop_pipe_posix.cc b/components/ignis/shop/shop_pipe_posix.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9dacb083ddf9448640dc2c0c75cc0c3b11d68746
+--- /dev/null
++++ b/components/ignis/shop/shop_pipe_posix.cc
+@@ -0,0 +1,80 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/ignis/shop/shop_pipe.h"
++
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <array>
++#include <utility>
++
++#include "base/check_op.h"
++#include "base/files/scoped_file.h"
++#include "base/posix/eintr_wrapper.h"
++
++namespace ignis {
++
++namespace {
++
++// Out of the way of the low numbers that switches like --remote-debugging-pipe
++// give a meaning.
++constexpr int kFirstNumber = 64;
++
++}  // namespace
++
++ShopPipe::ShopPipe(base::ScopedPlatformFile file) : file_(std::move(file)) {}
++ShopPipe::~ShopPipe() = default;
++
++// static
++scoped_refptr<ShopPipe> ShopPipe::TakeStandardInput() {
++  struct stat info;
++  if (fstat(STDIN_FILENO, &info) != 0 || !S_ISSOCK(info.st_mode)) {
++    return nullptr;
++  }
++  base::ScopedFD file(fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, kFirstNumber));
++  base::ScopedFD nothing(HANDLE_EINTR(open("/dev/null", O_RDONLY | O_CLOEXEC)));
++  if (!file.is_valid() || !nothing.is_valid() ||
++      HANDLE_EINTR(dup2(nothing.get(), STDIN_FILENO)) != STDIN_FILENO) {
++    return nullptr;
++  }
++  return base::MakeRefCounted<ShopPipe>(std::move(file));
++}
++
++// static
++std::pair<scoped_refptr<ShopPipe>, scoped_refptr<ShopPipe>>
++ShopPipe::CreatePairForTesting() {
++  std::array<int, 2> ends;
++  CHECK_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, ends.data()));
++  return {base::MakeRefCounted<ShopPipe>(base::ScopedFD(ends[0])),
++          base::MakeRefCounted<ShopPipe>(base::ScopedFD(ends[1]))};
++}
++
++size_t ShopPipe::Read(base::span<uint8_t> buffer) {
++  const ssize_t size =
++      HANDLE_EINTR(read(file_.get(), buffer.data(), buffer.size()));
++  return size > 0 ? static_cast<size_t>(size) : 0;
++}
++
++bool ShopPipe::WriteAll(base::span<const uint8_t> data) {
++#if defined(MSG_NOSIGNAL)
++  constexpr int kFlags = MSG_NOSIGNAL;
++#else
++  // The browser process ignores SIGPIPE.
++  constexpr int kFlags = 0;
++#endif
++  while (!data.empty()) {
++    const ssize_t size =
++        HANDLE_EINTR(send(file_.get(), data.data(), data.size(), kFlags));
++    if (size <= 0) {
++      return false;
++    }
++    data = data.subspan(static_cast<size_t>(size));
++  }
++  return true;
++}
++
++}  // namespace ignis
+diff --git a/components/ignis/shop/shop_pipe_win.cc b/components/ignis/shop/shop_pipe_win.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3961d35ea65e318300c6909bc264b0314e8f49eb
+--- /dev/null
++++ b/components/ignis/shop/shop_pipe_win.cc
+@@ -0,0 +1,99 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/ignis/shop/shop_pipe.h"
++
++#include <windows.h>
++
++#include <string>
++#include <utility>
++
++#include "base/check.h"
++#include "base/functional/function_ref.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/strcat_win.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/unguessable_token.h"
++#include "base/win/scoped_handle.h"
++
++namespace ignis {
++
++namespace {
++
++// Starts a transfer and waits for its end. The launcher opens both ends for
++// overlapped use: otherwise a thread that reads would stop the one that writes.
++size_t Transfer(HANDLE pipe, base::FunctionRef<BOOL(OVERLAPPED*)> start) {
++  base::win::ScopedHandle event(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
++  if (!event.is_valid()) {
++    return 0;
++  }
++  OVERLAPPED overlapped = {};
++  overlapped.hEvent = event.get();
++  DWORD size = 0;
++  if (!start(&overlapped) && ::GetLastError() != ERROR_IO_PENDING) {
++    return 0;
++  }
++  return ::GetOverlappedResult(pipe, &overlapped, &size, TRUE) ? size : 0;
++}
++
++}  // namespace
++
++ShopPipe::ShopPipe(base::ScopedPlatformFile file) : file_(std::move(file)) {}
++ShopPipe::~ShopPipe() = default;
++
++// static
++scoped_refptr<ShopPipe> ShopPipe::TakeStandardInput() {
++  const HANDLE input = ::GetStdHandle(STD_INPUT_HANDLE);
++  if (!input || input == INVALID_HANDLE_VALUE ||
++      ::GetFileType(input) != FILE_TYPE_PIPE ||
++      !::SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0)) {
++    return nullptr;
++  }
++  ::SetStdHandle(STD_INPUT_HANDLE, nullptr);
++  return base::MakeRefCounted<ShopPipe>(base::ScopedPlatformFile(input));
++}
++
++// static
++std::pair<scoped_refptr<ShopPipe>, scoped_refptr<ShopPipe>>
++ShopPipe::CreatePairForTesting() {
++  const std::wstring name = base::StrCat(
++      {L"\\\\.\\pipe\\",
++       base::ASCIIToWide(base::UnguessableToken::Create().ToString())});
++  base::win::ScopedHandle launcher(::CreateNamedPipeW(
++      name.c_str(),
++      PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
++      PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, nullptr));
++  base::win::ScopedHandle browser(
++      ::CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
++                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
++  CHECK(launcher.is_valid());
++  CHECK(browser.is_valid());
++  return {base::MakeRefCounted<ShopPipe>(std::move(browser)),
++          base::MakeRefCounted<ShopPipe>(std::move(launcher))};
++}
++
++size_t ShopPipe::Read(base::span<uint8_t> buffer) {
++  return Transfer(file_.get(), [&](OVERLAPPED* overlapped) {
++    return ::ReadFile(file_.get(), buffer.data(),
++                      base::checked_cast<DWORD>(buffer.size()), nullptr,
++                      overlapped);
++  });
++}
++
++bool ShopPipe::WriteAll(base::span<const uint8_t> data) {
++  while (!data.empty()) {
++    const size_t size = Transfer(file_.get(), [&](OVERLAPPED* overlapped) {
++      return ::WriteFile(file_.get(), data.data(),
++                         base::checked_cast<DWORD>(data.size()), nullptr,
++                         overlapped);
++    });
++    if (size == 0) {
++      return false;
++    }
++    data = data.subspan(size);
++  }
++  return true;
++}
++
++}  // namespace ignis
+diff --git a/components/ignis/shop/shop_unittest.cc b/components/ignis/shop/shop_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c367552ca8d11a468ae43a404bc475ff6d0267c
+--- /dev/null
++++ b/components/ignis/shop/shop_unittest.cc
+@@ -0,0 +1,368 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/ignis/shop/shop_link.h"
++
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/strings/strcat.h"
++#include "base/task/thread_pool.h"
++#include "base/test/run_until.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/ignis/shop/shop_pipe.h"
++#include "components/ignis/shop/shop_words.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace ignis {
++namespace {
++
++using Kind = ShopLine::Kind;
++using Answered = base::test::TestFuture<ShopCode, const std::string&>;
++
++TEST(IgnisShopWordsTest, KnowsItsLines) {
++  const auto shop = ParseShopLine("shop epic pt-BR -");
++  ASSERT_TRUE(shop);
++  EXPECT_EQ(Kind::kShop, shop->kind);
++  EXPECT_EQ("epic", shop->text);
++  EXPECT_EQ("pt-BR", shop->language);
++  EXPECT_EQ(ShopProblem::kNone, shop->problem);
++  const auto none = ParseShopLine("shop none - files");
++  EXPECT_EQ("", none->language);
++  EXPECT_EQ(ShopProblem::kFiles, none->problem);
++
++  const auto ticket = ParseShopLine("ticket 4294967295 ok a.b-c_d");
++  ASSERT_TRUE(ticket);
++  EXPECT_EQ(Kind::kTicket, ticket->kind);
++  EXPECT_EQ(4294967295u, ticket->id);
++  EXPECT_EQ(ShopCode::kOk, ticket->code);
++  EXPECT_EQ("a.b-c_d", ticket->text);
++  EXPECT_EQ(ShopCode::kBusy, ParseShopLine("ticket 1 busy")->code);
++  EXPECT_EQ(ShopCode::kNone, ParseShopLine("unlock 1 none")->code);
++  EXPECT_EQ(ShopCode::kOk, ParseShopLine("unlock 1 ok")->code);
++
++  EXPECT_EQ("K7QF-2M_x", ParseShopLine("join K7QF-2M_x")->text);
++  EXPECT_TRUE(ParseShopLine("overlay 1")->open);
++  EXPECT_FALSE(ParseShopLine("overlay 0")->open);
++
++  EXPECT_EQ(Kind::kProblem, ParseShopLine("problem -")->kind);
++  EXPECT_EQ(ShopProblem::kNone, ParseShopLine("problem -")->problem);
++  EXPECT_EQ(ShopProblem::kLibrary, ParseShopLine("problem library")->problem);
++  EXPECT_EQ(ShopProblem::kNotRunning,
++            ParseShopLine("problem not-running")->problem);
++  EXPECT_EQ(ShopProblem::kNoAnswer, ParseShopLine("problem no-answer")->problem);
++}
++
++TEST(IgnisShopWordsTest, KnowsNothingElse) {
++  for (const std::string& line : std::vector<std::string>{
++           "", " ", "shop", "shop steam", "shop steam en", "shop gog en -",
++           "shop steam en x", "shop steam en - -", "shop steam en ",
++           "shop steam  -", "shop steam a_b -",
++           "shop steam 12345678901234567 -", "Shop steam - -", "problem",
++           "problem ", "problem none", "problem files -", "ticket", "ticket 1", "ticket 1 ok", "ticket 1 ok ",
++           "ticket 1 ok a b", "ticket -1 ok a", "ticket 4294967296 ok a",
++           "ticket  ok a", "ticket x ok a", "ticket 1 no", "ticket 1 busy now",
++           "unlock 1 ok a", "unlock 1", "join", "join ", "join a b", "join a/b",
++           "join -", "join " + std::string(65, 'a'), "overlay", "overlay 2", "overlay on",
++           "overlay 1 1", "app 480",
++           "ticket 1 ok " + std::string(kMaxShopLine, 'a')}) {
++    EXPECT_FALSE(ParseShopLine(line)) << line;
++  }
++}
++
++TEST(IgnisShopWordsTest, RoomsAndAchievements) {
++  EXPECT_TRUE(IsShopRoom(std::string(64, 'a')));
++  EXPECT_FALSE(IsShopRoom(std::string(65, 'a')));
++  EXPECT_FALSE(IsShopRoom(""));
++  EXPECT_FALSE(IsShopRoom("a b"));
++  // It says "no room".
++  EXPECT_FALSE(IsShopRoom("-"));
++  EXPECT_FALSE(IsShopRoom("\xC3\xA9"));
++  EXPECT_TRUE(IsShopAchievement("first_win"));
++  EXPECT_FALSE(IsShopAchievement("first-win"));
++  EXPECT_FALSE(IsShopAchievement("a\nroom b"));
++}
++
++class IgnisShopLinkTest : public testing::Test,
++                          public ShopLink::Observer {
++ protected:
++  explicit IgnisShopLinkTest(
++      base::test::TaskEnvironment::TimeSource time =
++          base::test::TaskEnvironment::TimeSource::SYSTEM_TIME)
++      : tasks_(time) {}
++
++  void SetUp() override { link_.AddObserver(this); }
++  void TearDown() override {
++    link_.RemoveObserver(this);
++    launcher_ = nullptr;
++    tasks_.RunUntilIdle();
++  }
++
++  // ShopLink::Observer:
++  void OnShopEvent() override { ++events_; }
++
++  void Say(std::string_view text) {
++    ASSERT_TRUE(launcher_->WriteAll(base::as_byte_span(text)));
++  }
++
++  // What the browser writes. It writes the next piece only when it knows that the
++  // last one went, so this thread must not stand still.
++  std::string Hear(size_t size) {
++    base::test::TestFuture<std::string> heard;
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock()},
++        base::BindOnce(
++            [](scoped_refptr<ShopPipe> pipe, size_t size) {
++              std::string text(size, '\0');
++              size_t at = 0;
++              while (at < size) {
++                const size_t more = pipe->Read(
++                    base::as_writable_byte_span(text).subspan(at));
++                if (more == 0) {
++                  break;
++                }
++                at += more;
++              }
++              text.resize(at);
++              return text;
++            },
++            launcher_, size),
++        heard.GetCallback());
++    return heard.Take();
++  }
++
++  // Name and language.
++  std::pair<std::string, std::string> Hello() {
++    base::test::TestFuture<const std::string&, const std::string&> hello;
++    link_.Hello(hello.GetCallback());
++    return hello.Take();
++  }
++
++  base::test::TaskEnvironment tasks_;
++  std::pair<scoped_refptr<ShopPipe>, scoped_refptr<ShopPipe>> pipe_ =
++      ShopPipe::CreatePairForTesting();
++  scoped_refptr<ShopPipe> launcher_ = std::move(pipe_.second);
++  ShopLink link_{std::move(pipe_.first)};
++  int events_ = 0;
++};
++
++class IgnisShopSlowLinkTest : public IgnisShopLinkTest {
++ protected:
++  IgnisShopSlowLinkTest()
++      : IgnisShopLinkTest(base::test::TaskEnvironment::TimeSource::MOCK_TIME) {}
++};
++
++TEST_F(IgnisShopLinkTest, GivesTicketsAndAchievements) {
++  // Before the page asked for the name nobody has read what the launcher said.
++  Say("shop steam ko -\nover");
++  EXPECT_EQ(std::pair("steam", "ko"), Hello());
++  EXPECT_EQ(std::pair("steam", "ko"), Hello());
++
++  Answered first;
++  Answered second;
++  Answered third;
++  link_.Ticket(first.GetCallback());
++  link_.Unlock("first_win", second.GetCallback());
++  link_.Unlock("not-a-name", third.GetCallback());
++  EXPECT_EQ(ShopCode::kRefused, third.Get<0>());
++  EXPECT_EQ("ticket 1\nunlock 2 first_win\n", Hear(28));
++
++  // Answers of another kind, late ones and unknown ones say nothing.
++  Say("lay 1\nunlock 1 ok\nticket 2 ok x\nticket 9 ok x\n");
++  Say("unlock 2 ok\nticket 1 ok 14000000ab\nticket 1 ok twice\n");
++  EXPECT_EQ(ShopCode::kOk, second.Get<0>());
++  EXPECT_EQ(ShopCode::kOk, first.Get<0>());
++  EXPECT_EQ("14000000ab", first.Get<1>());
++  EXPECT_TRUE(link_.is_overlay_open());
++  EXPECT_EQ(1, events_);
++}
++
++TEST_F(IgnisShopLinkTest, KeepsTheLastRoomAndInvitation) {
++  Say("shop epic - -\njoin A\njoin B\n");
++  EXPECT_EQ(std::pair("epic", ""), Hello());
++  ASSERT_TRUE(base::test::RunUntil([&] { return events_ == 2; }));
++  EXPECT_EQ("B", link_.TakeInvitation());
++  EXPECT_EQ(std::nullopt, link_.TakeInvitation());
++
++  link_.SetRoom(this, "R1");
++  EXPECT_EQ("room R1\n", Hear(8));
++  for (int i = 0; i < 1000; ++i) {
++    link_.SetRoom(this, i % 2 ? "R3" : "R2");
++  }
++  link_.SetRoom(this, std::nullopt);
++  // At most the one that was on its way, and the last one.
++  std::string text;
++  while (!text.ends_with("room -\n")) {
++    text += Hear(1);
++  }
++  EXPECT_LE(text.size(), 2 * 8u + 7u);
++}
++
++// Two windows of one game, and the second one closes.
++TEST_F(IgnisShopLinkTest, EveryPageHasItsRoom) {
++  class Page : public ShopLink::Observer {
++    void OnShopEvent() override {}
++  } first, second;
++  link_.AddObserver(&first);
++  link_.AddObserver(&second);
++  Say("shop steam - -\n");
++  Hello();
++  link_.SetRoom(&first, "ONE");
++  EXPECT_EQ("room ONE\n", Hear(9));
++  link_.SetRoom(&second, "TWO");
++  EXPECT_EQ("room TWO\n", Hear(9));
++  link_.RemoveObserver(&second);
++  EXPECT_EQ("room ONE\n", Hear(9));
++  link_.SetRoom(&first, std::nullopt);
++  EXPECT_EQ("room -\n", Hear(7));
++  // A page without a room takes none with it.
++  link_.SetRoom(this, "THREE");
++  EXPECT_EQ("room THREE\n", Hear(11));
++  link_.RemoveObserver(&first);
++  link_.SetRoom(this, "FOUR");
++  EXPECT_EQ("room FOUR\n", Hear(10));
++}
++
++TEST_F(IgnisShopLinkTest, AnInvitationComesBack) {
++  Say("shop steam - -\njoin A\n");
++  Hello();
++  ASSERT_TRUE(base::test::RunUntil([&] { return events_ == 1; }));
++  const std::string room = *link_.TakeInvitation();
++  link_.ReturnInvitation(room);
++  EXPECT_EQ(2, events_);
++  EXPECT_EQ("A", link_.TakeInvitation());
++  // Unless there is a newer one.
++  Say("join B\n");
++  ASSERT_TRUE(base::test::RunUntil([&] { return events_ == 3; }));
++  link_.ReturnInvitation(room);
++  EXPECT_EQ("B", link_.TakeInvitation());
++  EXPECT_EQ(std::nullopt, link_.TakeInvitation());
++}
++
++TEST_F(IgnisShopLinkTest, CountsQuestions) {
++  Say("shop steam - -\n");
++  Hello();
++  std::vector<Answered> asked(ShopLink::kMostQuestions);
++  for (Answered& answer : asked) {
++    link_.Ticket(answer.GetCallback());
++  }
++  Answered more;
++  link_.Ticket(more.GetCallback());
++  EXPECT_EQ(ShopCode::kBusy, more.Get<0>());
++
++  // The launcher has gone. The name stays: the build has a shop.
++  Say("overlay 1\n");
++  launcher_ = nullptr;
++  for (Answered& answer : asked) {
++    EXPECT_EQ(ShopCode::kOffline, answer.Get<0>());
++  }
++  EXPECT_FALSE(link_.is_overlay_open());
++  EXPECT_EQ("steam", Hello().first);
++  Answered after;
++  link_.Ticket(after.GetCallback());
++  EXPECT_EQ(ShopCode::kOffline, after.Get<0>());
++  EXPECT_EQ(ShopProblem::kLibrary, link_.problem());
++  link_.SetRoom(this, "A");
++}
++
++TEST_F(IgnisShopLinkTest, TellsTheProblem) {
++  Say("shop steam - not-running\n");
++  EXPECT_EQ("steam", Hello().first);
++  EXPECT_EQ(ShopProblem::kNotRunning, link_.problem());
++
++  // The problem is known when the answer comes.
++  for (const auto& [line, problem] :
++       {std::pair("problem no-answer\nticket 1 offline\n",
++                  ShopProblem::kNoAnswer),
++        std::pair("problem -\nticket 2 ok a\n", ShopProblem::kNone),
++        std::pair("problem files\nticket 3 offline\n", ShopProblem::kFiles)}) {
++    Answered answer;
++    link_.Ticket(answer.GetCallback());
++    EXPECT_EQ(9u, Hear(9).size());
++    Say(line);
++    ASSERT_TRUE(answer.Wait());
++    EXPECT_EQ(problem, link_.problem()) << line;
++  }
++
++  // What the launcher said stays when it goes.
++  Answered last;
++  link_.Ticket(last.GetCallback());
++  launcher_ = nullptr;
++  EXPECT_EQ(ShopCode::kOffline, last.Get<0>());
++  EXPECT_EQ(ShopProblem::kFiles, link_.problem());
++  EXPECT_EQ(0, events_);
++}
++
++TEST_F(IgnisShopLinkTest, NobodyThere) {
++  launcher_ = nullptr;
++  EXPECT_EQ("none", Hello().first);
++  EXPECT_EQ(ShopProblem::kLibrary, link_.problem());
++}
++
++TEST_F(IgnisShopLinkTest, NonsenseEndsTheConnection) {
++  Say("shop steam - -\n");
++  Hello();
++  Answered answer;
++  link_.Ticket(answer.GetCallback());
++  EXPECT_EQ("ticket 1\n", Hear(9));
++  Say("shop epic - -\nticket 1 ok a\n");
++  EXPECT_EQ(ShopCode::kOffline, answer.Get<0>());
++}
++
++TEST_F(IgnisShopLinkTest, GreetingComesFirst) {
++  Say("ticket 1 ok a\nshop steam - -\n");
++  EXPECT_EQ("none", Hello().first);
++  EXPECT_EQ(ShopProblem::kLibrary, link_.problem());
++}
++
++TEST_F(IgnisShopLinkTest, NoEndlessLine) {
++  Say("shop steam - -\n");
++  Hello();
++  Answered answer;
++  link_.Ticket(answer.GetCallback());
++  Say(base::StrCat({"ticket 1 ok ", std::string(kMaxShopLine, 'a')}));
++  EXPECT_EQ(ShopCode::kOffline, answer.Get<0>());
++}
++
++TEST_F(IgnisShopLinkTest, NoBytesOutOfPlace) {
++  Say(std::string_view("shop steam - -\nticket 1 ok a\0b\n", 32));
++  EXPECT_EQ("steam", Hello().first);
++  ASSERT_TRUE(base::test::RunUntil([&] {
++    Answered now;
++    link_.Unlock("a", now.GetCallback());
++    return now.IsReady() && now.Get<0>() == ShopCode::kOffline;
++  }));
++}
++
++TEST_F(IgnisShopSlowLinkTest, WaitsNotForEver) {
++  const base::TimeTicks start = base::TimeTicks::Now();
++  EXPECT_EQ("none", Hello().first);
++  EXPECT_EQ(ShopLink::kGreeting, base::TimeTicks::Now() - start);
++  EXPECT_EQ(ShopProblem::kNoAnswer, link_.problem());
++  Answered answer;
++  link_.Ticket(answer.GetCallback());
++  EXPECT_EQ(ShopCode::kNone, answer.Get<0>());
++}
++
++TEST(IgnisShopNoLinkTest, IsNoShop) {
++  base::test::TaskEnvironment tasks;
++  ShopLink link(nullptr);
++  base::test::TestFuture<const std::string&, const std::string&> hello;
++  link.Hello(hello.GetCallback());
++  EXPECT_EQ("none", hello.Get<0>());
++  EXPECT_EQ(ShopProblem::kNone, link.problem());
++  Answered answer;
++  link.Unlock("a", answer.GetCallback());
++  EXPECT_EQ(ShopCode::kNone, answer.Get<0>());
++  link.SetRoom(nullptr, "A");
++  EXPECT_EQ(std::nullopt, link.TakeInvitation());
++}
++
++}  // namespace
++}  // namespace ignis
+diff --git a/components/ignis/shop/shop_words.cc b/components/ignis/shop/shop_words.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..be95a01f0c38ee7e2f83880ec4066c83967148b7
+--- /dev/null
++++ b/components/ignis/shop/shop_words.cc
+@@ -0,0 +1,137 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/ignis/shop/shop_words.h"
++
++#include <algorithm>
++#include <utility>
++#include <vector>
++
++#include "base/containers/fixed_flat_map.h"
++#include "base/containers/map_util.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/types/optional_util.h"
++
++namespace ignis {
++
++namespace {
++
++bool IsWord(std::string_view text, size_t longest, std::string_view signs) {
++  return !text.empty() && text.size() <= longest &&
++         std::ranges::all_of(text, [signs](char c) {
++           return base::IsAsciiAlphaNumeric(c) ||
++                  signs.find(c) != std::string_view::npos;
++         });
++}
++
++std::optional<ShopCode> ParseCode(std::string_view word) {
++  static constexpr auto kCodes =
++      base::MakeFixedFlatMap<std::string_view, ShopCode>({
++          {"none", ShopCode::kNone},
++          {"offline", ShopCode::kOffline},
++          {"refused", ShopCode::kRefused},
++          {"busy", ShopCode::kBusy},
++      });
++  return base::OptionalFromPtr(base::FindOrNull(kCodes, word));
++}
++
++std::optional<ShopProblem> ParseProblem(std::string_view word) {
++  static constexpr auto kProblems =
++      base::MakeFixedFlatMap<std::string_view, ShopProblem>({
++          {"-", ShopProblem::kNone},
++          {"files", ShopProblem::kFiles},
++          {"library", ShopProblem::kLibrary},
++          {"not-running", ShopProblem::kNotRunning},
++          {"no-answer", ShopProblem::kNoAnswer},
++      });
++  return base::OptionalFromPtr(base::FindOrNull(kProblems, word));
++}
++
++}  // namespace
++
++bool IsShopRoom(std::string_view text) {
++  // "-" alone means no room.
++  return text != "-" && IsWord(text, 64, "-_");
++}
++
++bool IsShopAchievement(std::string_view text) {
++  return IsWord(text, 64, "_");
++}
++
++std::optional<ShopLine> ParseShopLine(std::string_view line) {
++  if (line.size() >= kMaxShopLine) {
++    return std::nullopt;
++  }
++  const std::vector<std::string_view> words = base::SplitStringPiece(
++      line, " ", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  ShopLine result;
++  if (words.size() == 4 && words[0] == "shop") {
++    result.kind = ShopLine::Kind::kShop;
++    if (words[1] != "steam" && words[1] != "epic" && words[1] != "none") {
++      return std::nullopt;
++    }
++    result.text = words[1];
++    if (words[2] != "-") {
++      if (!IsWord(words[2], 16, "-")) {
++        return std::nullopt;
++      }
++      result.language = words[2];
++    }
++    const std::optional<ShopProblem> problem = ParseProblem(words[3]);
++    if (!problem) {
++      return std::nullopt;
++    }
++    result.problem = *problem;
++    return result;
++  }
++  if (words.size() == 2 && words[0] == "problem") {
++    const std::optional<ShopProblem> problem = ParseProblem(words[1]);
++    if (!problem) {
++      return std::nullopt;
++    }
++    result.kind = ShopLine::Kind::kProblem;
++    result.problem = *problem;
++    return result;
++  }
++  if (words.size() == 2 && words[0] == "join" && IsShopRoom(words[1])) {
++    result.kind = ShopLine::Kind::kJoin;
++    result.text = words[1];
++    return result;
++  }
++  if (words.size() == 2 && words[0] == "overlay" &&
++      (words[1] == "0" || words[1] == "1")) {
++    result.kind = ShopLine::Kind::kOverlay;
++    result.open = words[1] == "1";
++    return result;
++  }
++  if (words.size() < 3 || (words[0] != "ticket" && words[0] != "unlock") ||
++      !base::StringToUint(words[1], &result.id)) {
++    return std::nullopt;
++  }
++  const bool is_ticket = words[0] == "ticket";
++  result.kind = is_ticket ? ShopLine::Kind::kTicket : ShopLine::Kind::kUnlock;
++  if (words[2] == "ok") {
++    if (words.size() != (is_ticket ? 4u : 3u)) {
++      return std::nullopt;
++    }
++    if (is_ticket) {
++      // A line has no other characters; see ShopLink.
++      result.text = words[3];
++      if (result.text.empty()) {
++        return std::nullopt;
++      }
++    }
++    return result;
++  }
++  const std::optional<ShopCode> code = ParseCode(words[2]);
++  if (!code || words.size() != 3) {
++    return std::nullopt;
++  }
++  result.code = *code;
++  return result;
++}
++
++}  // namespace ignis
+diff --git a/components/ignis/shop/shop_words.h b/components/ignis/shop/shop_words.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..31da96ee0c8e42d6956dbbe8fcaf8ade6d3ba204
+--- /dev/null
++++ b/components/ignis/shop/shop_words.h
+@@ -0,0 +1,86 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// What the launcher of a finished game says to the browser: one line of plain
++// ASCII per message. The launcher holds the connection to the shop (Steam, the
++// Epic Games Store); the other half of this file is its src/shop/words.rs.
++//
++//   launcher to browser                         browser to launcher
++//     shop steam|epic|none <language>|- <why>|-   ticket <id>
++//     ticket <id> ok <ticket>                     unlock <id> <achievement>
++//     ticket <id> none|offline|refused|busy       room <room>|-
++//     unlock <id> ok|none|offline|refused|busy
++//     join <room>
++//     overlay 1|0
++//     problem <why>|-
++//
++// `shop` comes first, and once. <why> is a problem with the shop: files,
++// library, not-running or no-answer.
++
++#ifndef COMPONENTS_IGNIS_SHOP_SHOP_WORDS_H_
++#define COMPONENTS_IGNIS_SHOP_SHOP_WORDS_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace ignis {
++
++// With the end of the line.
++inline constexpr size_t kMaxShopLine = 8 * 1024;
++
++// The answer to a question.
++enum class ShopCode {
++  kOk,
++  // There is no shop in this build.
++  kNone,
++  kOffline,
++  kRefused,
++  kBusy,
++};
++
++// Why there is no shop now, though the build is made for one.
++enum class ShopProblem {
++  kNone,
++  // The files of the shop's part are not those of the studio.
++  kFiles,
++  // The shop's library cannot be used, or it crashed.
++  kLibrary,
++  // The shop's program is not running, or it did not start the game.
++  kNotRunning,
++  kNoAnswer,
++};
++
++struct ShopLine {
++  enum class Kind { kShop, kTicket, kUnlock, kJoin, kOverlay, kProblem };
++
++  Kind kind = Kind::kShop;
++  // The name of the shop, the ticket, or the room.
++  std::string text;
++  // Of kShop: the player's language, or empty.
++  std::string language;
++  // Of kShop and kProblem.
++  ShopProblem problem = ShopProblem::kNone;
++  // Of kTicket and kUnlock.
++  uint32_t id = 0;
++  ShopCode code = ShopCode::kOk;
++  // Of kOverlay.
++  bool open = false;
++};
++
++// `line` without its end. Nothing if it is not in the list above.
++std::optional<ShopLine> ParseShopLine(std::string_view line);
++
++// 1 to 64 letters, digits, '-' and '_'. Another player chose it.
++bool IsShopRoom(std::string_view text);
++
++// 1 to 64 letters, digits and '_'.
++bool IsShopAchievement(std::string_view text);
++
++}  // namespace ignis
++
++#endif  // COMPONENTS_IGNIS_SHOP_SHOP_WORDS_H_
+diff --git a/third_party/blink/public/mojom/BUILD.gn b/third_party/blink/public/mojom/BUILD.gn
+index f08e505926f23297e3c5d79246bff9ec2a08b679..c06730844111d505c242c7d5ba9b5f5f7adbc423 100644
+--- a/third_party/blink/public/mojom/BUILD.gn
++++ b/third_party/blink/public/mojom/BUILD.gn
+@@ -146,6 +146,7 @@ mojom("mojom_platform") {
+     "image_replacement/image_replacement.mojom",
+     "input/gesture_event.mojom",
+     "input/input_event_result.mojom",
++    "ignis/shop.mojom",
+     "input/input_handler.mojom",
+     "input/pointer_lock_context.mojom",
+     "input/pointer_lock_result.mojom",
+diff --git a/third_party/blink/public/mojom/ignis/shop.mojom b/third_party/blink/public/mojom/ignis/shop.mojom
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dbc83fd7b17d90a65cc69483780f8555dcc3c20
+--- /dev/null
++++ b/third_party/blink/public/mojom/ignis/shop.mojom
+@@ -0,0 +1,60 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++module ignis.mojom;
++
++// The answer to a question.
++enum ShopCode {
++  kOk,
++  // There is no shop in this build.
++  kNone,
++  kOffline,
++  kRefused,
++  kBusy,
++};
++
++// Why there is no shop now, though the game was made for one.
++enum ShopProblem {
++  kNone,
++  // The files of the shop's part are not those of the studio.
++  kFiles,
++  // The shop's library cannot be used, or it crashed.
++  kLibrary,
++  // The shop's program is not running, or it did not start the game.
++  kNotRunning,
++  kNoAnswer,
++};
++
++// The shop that a finished game came from: Steam, the Epic Games Store or none.
++// Implemented by the browser process, for the main frame of a signed app. The
++// launcher of the game holds the connection. Nothing in here names an app, a
++// key, a file, an address or a player.
++interface ShopHost {
++  // `name` is "steam", "epic" or "none", `language` is like "pt-BR" or empty.
++  // Answers in a few seconds at most, as all others but Next().
++  Hello() => (string name, string language, ShopProblem problem);
++
++  // Answers when something happens, however long that takes: `room` if a friend's
++  // invitation was accepted and the page wants it, and whether the shop's overlay
++  // is open. A page asks again after each answer. One question at a time.
++  Next() => (string? room, bool is_overlay_open);
++
++  // The game listens for invitations from now on. Before that they wait, or go to
++  // another window that does.
++  WantRooms();
++
++  // For the studio's own server. `ticket` is empty unless `code` is kOk.
++  Ticket() => (ShopCode code, string ticket, ShopProblem problem);
++
++  Unlock(string achievement) => (ShopCode code, ShopProblem problem);
++
++  // Friends may join this room, until the page goes; null for none. The browser
++  // ends a page that sends anything else than 1 to 64 letters, digits, '-', '_',
++  // or "-" alone. Every window has its own; the shop shows the last one.
++  SetRoom(string? room);
++
++  // The game heard of this `room` from Next(). Until then it is only lent: if the
++  // page goes, the next one gets it.
++  Heard(string room);
++};
+diff --git a/third_party/blink/renderer/core/BUILD.gn b/third_party/blink/renderer/core/BUILD.gn
+index 39d59dd949a6e9faedcb51ad752615d36974c524..35cb4fe08201916966c9a459ea6b7684ff764c90 100644
+--- a/third_party/blink/renderer/core/BUILD.gn
++++ b/third_party/blink/renderer/core/BUILD.gn
+@@ -382,6 +382,7 @@ component("core") {
+     "//third_party/blink/renderer/core/sanitizer:generated",
+     "//third_party/blink/renderer/core/url_pattern",
+     "//third_party/blink/renderer/core/xml:xpath_generated",
++    "//third_party/blink/renderer/core/ignis/shop",
+     "//third_party/blink/renderer/platform",
+     "//third_party/blink/renderer/platform/wtf",
+     "//third_party/re2",
+@@ -469,6 +470,7 @@ component("core") {
+     "//third_party/blink/renderer/core/probe",
+     "//third_party/blink/renderer/core/url_pattern",
+     "//third_party/blink/renderer/core/xml:xpath_generated",
++    "//third_party/blink/renderer/core/ignis/shop",
+   ]
+ 
+   public_configs = [ ":core_include_dirs" ]
+diff --git a/third_party/blink/renderer/core/ignis/shop/BUILD.gn b/third_party/blink/renderer/core/ignis/shop/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..69b3907238b445503db0263c6f70664da973a2d3
+--- /dev/null
++++ b/third_party/blink/renderer/core/ignis/shop/BUILD.gn
+@@ -0,0 +1,15 @@
++# Copyright 2026 The Ignis Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//third_party/blink/renderer/core/core.gni")
++
++blink_core_sources("shop") {
++  sources = [
++    "shop_ask.cc",
++    "shop_ask.h",
++    "shop_module.cc",
++    "shop_module.h",
++    "shop_text.h",
++  ]
++}
+diff --git a/third_party/blink/renderer/core/ignis/shop/shop_ask.cc b/third_party/blink/renderer/core/ignis/shop/shop_ask.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..19dc926cb2c6fed97b4afe30604633b8c8f09c89
+--- /dev/null
++++ b/third_party/blink/renderer/core/ignis/shop/shop_ask.cc
+@@ -0,0 +1,158 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/core/ignis/shop/shop_ask.h"
++
++#include <array>
++#include <utility>
++
++#include "base/task/single_thread_task_runner.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
++#include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
++#include "third_party/blink/public/platform/task_type.h"
++#include "third_party/blink/renderer/bindings/core/v8/idl_types.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/platform/bindings/script_state.h"
++#include "third_party/blink/renderer/platform/bindings/v8_binding.h"
++#include "third_party/blink/renderer/platform/heap/persistent.h"
++#include "third_party/blink/renderer/platform/wtf/functional.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++namespace blink {
++
++namespace {
++
++using ignis::mojom::blink::ShopCode;
++using ignis::mojom::blink::ShopHost;
++using ignis::mojom::blink::ShopProblem;
++using Resolver = ScriptPromiseResolver<IDLAny>;
++
++v8::Local<v8::Value> ToV8(v8::Isolate* isolate, const String& text) {
++  return text.IsNull() ? v8::Null(isolate).As<v8::Value>()
++                       : V8String(isolate, text).As<v8::Value>();
++}
++v8::Local<v8::Value> ToV8(v8::Isolate* isolate, bool value) {
++  return v8::Boolean::New(isolate, value);
++}
++v8::Local<v8::Value> ToV8(v8::Isolate* isolate, ShopCode code) {
++  return v8::Integer::New(isolate, static_cast<int>(code));
++}
++v8::Local<v8::Value> ToV8(v8::Isolate* isolate, ShopProblem problem) {
++  return v8::Integer::New(isolate, static_cast<int>(problem));
++}
++
++template <typename... Values>
++void Resolve(Resolver* resolver, Values... given) {
++  const ExecutionContext* context = resolver->GetExecutionContext();
++  if (!context || context->IsContextDestroyed()) {
++    return;
++  }
++  ScriptState::Scope scope(resolver->GetScriptState());
++  v8::Isolate* isolate = resolver->GetScriptState()->GetIsolate();
++  std::array<v8::Local<v8::Value>, sizeof...(Values)> values = {
++      ToV8(isolate, given)...};
++  const v8::Local<v8::Value> array =
++      v8::Array::New(isolate, values.data(), values.size());
++  resolver->Resolve(array);
++}
++
++void ResolveHello(Resolver* resolver,
++                  const String& name,
++                  const String& language,
++                  ShopProblem problem) {
++  Resolve(resolver, name, language, problem);
++}
++
++void ResolveNext(Resolver* resolver, const String& room, bool is_overlay_open) {
++  Resolve(resolver, room, is_overlay_open);
++}
++
++void ResolveTicket(Resolver* resolver,
++                   ShopCode code,
++                   const String& ticket,
++                   ShopProblem problem) {
++  Resolve(resolver, code, ticket, problem);
++}
++
++void ResolveUnlock(Resolver* resolver, ShopCode code, ShopProblem problem) {
++  Resolve(resolver, code, g_empty_string, problem);
++}
++
++// The pipe has ended: there is nobody who could answer.
++void ResolveNothing(Resolver* resolver) {
++  const ExecutionContext* context = resolver->GetExecutionContext();
++  if (context && !context->IsContextDestroyed()) {
++    ScriptState::Scope scope(resolver->GetScriptState());
++    resolver->Resolve(
++        v8::Array::New(resolver->GetScriptState()->GetIsolate(), 0)
++            .As<v8::Value>());
++  }
++}
++
++template <typename Callback>
++Callback OrNothing(Resolver* resolver, Callback callback) {
++  return mojo::WrapCallbackWithDropHandler(
++      std::move(callback), BindOnce(&ResolveNothing, WrapPersistent(resolver)));
++}
++
++}  // namespace
++
++ShopAsk::ShopAsk(ExecutionContext* context) : host_(context) {}
++
++void ShopAsk::CallRaw(ScriptState* script_state,
++                      const v8::FunctionCallbackInfo<v8::Value>& info) {
++  // Only the module's own text calls this, always with these arguments.
++  v8::Isolate* isolate = script_state->GetIsolate();
++  const String what = info[0]->IsString()
++                          ? ToCoreString(isolate, info[0].As<v8::String>())
++                          : String();
++  const String text = info[1]->IsString()
++                          ? ToCoreString(isolate, info[1].As<v8::String>())
++                          : String();
++
++  ExecutionContext* context = ExecutionContext::From(script_state);
++  if (!host_.is_bound()) {
++    context->GetBrowserInterfaceBroker().GetInterface(
++        host_.BindNewPipeAndPassReceiver(
++            context->GetTaskRunner(TaskType::kMiscPlatformAPI)));
++  }
++  if (what == "room") {
++    host_->SetRoom(text);
++    return;
++  }
++  if (what == "join") {
++    host_->WantRooms();
++    return;
++  }
++  if (what == "heard" && !text.IsNull()) {
++    host_->Heard(text);
++    return;
++  }
++
++  auto* resolver = MakeGarbageCollected<Resolver>(script_state);
++  info.GetReturnValue().Set(resolver->Promise().V8Promise());
++  if (what == "hello") {
++    host_->Hello(
++        OrNothing(resolver, BindOnce(&ResolveHello, WrapPersistent(resolver))));
++  } else if (what == "next") {
++    host_->Next(
++        OrNothing(resolver, BindOnce(&ResolveNext, WrapPersistent(resolver))));
++  } else if (what == "ticket") {
++    host_->Ticket(
++        OrNothing(resolver, BindOnce(&ResolveTicket, WrapPersistent(resolver))));
++  } else if (what == "unlock" && !text.IsNull()) {
++    host_->Unlock(text, OrNothing(resolver, BindOnce(&ResolveUnlock,
++                                                     WrapPersistent(resolver))));
++  } else {
++    ResolveNothing(resolver);
++  }
++}
++
++void ShopAsk::Trace(Visitor* visitor) const {
++  visitor->Trace(host_);
++  ScriptFunction::Trace(visitor);
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/ignis/shop/shop_ask.h b/third_party/blink/renderer/core/ignis/shop/shop_ask.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d249834a50b3814128c81444225cdab74b41c03
+--- /dev/null
++++ b/third_party/blink/renderer/core/ignis/shop/shop_ask.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_IGNIS_SHOP_SHOP_ASK_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_IGNIS_SHOP_SHOP_ASK_H_
++
++#include "third_party/blink/public/mojom/ignis/shop.mojom-blink.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_function.h"
++#include "third_party/blink/renderer/platform/mojo/heap_mojo_remote.h"
++
++namespace blink {
++
++class ExecutionContext;
++
++// ask(what, text), what the browser gives the module "ignis:shop". It resolves
++// to an array, and never rejects:
++//   "hello"          [name, language, problem]
++//   "next"           [room or null, is the overlay open]
++//   "ticket"         [code, ticket, problem]
++//   "unlock", name   [code, "", problem]
++// "room" with a text or null, "join" (the game listens for invitations) and
++// "heard" with a room (it has this one) have no answer. Codes and problems are numbers, see
++// shop.mojom. If the browser process gives nothing, all are undefined.
++class ShopAsk final : public ScriptFunction {
++ public:
++  explicit ShopAsk(ExecutionContext*);
++
++  // ScriptFunction:
++  void CallRaw(ScriptState*,
++               const v8::FunctionCallbackInfo<v8::Value>&) override;
++  int Length() const override { return 2; }
++  void Trace(Visitor*) const override;
++
++ private:
++  HeapMojoRemote<ignis::mojom::blink::ShopHost> host_;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_IGNIS_SHOP_SHOP_ASK_H_
+diff --git a/third_party/blink/renderer/core/ignis/shop/shop_module.cc b/third_party/blink/renderer/core/ignis/shop/shop_module.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b05fc3dd2c7d6e6464be359d45badc2bbd3b8fa2
+--- /dev/null
++++ b/third_party/blink/renderer/core/ignis/shop/shop_module.cc
+@@ -0,0 +1,121 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/core/ignis/shop/shop_module.h"
++
++#include "base/unguessable_token.h"
++#include "services/network/public/mojom/referrer_policy.mojom-blink.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/ignis/shop/shop_ask.h"
++#include "third_party/blink/renderer/core/ignis/shop/shop_text.h"
++#include "third_party/blink/renderer/core/loader/modulescript/module_script_creation_params.h"
++#include "third_party/blink/renderer/core/loader/modulescript/module_script_fetch_request.h"
++#include "third_party/blink/renderer/core/script/js_module_script.h"
++#include "third_party/blink/renderer/core/script/modulator.h"
++#include "third_party/blink/renderer/core/script/value_wrapper_synthetic_module_script.h"
++#include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
++#include "third_party/blink/renderer/platform/bindings/parkable_string.h"
++#include "third_party/blink/renderer/platform/bindings/script_state.h"
++#include "third_party/blink/renderer/platform/heap/garbage_collected.h"
++#include "third_party/blink/renderer/platform/heap/persistent.h"
++#include "third_party/blink/renderer/platform/loader/fetch/script_fetch_options.h"
++#include "third_party/blink/renderer/platform/wtf/functional.h"
++#include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
++#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
++
++namespace blink {
++
++namespace {
++
++constexpr char kUrl[] = "ignis:shop";
++constexpr char kAsk[] = "ignis:shop/ask";
++
++// Of the function's module, and the base URL of the text that may import it.
++// No page can know it.
++const KURL& InnerUrl() {
++  DEFINE_STATIC_LOCAL(
++      const KURL, url,
++      (StrCat(
++          {kUrl, "/", String(base::UnguessableToken::Create().ToString())})));
++  return url;
++}
++
++// The browser process checks the page again.
++bool IsAvailable(ScriptState* script_state) {
++  const auto* window =
++      DynamicTo<LocalDOMWindow>(ExecutionContext::From(script_state));
++  return window && window->GetFrame() &&
++         window->GetFrame()->IsOutermostMainFrame() &&
++         script_state->World().IsMainWorld() &&
++         window->Url().ProtocolIs("isolated-app");
++}
++
++ModuleScript* CreateText(Modulator* modulator) {
++  return JSModuleScript::Create(
++      ModuleScriptCreationParams(
++          KURL(kUrl), InnerUrl(), ScriptSourceLocationType::kExternalFile,
++          ResolvedModuleType::kJavaScript,
++          ParkableString(String(kShopText).ReleaseImpl()),
++          /*cache_handler=*/nullptr, network::mojom::ReferrerPolicy::kDefault,
++          /*source_map_url=*/String()),
++      modulator, ScriptFetchOptions());
++}
++
++ModuleScript* CreateFunction(Modulator* modulator) {
++  ScriptState* script_state = modulator->GetScriptState();
++  ScriptState::Scope scope(script_state);
++  auto* ask =
++      MakeGarbageCollected<ShopAsk>(ExecutionContext::From(script_state));
++  return ValueWrapperSyntheticModuleScript::CreateWithDefaultExport(
++      ask->ToV8Function(script_state), modulator, InnerUrl(), NullUrl(),
++      ScriptFetchOptions());
++}
++
++}  // namespace
++
++// static
++KURL ShopModule::Resolve(ScriptState* script_state,
++                         const String& specifier,
++                         const KURL& base_url) {
++  if ((specifier != kUrl && specifier != kAsk) || !IsAvailable(script_state)) {
++    return KURL();
++  }
++  if (specifier == kUrl) {
++    return KURL(kUrl);
++  }
++  return base_url == InnerUrl() ? InnerUrl() : KURL();
++}
++
++// static
++bool ShopModule::Fetch(Modulator* modulator,
++                       const ModuleScriptFetchRequest& request,
++                       SingleModuleClient* client) {
++  const KURL& url = request.Url();
++  const ModuleType type = request.GetExpectedModuleType();
++  if (!url.ProtocolIs("ignis") || type != ModuleType::kJavaScriptOrWasm ||
++      !modulator->HasValidContext() ||
++      !IsAvailable(modulator->GetScriptState())) {
++    return false;
++  }
++  const bool is_text = url.GetString() == kUrl;
++  if (!is_text && url != InnerUrl()) {
++    return false;
++  }
++  ModuleScript* script = modulator->GetFetchedModuleScript(url, type);
++  if (!script) {
++    script = is_text ? CreateText(modulator) : CreateFunction(modulator);
++    modulator->AddEntryToModuleMap(url, type, script);
++  }
++  if (client) {
++    modulator->TaskRunner()->PostTask(
++        FROM_HERE, BindOnce(&SingleModuleClient::NotifyModuleLoadFinished,
++                            WrapPersistent(client), WrapPersistent(script),
++                            request.GetModuleImportPhase()));
++  }
++  return true;
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/ignis/shop/shop_module.h b/third_party/blink/renderer/core/ignis/shop/shop_module.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6ddc658cad22824720f9ba6b47d32b350c76906
+--- /dev/null
++++ b/third_party/blink/renderer/core/ignis/shop/shop_module.h
+@@ -0,0 +1,47 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_IGNIS_SHOP_SHOP_MODULE_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_IGNIS_SHOP_SHOP_MODULE_H_
++
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/platform/weborigin/kurl.h"
++#include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++namespace blink {
++
++class Modulator;
++class ModuleScriptFetchRequest;
++class ScriptState;
++class SingleModuleClient;
++
++// The module "ignis:shop": the login, the achievements and the invitations of
++// the shop that a finished game came from. Its text (shop_text.h) is part of the
++// browser. Only the page in the window of a signed app has it. For all others
++// the name stays unknown, so that an import map can give it a meaning: on a
++// website, a small file that says "none".
++//
++// The text gets one function from the browser, with
++//   import ask from "ignis:shop/ask";
++// (shop_ask.h). In a page that name leads nowhere.
++class CORE_EXPORT ShopModule {
++  STATIC_ONLY(ShopModule);
++
++ public:
++  // The module's URL; not valid if `specifier` is not this module here.
++  static KURL Resolve(ScriptState*,
++                      const String& specifier,
++                      const KURL& base_url);
++
++  // Answers a request for this module; false if it is one for something else.
++  // No page's Content Security Policy is asked: nothing is loaded.
++  static bool Fetch(Modulator*,
++                    const ModuleScriptFetchRequest&,
++                    SingleModuleClient*);
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_IGNIS_SHOP_SHOP_MODULE_H_
+diff --git a/third_party/blink/renderer/core/ignis/shop/shop_text.h b/third_party/blink/renderer/core/ignis/shop/shop_text.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4791ba7bd11bb29c9585e24712b91bc022e8f2d1
+--- /dev/null
++++ b/third_party/blink/renderer/core/ignis/shop/shop_text.h
+@@ -0,0 +1,157 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_IGNIS_SHOP_SHOP_TEXT_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_IGNIS_SHOP_SHOP_TEXT_H_
++
++namespace blink {
++
++// The module "ignis:shop". A game that is also a website has a file with the
++// same names and no shop there (shop.js of the kit): what a page can see
++// of the two must stay the same.
++inline constexpr char kShopText[] = R"js(import ask from "ignis:shop/ask";
++
++const CODES = ["ok", "none", "offline", "refused", "busy"];
++const PROBLEMS = [null, "files", "library", "not-running", "no-answer"];
++const TEXTS = {
++  none: "There is no shop.",
++  offline: "The shop does not answer.",
++  refused: "The shop refused.",
++  busy: "Too many questions to the shop at once.",
++};
++
++export class ShopError extends Error {
++  constructor(code) {
++    super(TEXTS[code]);
++    this.name = "ShopError";
++    this.code = code;
++  }
++}
++
++const [name = "none", language = "", atStart = 0] = await ask("hello");
++let problem = PROBLEMS[atStart];
++
++async function answer(...question) {
++  if (name === "none") throw new ShopError("none");
++  const [code = 2, text, now] = await ask(...question);
++  if (now !== undefined) problem = PROBLEMS[now];
++  if (code !== 0) throw new ShopError(CODES[code]);
++  return text;
++}
++
++// The shop takes 8 questions at once, and a game may send its whole list of
++// achievements at every start. So they wait here for their turn, and the other
++// places are for tickets.
++const TOGETHER = 4;
++const waiting = [];
++let running = 0;
++
++async function inTurn(work) {
++  if (running < TOGETHER) running++;
++  else await new Promise((go, stop) => waiting.push({ go, stop }));
++  try {
++    return await work();
++  } catch (error) {
++    // Whoever waits behind an answer that never came would wait as long.
++    if (error.code === "offline") {
++      for (const { stop } of waiting.splice(0)) stop(new ShopError("offline"));
++    }
++    throw error;
++  } finally {
++    const next = waiting.shift();
++    if (next) next.go(); else running--;
++  }
++}
++
++// "busy" is for the module, not for the game: it tries again.
++async function patiently(work) {
++  for (let left = 12; ; left--) {
++    try {
++      return await work();
++    } catch (error) {
++      if (error.code !== "busy") throw error;
++      if (left === 0) throw new ShopError("offline");
++    }
++    await new Promise((done) => setTimeout(done, 1000));
++  }
++}
++
++class Shop extends EventTarget {
++  // What the game has ever listened to.
++  #listens = new Set();
++  // What happened, until a listener reads it. Only the newest of a kind.
++  #news = {};
++
++  get name() { return name; }
++  get language() { return language || null; }
++  get problem() { return problem; }
++
++  async ticket() {
++    return { shop: name, ticket: await answer("ticket") };
++  }
++
++  async unlock(achievement) {
++    const id = String(achievement);
++    await inTurn(() => patiently(() => answer("unlock", id)));
++  }
++
++  setRoom(room) {
++    if (room !== null &&
++        (typeof room !== "string" || !/^(?!-$)[A-Za-z0-9_-]{1,64}$/.test(room))) {
++      throw new TypeError("A room is 1 to 64 of A-Z a-z 0-9 - _, or null.");
++    }
++    if (name !== "none") ask("room", room);
++  }
++
++  // An invitation can be older than the page. It waits for somebody to hear it.
++  addEventListener(type, ...rest) {
++    super.addEventListener(type, ...rest);
++    if (type !== "join" && type !== "overlay") return;
++    queueMicrotask(() => this.#tell(type));
++    if (name === "none" || this.#listens.has(type)) return;
++    // Another window may be the one that waits for friends.
++    if (type === "join") ask("join");
++    if (this.#listens.size === 0) this.#listen();
++    this.#listens.add(type);
++  }
++
++  async #listen() {
++    for (let open = false; ;) {
++      const [room, isOpen] = await ask("next");
++      if (isOpen === undefined) return;
++      if (room !== null) {
++        this.#news.join = { key: "room", value: room };
++        this.#tell("join");
++      }
++      if (isOpen !== open) {
++        open = isOpen;
++        // That it closed is no news for a game that never listened.
++        this.#news.overlay = open || this.#listens.has("overlay") ?
++            { key: "open", value: open } : null;
++        this.#tell("overlay");
++      }
++    }
++  }
++
++  #tell(type) {
++    const news = this.#news[type];
++    if (!news) return;
++    const get = () => {
++      if (this.#news[type] === news) {
++        this.#news[type] = null;
++        if (type === "join") ask("heard", news.value);
++      }
++      return news.value;
++    };
++    this.dispatchEvent(
++        Object.defineProperty(new Event(type), news.key, { get, enumerable: true }));
++  }
++}
++
++export const shop = new Shop();
++)js";
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_IGNIS_SHOP_SHOP_TEXT_H_
+diff --git a/third_party/blink/renderer/core/script/modulator_impl_base.cc b/third_party/blink/renderer/core/script/modulator_impl_base.cc
+index 057a8dd6e70a76cc378b9c6f30c127c6e735bf4c..09701093633ffbb4e8808407e65f7e3a7c2bc433 100644
+--- a/third_party/blink/renderer/core/script/modulator_impl_base.cc
++++ b/third_party/blink/renderer/core/script/modulator_impl_base.cc
+@@ -24,6 +24,7 @@
+ #include "third_party/blink/renderer/core/script/module_map.h"
+ #include "third_party/blink/renderer/core/script/module_record_resolver_impl.h"
+ #include "third_party/blink/renderer/core/script/parsed_specifier.h"
++#include "third_party/blink/renderer/core/ignis/shop/shop_module.h"
+ #include "third_party/blink/renderer/platform/bindings/v8_throw_exception.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
+ #include "third_party/blink/renderer/platform/loader/integrity_report.h"
+@@ -113,6 +114,12 @@ ModuleScript* ModulatorImplBase::GetFetchedModuleScript(
+ KURL ModulatorImplBase::ResolveModuleSpecifier(const String& specifier,
+                                                const KURL& base_url,
+                                                String* failure_reason) {
++  // The module of the shop comes before the page's import map.
++  if (KURL url = ShopModule::Resolve(script_state_, specifier, base_url);
++      url.IsValid()) {
++    return url;
++  }
++
+   ParsedSpecifier parsed_specifier =
+       ParsedSpecifier::Create(specifier, base_url);
+ 
+diff --git a/third_party/blink/renderer/core/script/module_map.cc b/third_party/blink/renderer/core/script/module_map.cc
+index d197628fc5cfe33a7c73d95f8b1579c20db072ab..ce2852ab6a5765ef4a3b2b79c9643cfcc87c937e 100644
+--- a/third_party/blink/renderer/core/script/module_map.cc
++++ b/third_party/blink/renderer/core/script/module_map.cc
+@@ -11,6 +11,7 @@
+ #include "third_party/blink/renderer/core/loader/modulescript/module_script_loader.h"
+ #include "third_party/blink/renderer/core/loader/modulescript/module_script_loader_client.h"
+ #include "third_party/blink/renderer/core/loader/modulescript/module_script_loader_registry.h"
++#include "third_party/blink/renderer/core/ignis/shop/shop_module.h"
+ #include "third_party/blink/renderer/core/script/modulator.h"
+ #include "third_party/blink/renderer/core/script/module_script.h"
+ #include "third_party/blink/renderer/platform/bindings/name_client.h"
+@@ -214,6 +215,11 @@ void ModuleMap::FetchSingleModuleScript(
+     ModuleGraphLevel level,
+     ModuleScriptCustomFetchType custom_fetch_type,
+     SingleModuleClient* client) {
++  // The module of the shop is in the program and is not fetched.
++  if (ShopModule::Fetch(modulator_, request, client)) {
++    return;
++  }
++
+   // <spec step="1">Let moduleMap be module map settings object's module
+   // map.</spec>
+   //
+diff --git a/third_party/crashpad/crashpad/client/crashpad_client_win.cc b/third_party/crashpad/crashpad/client/crashpad_client_win.cc
+index 3b4b34b5a6ba74c6dda112b6d129f68b13006a1e..4c7db1962121ce93e9da1c460754c49497a15d12 100644
+--- a/third_party/crashpad/crashpad/client/crashpad_client_win.cc
++++ b/third_party/crashpad/crashpad/client/crashpad_client_win.cc
+@@ -248,6 +248,14 @@ bool IsInheritableHandle(HANDLE handle) {
+   if (!handle || handle == INVALID_HANDLE_VALUE)
+     return false;
+ 
++  // Ignis: one handle without this flag in the list, and CreateProcess()
++  // fails with ERROR_INVALID_PARAMETER.
++  DWORD flags;
++  if (!GetHandleInformation(handle, &flags) ||
++      !(flags & HANDLE_FLAG_INHERIT)) {
++    return false;
++  }
++
+   // File handles (FILE_TYPE_DISK) and pipe handles (FILE_TYPE_PIPE) are known
+   // to be inheritable. Console handles (FILE_TYPE_CHAR) are not inheritable via
+   // PROC_THREAD_ATTRIBUTE_HANDLE_LIST. See

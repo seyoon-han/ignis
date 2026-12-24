@@ -19,4 +19,8 @@ fn offs(P: vec3f, n: vec3f) -> vec3f { return P + n * (1.5e-5 * (1.0 + max(abs(P
 // --- environment
 fn envUv(d: vec3f) -> vec2f { return vec2f(atan2(d.z, d.x) * (0.5 * INV_PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) * INV_PI); }
 fn envL(d: vec3f, lod: f32) -> vec3f { if ((F.opt2.x & F_WHITE) != 0u) { return vec3f(1.0); } return textureSampleLevel(envTex, sEnv, envUv(d), lod).rgb * F.sky.xyz; }
+// The sky as the camera sees it: one texel of a sky picture covers 10 to 20 pixels of the screen, and between texels taken linearly a slope of a far mountain is a staircase. A cubic B-spline (four linear samples) makes it a soft edge.
+fn envSeen(d: vec3f) -> vec3f { if ((F.opt2.x & F_WHITE) != 0u) { return vec3f(1.0); } let s = vec2f(textureDimensions(envTex)); let x = envUv(d) * s - 0.5; let i = floor(x); let f = x - i; let g = 1.0 - f;
+  let w0 = g * g * g / 6.0; let w1 = 2.0 / 3.0 - 0.5 * f * f * (2.0 - f); let w3 = f * f * f / 6.0; let a = w0 + w1; let b = 1.0 - a; let p = (i - 0.5 + w1 / a) / s; let q = (i + 1.5 + w3 / b) / s;
+  let c = (textureSampleLevel(envTex, sEnv, p, 0.0).rgb * a.x + textureSampleLevel(envTex, sEnv, vec2f(q.x, p.y), 0.0).rgb * b.x) * a.y + (textureSampleLevel(envTex, sEnv, vec2f(p.x, q.y), 0.0).rgb * a.x + textureSampleLevel(envTex, sEnv, q, 0.0).rgb * b.x) * b.y; return c * F.sky.xyz; }
 fn sunL(d: vec3f) -> vec3f { return select(vec3f(0.0), F.sunE.xyz * F.sunE.w, dot(d, F.sun.xyz) > F.sun.w && (F.opt2.x & (F_NOSUN | F_WHITE)) == 0u); }

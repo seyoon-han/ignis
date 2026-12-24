@@ -223,6 +223,21 @@ pub fn macos(app: &Path, name: &str, icns: &[u8], identity: Option<&str>) -> Res
     Ok(Named::Yes(wrote))
 }
 
+/// macOS loads a library into a signed program only if the same team signed it, so the shop's own signature is not
+/// enough.
+pub fn sign_library(file: &Path, identity: &str) -> Result<()> {
+    let done = Command::new("/usr/bin/codesign")
+        .args(["--force", "--options", "runtime", "--sign", identity])
+        .arg(file)
+        .output()
+        .at(file)?;
+    if !done.status.success() {
+        let said = String::from_utf8_lossy(&done.stderr);
+        return Err(Error::Runtime(format!("{}: codesign: {}", file.display(), said.trim())));
+    }
+    Ok(())
+}
+
 /// macOS asks a player for the camera or the microphone with a text of the app, in the player's language, and that text
 /// names the runtime (`own`). In the game's copy it names the game. Gives the files it wrote, below the app.
 fn questions(resources: &Path, own: &str, name: &str) -> Result<Vec<String>> {

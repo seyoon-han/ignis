@@ -3,7 +3,7 @@
 use crate::bundle::{Body, Resource};
 use crate::web::WebBuild;
 use crate::{Error, Result};
-use ignis_record::game::{Game, WindowMode};
+use ignis_record::game::{Game, Graphics, WindowMode};
 use serde_json::json;
 
 const MANIFEST: &str = ".well-known/manifest.webmanifest";
@@ -70,6 +70,11 @@ pub fn resources(game: &Game, web: &WebBuild, icon: Vec<u8>) -> Result<(Vec<Reso
     });
     if let Some(url) = &game.update {
         manifest["update_manifest_url"] = json!(url);
+    }
+    // Browser patch 0044 gives such a game what any web page gets. It stands here, in the signed package,
+    // because a command line could be changed. Without the entry a game has the game tier.
+    if game.graphics == Graphics::Standard {
+        manifest["ignis_graphics"] = json!("standard");
     }
     out.push(resource(MANIFEST, Body::Bytes(json(manifest))));
     out.push(own("icon.png", icon));

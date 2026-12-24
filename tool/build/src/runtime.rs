@@ -2,7 +2,7 @@
 
 use crate::{At, Error, Result};
 use ignis_pack::manifest::check_path;
-use ignis_record::files::FileList;
+use ignis_record::files::{FileList, RUNTIME_LOG};
 use ignis_record::record::Platform;
 use serde::Deserialize;
 use std::fs;
@@ -57,7 +57,9 @@ pub fn load(runtimes: &Path, version: &str, platform: Platform) -> Result<Runtim
     if !files.is_dir() {
         return Err(bad("the files folder is missing".into()));
     }
-    let list = FileList::scan(&files)?;
+    let mut list = FileList::scan(&files)?;
+    // Somebody has started the runtime from here. Its log is no part of a game.
+    list.files.retain(|f| platform != Platform::Windows || f.path != RUNTIME_LOG);
     let program = list.files.iter().find(|f| f.path == info.program);
     let program = program.filter(|_| check_path(&info.program).is_ok());
     let Some(program) = program else {

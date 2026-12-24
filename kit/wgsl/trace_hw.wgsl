@@ -13,4 +13,3 @@ fn traceRay(O: vec3f, D: vec3f, tmax: f32, mask: u32, mode: u32) -> Hit {
 }
 fn closest(o: vec3f, d: vec3f, tmax: f32, mask: u32) -> Hit { return traceRay(o, d, tmax, mask, 0u); }
 // share of the light that comes through from there: 0 behind something solid, less than 1 behind glass. First the solid things, then the glass. One place that traces instead of two, in a loop whose end the compiler does not know: the drivers copy every such place into the shader, and the path tracer took a quarter longer to compile.
-fn shadowRay(o: vec3f, d: vec3f, dist: f32) -> f32 { glassT = 1.0; for (var k = 1u; k <= 2u + (F.res.x >> 24u); k++) { if (traceRay(o, d, dist, select(MASK_GLASS, MASK_OPAQUE, k == 1u), k).tri != NOHIT) { return 0.0; } } return glassT; }

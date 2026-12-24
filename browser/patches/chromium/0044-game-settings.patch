@@ -1,0 +1,964 @@
+A finished game follows the settings of its ignis.game.json: full screen, a window of fixed size, no game tier.
+
+Only for a stand-alone program (--ignis-app). The browser and a game installed in it are as before.
+- "window": {"mode": "fullscreen"}: the launcher passed --start-fullscreen, but Chromium looks at it only for the
+  windows of a browser. The window of the game now goes to full screen before it is shown (macOS: the system's own full
+  screen, whose animation belongs to it), on the screen where it last stood. F11 leaves it; the next start is full again.
+- There is one full screen, not two on top of each other: when the page leaves full screen, the window does too, also
+  when the player or the start asked for it. In a browser the window would stay in full screen.
+  On macOS the page is told when the player leaves by Control+Command+F: Chromium told it with the next resize only.
+- "width", "height": the size of the first start, in the middle of the screen and never larger than it. Before, the
+  switch won at every start over the size that the player had given the window. It also set the size of every window that
+  the page opens.
+- "resizable": false: new switch --ignis-fixed-window (list of 0005). No border to pull, no maximize; full screen stays
+  possible. The size of the settings then counts at every start.
+  On macOS Chromium allows such a window no full screen, and AppKit leaves it at the size of the screen afterwards.
+- "graphics": "standard": `ignis build` writes "ignis_graphics": "standard" into the web manifest of the signed package.
+  The browser reads that manifest from the checked copy before the first page of the game commits, and until then gives
+  no page the game tier. Without the tier neither the names (0001) nor the mark on the isolation key exist, which is all
+  that the GPU process goes by; a command line cannot give it back. What depends on "is a game" and not on graphics
+  uses IsGameOrigin() as before.
+Tests: game_tier_unittest.cc, iwa_permissions_policy_cache_unittest.cc, start_filter_unittest.cc,
+standalone_window_browsertest.cc.
+
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 83c77cba4d946440b6ac638df1cd11862fefcbee..c7d67830bd424977f07aa6e1e3f21d5351c344f0 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -216,6 +216,7 @@ if (!is_android) {
+     deps = [
+       "//chrome/browser:buildflags",
+       "//chrome/browser:defaults",
++      "//chrome/browser/profiles:profile",
+       "//chrome/browser/sessions",
+       "//chrome/browser/ui:browser_init_state",
+       "//chrome/browser/ui/browser_window",
+@@ -224,6 +225,8 @@ if (!is_android) {
+       "//chrome/browser/ui/window_sizer",
+       "//chrome/common:constants",
+       "//chrome/common:non_code_constants",
++      "//components/ignis/lockdown:browser_start",
++      "//ui/display",
+     ]
+   }
+ 
+diff --git a/chrome/browser/ui/browser_window_state.cc b/chrome/browser/ui/browser_window_state.cc
+index f7eec9ad25924bac0c7d0888f163218be4022efb..bf4d64cadcec3ebb9b6951da584056365a8ff909 100644
+--- a/chrome/browser/ui/browser_window_state.cc
++++ b/chrome/browser/ui/browser_window_state.cc
+@@ -13,6 +13,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "chrome/browser/buildflags.h"
+ #include "chrome/browser/defaults.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_service_base.h"
+ #include "chrome/browser/sessions/session_service_lookup.h"
+ #include "chrome/browser/ui/browser_init_state.h"
+@@ -22,10 +23,13 @@
+ #include "chrome/browser/ui/window_sizer/window_sizer.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/sessions/core/session_id.h"
+ #include "ui/base/mojom/window_show_state.mojom.h"
++#include "ui/display/display.h"
++#include "ui/display/screen.h"
+ 
+ namespace chrome {
+ namespace {
+@@ -43,6 +47,38 @@ bool ParseCommaSeparatedIntegers(const std::string& str,
+          base::StringToInt(view.substr(comma + 1), ret_num2);
+ }
+ 
++// Ignis: the size on the command line of a stand-alone game is the one that its
++// maker wrote for the first start. After that the window stands as the player
++// left it, unless the player cannot change its size: then the maker's counts
++// every time. Windows that the page opens have the size that the page asks for.
++void PlaceGameWindow(const base::CommandLine& command_line,
++                     BrowserWindowInterface* browser,
++                     gfx::Rect* bounds,
++                     ui::mojom::WindowShowState* show_state) {
++  if (browser->GetType() != BrowserWindowInterface::Type::TYPE_APP) {
++    return;
++  }
++  const bool was_here =
++      GetWindowPlacementDictionaryReadOnly(
++          GetWindowName(browser), browser->GetProfile()->GetPrefs()) != nullptr;
++  if (was_here &&
++      BrowserInitState::From(browser)->create_params().can_resize) {
++    return;
++  }
++  const gfx::Rect screen =
++      display::Screen::Get()->GetDisplayMatching(*bounds).work_area();
++  internal::UpdateWindowBoundsAndShowStateFromCommandLine(command_line, bounds,
++                                                          show_state);
++  // The maker does not know the player's screen: never larger than that.
++  if (was_here) {
++    bounds->AdjustToFit(screen);
++  } else {
++    gfx::Rect middle = screen;
++    middle.ClampToCenteredSize(bounds->size());
++    *bounds = middle;
++  }
++}
++
+ }  // namespace
+ 
+ std::string GetWindowName(const BrowserWindowInterface* browser) {
+@@ -165,6 +201,11 @@ void GetSavedWindowBoundsAndShowState(BrowserWindowInterface* browser,
+   const base::CommandLine& parsed_command_line =
+       *base::CommandLine::ForCurrentProcess();
+ 
++  if (ignis::IsStandaloneApp()) {
++    PlaceGameWindow(parsed_command_line, browser, bounds, show_state);
++    return;
++  }
++
+   internal::UpdateWindowBoundsAndShowStateFromCommandLine(parsed_command_line,
+                                                           bounds, show_state);
+ }
+diff --git a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
+index 1675ed7fb8c266505eb30571e0d604a43b3247f8..732dd297ccf76136c49a41d48d1b3e56eacf73b1 100644
+--- a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
++++ b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/ui/exclusive_access/fullscreen_within_tab_helper.h"
+ #include "components/history/core/browser/history_service.h"
+ #include "components/history/core/browser/history_types.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "content/public/browser/fullscreen_types.h"
+ #include "content/public/browser/navigation_details.h"
+ #include "content/public/browser/navigation_entry.h"
+@@ -310,7 +311,10 @@ void FullscreenController::ExitFullscreenModeForTab(WebContents* web_contents) {
+     return;
+   }
+ 
+-  if (IsFullscreenCausedByTab()) {
++  // Ignis: a stand-alone game is full screen or it is not. When its page leaves
++  // full screen, the window does too, whoever asked for it first: the player,
++  // the start of the game or the page.
++  if (IsFullscreenCausedByTab() || ignis::IsStandaloneApp()) {
+     // Tab Fullscreen -> Normal.
+     ExitFullscreenModeInternal();
+     return;
+@@ -563,6 +567,15 @@ void FullscreenController::NotifyTabExclusiveAccessLost() {
+     SetTabWithExclusiveAccess(nullptr);
+     requesting_origin_ = url::Origin();
+     bool will_cause_resize = IsFullscreenCausedByTab();
++#if BUILDFLAG(IS_MAC)
++    // Ignis: the player has left full screen by the system's own way
++    // (Control+Command+F). The window has its size already: no resize follows
++    // that would tell the page.
++    if (ignis::IsStandaloneApp() &&
++        !exclusive_access_manager()->context()->IsFullscreen()) {
++      will_cause_resize = false;
++    }
++#endif
+     state_prior_to_tab_fullscreen_ = STATE_INVALID;
+     tab_fullscreen_ = false;
+     web_contents->ExitFullscreen(will_cause_resize);
+diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
+index 52a7f427957d7d30f29a3834a22b8a9f12d98ae5..4fdc496c24fd85afb1ed995195eb5c7c893b020a 100644
+--- a/chrome/browser/ui/ignis/BUILD.gn
++++ b/chrome/browser/ui/ignis/BUILD.gn
+@@ -289,7 +289,16 @@ source_set("browser_tests") {
+     "//ui/base/clipboard",
+     "//ui/base/clipboard:clipboard_test_support",
+     "//ui/base/idle",
++    "//ui/display",
++    "//ui/gfx/geometry",
+     "//ui/views",
+     "//ui/views:test_support",
+   ]
++  if (is_mac) {
++    sources += [
++      "system_fullscreen_mac.h",
++      "system_fullscreen_mac.mm",
++    ]
++    frameworks = [ "Cocoa.framework" ]
++  }
+ }
+diff --git a/chrome/browser/ui/ignis/standalone_launch.cc b/chrome/browser/ui/ignis/standalone_launch.cc
+index ec4f214a66923c1ca6486c7cf694aee2df3c87a0..44e67cbab0ee478c661c082d87c29b20f82bf7d4 100644
+--- a/chrome/browser/ui/ignis/standalone_launch.cc
++++ b/chrome/browser/ui/ignis/standalone_launch.cc
+@@ -76,6 +76,7 @@
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/dom_storage_context.h"
++#include "content/public/browser/ignis_game_tier.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/storage_usage_info.h"
+@@ -661,6 +662,9 @@ bool MaybeLaunchStandaloneApp(Profile* profile) {
+   if (!IsStandaloneApp()) {
+     return false;
+   }
++  // Until the browser has read in the package whether the game has the game
++  // tier. The window's page waits for that.
++  content::ignis::SetGameTierWithheld(true);
+   // Valid since the start filter; an id that is not one ends the process here.
+   auto* const launcher = new StandaloneLauncher(
+       profile,
+diff --git a/chrome/browser/ui/ignis/standalone_window_browsertest.cc b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
+index 089b02becd515ed4335b608bc0bf7214eac93901..4fa84ff07797eae80ca77a9f27af7b18d87915f5 100644
+--- a/chrome/browser/ui/ignis/standalone_window_browsertest.cc
++++ b/chrome/browser/ui/ignis/standalone_window_browsertest.cc
+@@ -8,6 +8,8 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <utility>
++#include <vector>
+ 
+ #include "base/command_line.h"
+ #include "base/location.h"
+@@ -24,6 +26,7 @@
+ #include "chrome/browser/ui/accelerator_table.h"
+ #include "chrome/browser/ui/browser_active_state_manager/browser_active_state_manager.h"
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/exclusive_access/exclusive_access_context.h"
+ #include "chrome/browser/ui/ignis/awake_screen.h"
+@@ -35,14 +38,19 @@
+ #include "chrome/browser/ui/web_applications/test/isolated_web_app_test_utils.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
+ #include "chrome/browser/web_applications/isolated_web_apps/test/isolated_web_app_builder.h"
++#include "chrome/common/chrome_switches.h"
++#include "chrome/test/base/ui_test_utils.h"
+ #include "components/ignis/lockdown/app_switches.h"
+ #include "components/ignis/lockdown/browser_start.h"
++#include "components/webapps/common/web_app_id.h"
+ #include "components/webapps/isolated_web_apps/key_distribution/ignis/trust_list.h"
+ #include "content/public/browser/context_menu_params.h"
+ #include "content/public/browser/device_service.h"
+ #include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_delegate.h"
++#include "content/public/common/content_switches.h"
+ #include "content/public/test/browser_test.h"
+ #include "content/public/test/browser_test_utils.h"
+ #include "device/gamepad/gamepad_service.h"
+@@ -56,8 +64,12 @@
+ #include "ui/base/idle/idle_time_provider.h"
+ #include "ui/base/models/menu_model.h"
+ #include "ui/base/test/idle_test_utils.h"
++#include "ui/display/display.h"
++#include "ui/display/screen.h"
+ #include "ui/events/event_constants.h"
+ #include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include <dwmapi.h>
+@@ -65,6 +77,11 @@
+ #include "ui/views/win/hwnd_util.h"
+ #endif
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/ignis/system_fullscreen_mac.h"
++#include "ui/base/test/scoped_fake_nswindow_fullscreen.h"
++#endif
++
+ namespace ignis {
+ 
+ namespace {
+@@ -89,7 +106,10 @@ class IgnisStandaloneWindowBrowserTest
+  protected:
+   // Installs a game and opens its window, as a stand-alone program or as a game
+   // of the browser. The page counts the keys that reach it and takes none.
+-  content::RenderFrameHost* OpenGame(bool standalone) {
++  // `switches` are what the launcher adds for the settings of the game.
++  content::RenderFrameHost* OpenGame(
++      bool standalone,
++      const std::vector<std::pair<std::string, std::string>>& switches = {}) {
+     // Of what `ignis build` puts into a package, these tests need these.
+     game_ =
+         web_app::IsolatedWebAppBuilder(
+@@ -116,8 +136,25 @@ class IgnisStandaloneWindowBrowserTest
+       base::CommandLine* const line = command_line_->GetProcessCommandLine();
+       line->AppendSwitchPath(kIgnisAppSwitch, game_->path());
+       line->AppendSwitchASCII(kIgnisAppIdSwitch, info->web_bundle_id().id());
++      for (const auto& [name, value] : switches) {
++        line->AppendSwitchASCII(name, value);
++      }
+     }
+-    return OpenApp(info->app_id());
++    app_id_ = info->app_id();
++    return OpenApp(app_id_);
++  }
++
++  // The next start of the same game.
++  content::RenderFrameHost* OpenGameAgain(BrowserWindowInterface* window) {
++    ui_test_utils::BrowserDestroyedObserver gone(window);
++    window->GetWindow()->Close();
++    gone.Wait();
++    return OpenApp(app_id_);
++  }
++
++  static void WaitForFullscreen(BrowserWindowInterface* window, bool on) {
++    EXPECT_TRUE(base::test::RunUntil(
++        [&] { return window->GetWindow()->IsFullscreen() == on; }));
+   }
+ 
+   static BrowserView* ViewOf(BrowserWindowInterface* window) {
+@@ -132,7 +169,12 @@ class IgnisStandaloneWindowBrowserTest
+ 
+   const BrowserStart clean_;
+   std::unique_ptr<web_app::ScopedBundledIsolatedWebApp> game_;
++  webapps::AppId app_id_;
+   std::optional<base::test::ScopedCommandLine> command_line_;
++#if BUILDFLAG(IS_MAC)
++  // The system's own needs an unlocked screen, and one test at a time.
++  ui::test::ScopedFakeNSWindowFullscreen fake_fullscreen_;
++#endif
+ };
+ 
+ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, NoMenuButtonNoAddress) {
+@@ -196,6 +238,9 @@ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, NoFullScreenNotice) {
+   EXPECT_FALSE(context->IsExclusiveAccessBubbleDisplayed());
+ }
+ 
++#if !BUILDFLAG(IS_MAC)
++// The faked full screen of macOS ends by itself before the notice comes. What
++// decides about the notice is the same code on every system.
+ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
+                        AnInstalledGameKeepsTheNotice) {
+   content::RenderFrameHost* const frame = OpenGame(/*standalone=*/false);
+@@ -205,6 +250,7 @@ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
+                   ->GetExclusiveAccessContext()
+                   ->IsExclusiveAccessBubbleDisplayed());
+ }
++#endif
+ 
+ #if BUILDFLAG(IS_WIN)
+ // Windows draws no light or dark stand-in for a stand-alone game before its
+@@ -260,6 +306,141 @@ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
+   }
+ }
+ 
++// "window": {"mode": "fullscreen"}
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, StartsInFullScreen) {
++  content::RenderFrameHost* const frame =
++      OpenGame(/*standalone=*/true, {{switches::kStartFullscreen, ""},
++                                     {switches::kWindowSize, "900,600"}});
++  BrowserWindowInterface* const window = GetBrowserFromFrame(frame);
++  WaitForFullscreen(window, true);
++  // The player leaves it, and the window has the size of the settings.
++  chrome::ToggleFullscreenMode(window, /*user_initiated=*/true);
++  WaitForFullscreen(window, false);
++  EXPECT_EQ(window->GetWindow()->GetBounds().size(), gfx::Size(900, 600));
++  // The next start is in full screen again.
++  WaitForFullscreen(GetBrowserFromFrame(OpenGameAgain(window)), true);
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       WithoutTheSettingItStartsInAWindow) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/true);
++  EXPECT_FALSE(GetBrowserFromFrame(frame)->GetWindow()->IsFullscreen());
++}
++
++// A game that asks for full screen itself is not full screen twice: when its
++// page leaves, the window does.
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, OneFullScreen) {
++  content::RenderFrameHost* const frame =
++      OpenGame(/*standalone=*/true, {{switches::kStartFullscreen, ""}});
++  BrowserWindowInterface* const window = GetBrowserFromFrame(frame);
++  WaitForFullscreen(window, true);
++  ASSERT_TRUE(content::ExecJs(
++      frame, "document.documentElement.requestFullscreen()"));
++  EXPECT_TRUE(window->GetWindow()->IsFullscreen());
++  ASSERT_TRUE(content::ExecJs(frame, "document.exitFullscreen()"));
++  WaitForFullscreen(window, false);
++  EXPECT_EQ(true, content::EvalJs(frame, "!document.fullscreenElement"));
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       AnInstalledGameKeepsThePlayersFullScreen) {
++  content::RenderFrameHost* const frame = OpenGame(/*standalone=*/false);
++  // A page of the browser gets full screen only with it.
++  frame->GetView()->SetHasFocusForTesting(true);
++  BrowserWindowInterface* const window = GetBrowserFromFrame(frame);
++  chrome::ToggleFullscreenMode(window, /*user_initiated=*/true);
++  WaitForFullscreen(window, true);
++  ASSERT_TRUE(content::ExecJs(
++      frame, "document.documentElement.requestFullscreen()"));
++  ASSERT_TRUE(content::ExecJs(frame, "document.exitFullscreen()"));
++  EXPECT_TRUE(window->GetWindow()->IsFullscreen());
++}
++
++// "window": {"width": 900, "height": 600}
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       TheSizeIsTheOneOfTheFirstStart) {
++  content::RenderFrameHost* frame =
++      OpenGame(/*standalone=*/true, {{switches::kWindowSize, "900,600"}});
++  BrowserWindowInterface* window = GetBrowserFromFrame(frame);
++  EXPECT_EQ(window->GetWindow()->GetBounds().size(), gfx::Size(900, 600));
++  // Then the player's counts.
++  const gfx::Rect players(window->GetWindow()->GetBounds().origin(),
++                          gfx::Size(700, 550));
++  window->GetWindow()->SetBounds(players);
++  EXPECT_TRUE(base::test::RunUntil(
++      [&] { return window->GetWindow()->GetBounds() == players; }));
++  window = GetBrowserFromFrame(OpenGameAgain(window));
++  EXPECT_EQ(window->GetWindow()->GetBounds(), players);
++}
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       NeverLargerThanTheScreen) {
++  content::RenderFrameHost* const frame =
++      OpenGame(/*standalone=*/true, {{switches::kWindowSize, "9000,6000"}});
++  const gfx::Rect bounds =
++      GetBrowserFromFrame(frame)->GetWindow()->GetBounds();
++  EXPECT_TRUE(display::Screen::Get()
++                  ->GetDisplayMatching(bounds)
++                  .work_area()
++                  .Contains(bounds))
++      << bounds.ToString();
++}
++
++// "window": {"resizable": false}
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest, AFixedWindow) {
++  content::RenderFrameHost* const frame =
++      OpenGame(/*standalone=*/true, {{kIgnisFixedWindowSwitch, ""},
++                                     {switches::kWindowSize, "900,600"}});
++  BrowserWindowInterface* window = GetBrowserFromFrame(frame);
++  BrowserView* const view = ViewOf(window);
++  EXPECT_FALSE(view->CanResize());
++  EXPECT_FALSE(view->CanMaximize());
++#if BUILDFLAG(IS_WIN)
++  const LONG style = ::GetWindowLong(views::HWNDForWidget(view->GetWidget()),
++                                     GWL_STYLE);
++  EXPECT_FALSE(style & (WS_THICKFRAME | WS_MAXIMIZEBOX));
++#endif
++  EXPECT_EQ(window->GetWindow()->GetBounds().size(), gfx::Size(900, 600));
++  // Full screen stays possible, and there is a way back.
++  EXPECT_TRUE(chrome::IsCommandEnabled(window, IDC_FULLSCREEN));
++  chrome::ToggleFullscreenMode(window, /*user_initiated=*/true);
++  WaitForFullscreen(window, true);
++  chrome::ToggleFullscreenMode(window, /*user_initiated=*/true);
++  WaitForFullscreen(window, false);
++  EXPECT_EQ(window->GetWindow()->GetBounds().size(), gfx::Size(900, 600));
++  window = GetBrowserFromFrame(OpenGameAgain(window));
++  EXPECT_EQ(window->GetWindow()->GetBounds().size(), gfx::Size(900, 600));
++}
++
++#if BUILDFLAG(IS_MAC)
++// "Enter Full Screen" of the menu (Control+Command+F) asks the window itself,
++// past the browser's commands.
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       TheSystemsFullScreenOfAFixedWindow) {
++  BrowserWindowInterface* const window = GetBrowserFromFrame(OpenGame(
++      /*standalone=*/true, {{kIgnisFixedWindowSwitch, ""},
++                            {switches::kWindowSize, "900,600"}}));
++  const gfx::NativeWindow native = window->GetWindow()->GetNativeWindow();
++  const gfx::Rect before = window->GetWindow()->GetBounds();
++  EXPECT_TRUE(CanSystemFullscreenForTesting(native));
++  chrome::ToggleFullscreenMode(window, /*user_initiated=*/true);
++  WaitForFullscreen(window, true);
++  EXPECT_TRUE(CanSystemFullscreenForTesting(native));
++  chrome::ToggleFullscreenMode(window, /*user_initiated=*/true);
++  WaitForFullscreen(window, false);
++  EXPECT_EQ(window->GetWindow()->GetBounds(), before);
++  EXPECT_TRUE(CanSystemFullscreenForTesting(native));
++}
++#endif
++
++IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
++                       WithoutTheSettingItCanBeResized) {
++  BrowserView* const view =
++      ViewOf(GetBrowserFromFrame(OpenGame(/*standalone=*/true)));
++  EXPECT_TRUE(view->CanResize());
++  EXPECT_TRUE(view->CanMaximize());
++}
++
+ // Nobody has touched the mouse or the keyboard for hours.
+ class NoInput : public ui::IdleTimeProvider {
+  public:
+@@ -382,8 +563,11 @@ IN_PROC_BROWSER_TEST_F(IgnisStandaloneWindowBrowserTest,
+   EXPECT_TRUE(view->web_app_frame_toolbar_for_testing()
+                   ->get_right_container_for_testing()
+                   ->web_app_menu_button());
++#if !BUILDFLAG(IS_MAC)
++  // On macOS the menu bar has the keys.
+   EXPECT_TRUE(Registered(view, ui::VKEY_R, ui::EF_CONTROL_DOWN));
+   EXPECT_TRUE(Registered(view, ui::VKEY_F5, ui::EF_NONE));
++#endif
+   EXPECT_TRUE(chrome::IsCommandEnabled(window, IDC_RELOAD));
+   EXPECT_TRUE(chrome::IsCommandEnabled(window, IDC_ZOOM_PLUS));
+   EXPECT_GT(view->browser_widget()->GetSystemMenuModel()->GetItemCount(), 0u);
+diff --git a/chrome/browser/ui/ignis/system_fullscreen_mac.h b/chrome/browser/ui/ignis/system_fullscreen_mac.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5dd92f5b9ffee88041275834a896150dbe43ee0
+--- /dev/null
++++ b/chrome/browser/ui/ignis/system_fullscreen_mac.h
+@@ -0,0 +1,17 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_IGNIS_SYSTEM_FULLSCREEN_MAC_H_
++#define CHROME_BROWSER_UI_IGNIS_SYSTEM_FULLSCREEN_MAC_H_
++
++#include "ui/gfx/native_ui_types.h"
++
++namespace ignis {
++
++// Whether macOS offers "Enter Full Screen" (Control+Command+F) for `window`.
++bool CanSystemFullscreenForTesting(gfx::NativeWindow window);
++
++}  // namespace ignis
++
++#endif  // CHROME_BROWSER_UI_IGNIS_SYSTEM_FULLSCREEN_MAC_H_
+diff --git a/chrome/browser/ui/ignis/system_fullscreen_mac.mm b/chrome/browser/ui/ignis/system_fullscreen_mac.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d77cbd529048c2fa4bdf80e63d8d1d5ebbc89e2
+--- /dev/null
++++ b/chrome/browser/ui/ignis/system_fullscreen_mac.mm
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Ignis Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/ignis/system_fullscreen_mac.h"
++
++#import <Cocoa/Cocoa.h>
++
++namespace ignis {
++
++bool CanSystemFullscreenForTesting(gfx::NativeWindow window) {
++  NSMenuItem* const item =
++      [[NSMenuItem alloc] initWithTitle:@""
++                                 action:@selector(toggleFullScreen:)
++                          keyEquivalent:@""];
++  return [window.GetNativeNSWindow() validateUserInterfaceItem:item];
++}
++
++}  // namespace ignis
+diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
+index 862babf62f04a1da8caabfc0dce0d5583e3800a4..eafbc9904f1d854ed21763ae737cb2020c56a075 100644
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -2017,6 +2017,7 @@ if (is_mac) {
+       "//chrome/browser/ui/web_applications",
+       "//chrome/common:constants",
+       "//components/bookmarks/common",
++      "//components/ignis/lockdown:browser_start",
+       "//components/input",
+       "//components/lens:features",
+       "//components/omnibox/browser",
+diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.h b/chrome/browser/ui/views/frame/browser_native_widget_mac.h
+index 7c85a2167497313f036717fc0203c60ab8a5c724..35c44b56a8534508af1625b6b228114611a00bcc 100644
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.h
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.h
+@@ -55,6 +55,7 @@ class BrowserNativeWidgetMac : public views::NativeWidgetMac,
+   void GetWindowFrameTitlebarHeight(bool* override_titlebar_height,
+                                     float* titlebar_height) override;
+   void OnFocusWindowToolbar() override;
++  void OnSizeConstraintsChanged() override;
+   void OnWindowFullscreenTransitionStart() override;
+   void OnWindowFullscreenTransitionComplete() override;
+   void OnWindowWillStartLiveResize() override;
+diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+index 261d99025282d4150b4a158a76e4f343ffa8df45..c1808e33aa47f1f3b8d28dacf965c0669548661e 100644
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -51,6 +51,7 @@
+ #include "chrome/common/pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/bookmarks/common/bookmark_pref_names.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "components/lens/lens_features.h"
+ #include "components/omnibox/browser/omnibox_prefs.h"
+@@ -75,12 +76,20 @@
+ #include "ui/base/ui_base_features.h"
+ #include "ui/compositor/compositor.h"
+ #include "ui/gfx/color_utils.h"
++#import "ui/gfx/mac/nswindow_frame_controls.h"
+ #include "ui/native_theme/native_theme.h"
+ #import "ui/views/cocoa/native_widget_mac_ns_window_host.h"
+ #include "ui/views/interaction/element_tracker_views.h"
+ 
+ namespace {
+ 
++// Ignis: the window of a stand-alone game whose player cannot change its size
++// ("resizable": false). It can be full screen all the same.
++bool IsFixedGameWindow(const views::Widget* widget) {
++  return ignis::IsStandaloneApp() && widget && widget->widget_delegate() &&
++         !widget->widget_delegate()->CanResize();
++}
++
+ AppShimHost* GetHostForBrowser(BrowserView* browser_view) {
+   auto* const shim_manager = apps::AppShimManager::Get();
+   if (!browser_view || !shim_manager) {
+@@ -354,7 +363,24 @@ void BrowserNativeWidgetMac::OnFocusWindowToolbar() {
+   }
+ }
+ 
++void BrowserNativeWidgetMac::OnSizeConstraintsChanged() {
++  NativeWidgetMac::OnSizeConstraintsChanged();
++  // Chromium allows no full screen for a window that cannot be resized.
++  if (IsFixedGameWindow(GetWidget())) {
++    gfx::SetNSWindowCanFullscreen(GetNativeWindow().GetNativeNSWindow(), true);
++  }
++}
++
+ void BrowserNativeWidgetMac::OnWindowFullscreenTransitionStart() {
++  // AppKit gives a window that fills the screen the size from before back only
++  // when it can be resized. After full screen OnSizeConstraintsChanged() takes
++  // this away again.
++  if (IsFixedGameWindow(GetWidget())) {
++    NSWindow* const window = GetNativeWindow().GetNativeNSWindow();
++    if (!(window.styleMask & NSWindowStyleMaskResizable)) {
++      window.styleMask |= NSWindowStyleMaskResizable;
++    }
++  }
+   if (browser_view_) {
+     browser_view_->FullscreenStateChanging();
+   }
+diff --git a/chrome/browser/ui/web_applications/web_app_launch_process.cc b/chrome/browser/ui/web_applications/web_app_launch_process.cc
+index ededa34e90dcd7da146cf7bc5e850405876fbd57..86b31b8575dc6819d1a555e1ef049d9dffa4830f 100644
+--- a/chrome/browser/ui/web_applications/web_app_launch_process.cc
++++ b/chrome/browser/ui/web_applications/web_app_launch_process.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/web_applications/web_app_launch_process.h"
+ 
++#include "base/command_line.h"
+ #include "base/debug/crash_logging.h"
+ #include "base/files/file_path.h"
+ #include "base/memory/values_equivalent.h"
+@@ -12,6 +13,7 @@
+ #include "build/build_config.h"
+ #include "chrome/browser/apps/app_service/launch_utils.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_collection.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+@@ -30,11 +32,13 @@
+ #include "chrome/browser/web_applications/web_app.h"
+ #include "chrome/browser/web_applications/web_app_registrar.h"
+ #include "chrome/browser/web_applications/web_app_tab_helper.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/services/app_service/public/cpp/app_launch_params.h"
+ #include "components/services/app_service/public/cpp/app_launch_util.h"
+ #include "components/services/app_service/public/cpp/intent.h"
+ #include "components/services/app_service/public/cpp/intent_util.h"
+ #include "components/webapps/browser/launch_queue/launch_queue.h"
++#include "content/public/common/content_switches.h"
+ #include "extensions/common/constants.h"
+ #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
+ #include "ui/base/page_transition_types.h"
+@@ -248,6 +252,14 @@ content::WebContents* WebAppLaunchProcess::Run() {
+   } else {
+     browser = CreateBrowserForLaunch();
+     is_new_browser = true;
++    // Ignis: a stand-alone game that starts in full screen. Chromium looks at
++    // this switch only for the windows of a browser. Before the window is
++    // shown, so that it does not jump.
++    if (ignis::IsStandaloneApp() &&
++        base::CommandLine::ForCurrentProcess()->HasSwitch(
++            switches::kStartFullscreen)) {
++      chrome::ToggleFullscreenMode(browser, /*user_initiated=*/false);
++    }
+   }
+   base::WeakPtr<BrowserWindowInterface> browser_weak = browser->GetWeakPtr();
+   browser->GetWindow()->Show();
+diff --git a/chrome/browser/ui/web_applications/web_app_launch_utils.cc b/chrome/browser/ui/web_applications/web_app_launch_utils.cc
+index 4f6f7998aecb0ea549d8a29312dc4c35bcae2130..9a96e40e4981d943d13525b09b8037ee5f1bbd81 100644
+--- a/chrome/browser/ui/web_applications/web_app_launch_utils.cc
++++ b/chrome/browser/ui/web_applications/web_app_launch_utils.cc
+@@ -78,6 +78,8 @@
+ #include "chrome/browser/web_applications/web_app_tab_helper.h"
+ #include "chrome/browser/web_applications/web_app_ui_manager.h"
+ #include "chrome/browser/web_applications/web_app_utils.h"
++#include "components/ignis/lockdown/app_switches.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/services/app_service/public/cpp/app_launch_params.h"
+ #include "components/services/app_service/public/cpp/app_launch_util.h"
+ #include "components/site_engagement/content/site_engagement_service.h"
+@@ -775,6 +777,14 @@ BrowserWindowCreateParams CreateParamsForApp(const webapps::AppId& app_id,
+   params.initial_show_state = IsRunningInForcedAppMode()
+                                   ? ui::mojom::WindowShowState::kFullscreen
+                                   : ui::mojom::WindowShowState::kDefault;
++  // Ignis: the window of a stand-alone game that says it cannot be resized: no
++  // border to pull and no maximize. Full screen stays possible.
++  if (!is_popup && ignis::IsStandaloneApp() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          ignis::kIgnisFixedWindowSwitch)) {
++    params.can_resize = false;
++    params.can_maximize = false;
++  }
+   return params;
+ }
+ 
+diff --git a/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.cc b/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.cc
+index db2d4e51eb84623b62db7c964017aaab7c5c3a44..c1e8a0956926a90b63498ffe547b1025640aeb13 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.cc
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/web_applications/web_app_provider.h"
+ #include "chrome/browser/web_applications/web_app_provider_factory.h"
+ #include "chrome/browser/web_applications/web_app_registrar.h"
++#include "components/ignis/lockdown/browser_start.h"
+ #include "components/web_package/signed_web_bundles/signed_web_bundle_id.h"
+ #include "components/webapps/common/web_app_id.h"
+ #include "components/webapps/isolated_web_apps/key_distribution/iwa_entitlements.h"
+@@ -30,6 +31,7 @@
+ #include "components/webapps/isolated_web_apps/types/iwa_origin.h"
+ #include "components/webapps/isolated_web_apps/types/iwa_version.h"
+ #include "components/webapps/isolated_web_apps/url_loading/url_loader_factory.h"
++#include "content/public/browser/ignis_game_tier.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "services/network/public/cpp/permissions_policy/permissions_policy_features_generated.h"
+@@ -183,6 +185,19 @@ std::optional<IwaPermissionsPolicyCache::CacheEntry> ParseManifest(
+   return permissions_policy;
+ }
+ 
++// Ignis: `ignis build` writes this into the manifest of a game whose
++// ignis.game.json says "graphics": "standard". A game without it has the game
++// tier; a value that this version does not know has not.
++bool IsMadeWithoutGameTier(const std::string& manifest_content) {
++  const std::optional<base::DictValue> manifest =
++      base::JSONReader::ReadDict(manifest_content, 0);
++  if (!manifest) {
++    return true;
++  }
++  const base::Value* const graphics = manifest->Find("ignis_graphics");
++  return graphics && !(graphics->is_string() && graphics->GetString() == "game");
++}
++
+ using IwaRuntimeAllowlistData =
+     IwaRuntimeDataProvider::UserInstallAllowlistItemData;
+ 
+@@ -464,6 +479,12 @@ void IwaPermissionsPolicyCache::SetPolicy(
+ bool IwaPermissionsPolicyCache::ParseManifestAndSetPolicy(
+     const IwaOrigin& iwa_origin,
+     const std::string& manifest_content) {
++  // Ignis: this text is out of the installed package, every byte checked
++  // against its signature, and the page of the game waits for it.
++  if (ignis::IsStandaloneApp()) {
++    content::ignis::SetGameTierWithheld(
++        IsMadeWithoutGameTier(manifest_content));
++  }
+   std::vector<ManifestWarning> manifest_warnings;
+   std::optional<CacheEntry> policy =
+       ParseManifest(manifest_content, manifest_warnings);
+diff --git a/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.h b/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.h
+index 9a7230dd7b777d5660e8ce83033e91cd900a01f9..59095d1e3cc9e07990cfe6f5e70580f967ad93a5 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.h
++++ b/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.h
+@@ -167,6 +167,8 @@ class IwaPermissionsPolicyCache : public KeyedService,
+       ParseManifestAndSetPolicy_InvalidPolicyFormat_ItemNotString);
+   FRIEND_TEST_ALL_PREFIXES(IwaPermissionsPolicyCacheTest,
+                            ParseManifestAndSetPolicy_UnknownFeature);
++  FRIEND_TEST_ALL_PREFIXES(IwaPermissionsPolicyCacheTest,
++                           IgnisGameTierIsWhatTheManifestSays);
+   FRIEND_TEST_ALL_PREFIXES(IsolatedWebAppThrottleTest,
+                            WebAppProviderInitialized);
+ 
+diff --git a/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache_unittest.cc b/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache_unittest.cc
+index a5d4f4272755bc6ad53e5e6ec8c12db467eccd13..9aaab49d670d3af24056b7c46a0b29cd3ea53991 100644
+--- a/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache_unittest.cc
++++ b/chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache_unittest.cc
+@@ -4,12 +4,16 @@
+ 
+ #include "chrome/browser/web_applications/isolated_web_apps/iwa_permissions_policy_cache.h"
+ 
++#include "base/files/file_path.h"
+ #include "base/test/gmock_expected_support.h"
++#include "base/test/scoped_command_line.h"
+ #include "base/values.h"
+ #include "chrome/browser/web_applications/test/web_app_install_test_utils.h"
+ #include "chrome/browser/web_applications/test/web_app_test.h"
+ #include "chrome/test/base/testing_profile.h"
++#include "components/ignis/lockdown/app_switches.h"
+ #include "components/webapps/isolated_web_apps/types/iwa_origin.h"
++#include "content/public/browser/ignis_game_tier.h"
+ #include "content/public/common/content_features.h"
+ #include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -243,4 +247,31 @@ TEST_F(IwaPermissionsPolicyCacheTest,
+       u"feature: 'unknown-feature'.");
+ }
+ 
++// Ignis: "graphics" of ignis.game.json, as `ignis build` writes it into the
++// signed manifest.
++TEST_F(IwaPermissionsPolicyCacheTest, IgnisGameTierIsWhatTheManifestSays) {
++  const IwaOrigin kOrigin =
++      IwaOrigin::Create(
++          GURL("isolated-app://"
++               "aerugqztij5biqquuk3mfwpsaibuegaqcitgfchwuosuofdjabzqaaic"))
++          .value();
++  const auto has_tier = [&](const std::string& manifest) {
++    EXPECT_TRUE(cache()->ParseManifestAndSetPolicy(kOrigin, manifest));
++    return content::ignis::HasGameTier(kOrigin.origin());
++  };
++  const std::string kStandard = R"({"ignis_graphics": "standard"})";
++  // A game that is installed in the browser is as before.
++  EXPECT_TRUE(has_tier(kStandard));
++
++  base::test::ScopedCommandLine line;
++  line.GetProcessCommandLine()->AppendSwitchPath(
++      ignis::kIgnisAppSwitch, base::FilePath(FILE_PATH_LITERAL("game.swbn")));
++  EXPECT_FALSE(has_tier(kStandard));
++  EXPECT_TRUE(has_tier(R"({"ignis_graphics": "game"})"));
++  EXPECT_FALSE(has_tier(R"({"ignis_graphics": "Game"})"));
++  EXPECT_FALSE(has_tier(R"({"ignis_graphics": true})"));
++  // Made before the setting had an effect. Also leaves the state as it was.
++  EXPECT_TRUE(has_tier("{}"));
++}
++
+ }  // namespace web_app
+diff --git a/components/ignis/lockdown/app_switches.h b/components/ignis/lockdown/app_switches.h
+index 149a4213110138e05bcc2abf6dad31876e62cbed..84c729c6149ecfa686ca7cfb0563929cfe9a3481 100644
+--- a/components/ignis/lockdown/app_switches.h
++++ b/components/ignis/lockdown/app_switches.h
+@@ -30,6 +30,7 @@ struct NameRule {
+ 
+ inline constexpr char kIgnisAppSwitch[] = "ignis-app";
+ inline constexpr char kIgnisAppIdSwitch[] = "ignis-app-id";
++inline constexpr char kIgnisFixedWindowSwitch[] = "ignis-fixed-window";
+ // Added by the browser to every child process of a stand-alone game.
+ inline constexpr char kIgnisSealedSwitch[] = "ignis-sealed";
+ 
+@@ -39,6 +40,7 @@ inline constexpr NameRule kAppSwitches[] = {
+     {"ignis-app-id", ValueKind::kBundleId},
+     {"window-size", ValueKind::kSize},
+     {"start-fullscreen", ValueKind::kNone},
++    {"ignis-fixed-window", ValueKind::kNone},
+     {"do-not-de-elevate", ValueKind::kNone},
+ };
+ 
+diff --git a/components/ignis/lockdown/start_filter_unittest.cc b/components/ignis/lockdown/start_filter_unittest.cc
+index 73cba66ab4e63d75903e43f189ee365278b34419..eb631dc25307b338350f0e65a48937ba530a0a1f 100644
+--- a/components/ignis/lockdown/start_filter_unittest.cc
++++ b/components/ignis/lockdown/start_filter_unittest.cc
+@@ -50,7 +50,8 @@ TEST(IgnisStartFilterTest, OpenStartIsNotTouched) {
+ 
+ TEST(IgnisStartFilterTest, KeepsWhatTheLauncherSends) {
+   const Args extra = {L"--window-size=1280,720", L"--start-fullscreen",
+-                      L"--do-not-de-elevate", L"/prefetch:4"};
++                      L"--ignis-fixed-window", L"--do-not-de-elevate",
++                      L"/prefetch:4"};
+   const auto start = FilterApp(extra);
+   EXPECT_EQ(StartKind::kApp, start.kind);
+   EXPECT_EQ(0u, start.dropped);
+@@ -93,6 +94,10 @@ TEST(IgnisStartFilterTest, DropsEverythingElse) {
+                         L"--window-size=1,2,3",
+                         L"--window-size",
+                         L"--start-fullscreen=1",
++                        L"--ignis-fixed-window=0",
++                        // Not for a finished game: it would give the game
++                        // tier to one whose package says "standard".
++                        L"--ignis-game-origins=isolated-app://x",
+                         L"",
+                         L"--",
+                         L"--="};
+diff --git a/content/browser/ignis/game_tier.cc b/content/browser/ignis/game_tier.cc
+index 153a7cdb4f1784e3f5e916959c670bc285ce493a..bf60f66efa2df36f29894ef57b6f19daf068daf6 100644
+--- a/content/browser/ignis/game_tier.cc
++++ b/content/browser/ignis/game_tier.cc
+@@ -44,6 +44,10 @@ const std::vector<url::Origin>& ListedOrigins() {
+   return *listed;
+ }
+ 
++// UI thread, where all who ask are: navigations, and the browser's side of the
++// GPU process.
++bool g_withheld = false;
++
+ }  // namespace
+ 
+ bool IsGameOrigin(const url::Origin& origin) {
+@@ -61,8 +65,16 @@ bool IsGameOrigin(const url::Origin& origin) {
+   return false;
+ }
+ 
++bool HasGameTier(const url::Origin& origin) {
++  return !g_withheld && IsGameOrigin(origin);
++}
++
++void SetGameTierWithheld(bool withheld) {
++  g_withheld = withheld;
++}
++
+ std::string TagIsolationKey(std::string key, const url::Origin& origin) {
+-  if (key.empty() || !IsGameOrigin(origin)) {
++  if (key.empty() || !HasGameTier(origin)) {
+     return key;
+   }
+   return base::StrCat({gpu::kIgnisGameTierKeyPrefix, key});
+diff --git a/content/browser/ignis/game_tier_unittest.cc b/content/browser/ignis/game_tier_unittest.cc
+index 7e121299a2b85a836bbd88a08e4db97c85988f62..f74c779f339f53ed91617b124eed9228e9dea32f 100644
+--- a/content/browser/ignis/game_tier_unittest.cc
++++ b/content/browser/ignis/game_tier_unittest.cc
+@@ -27,6 +27,22 @@ TEST(IgnisGameTierTest, OnlyGamesGetTheKey) {
+                                         "isolated-app", "game", 0)));
+ }
+ 
++// The GPU process gives the tier to nothing but the key.
++TEST(IgnisGameTierTest, AWithheldTierGivesNoKey) {
++  url::ScopedSchemeRegistryForTests schemes;
++  url::AddStandardScheme("isolated-app", url::SCHEME_WITH_HOST);
++  const auto game =
++      url::Origin::CreateFromNormalizedTuple("isolated-app", "game", 0);
++  EXPECT_TRUE(HasGameTier(game));
++  SetGameTierWithheld(true);
++  EXPECT_FALSE(HasGameTier(game));
++  EXPECT_EQ("key", TagIsolationKey("key", game));
++  // It is a game all the same, for what else depends on that.
++  EXPECT_TRUE(IsGameOrigin(game));
++  SetGameTierWithheld(false);
++  EXPECT_TRUE(HasGameTier(game));
++}
++
+ // Without a game there is no folder for its shaders.
+ TEST(IgnisGameTierTest, UsualStorageHoldsNoGames) {
+   BrowserTaskEnvironment task_environment;
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+index 4945358abb3c29e88dae9dff332b5d9772a571ad..7866d594c168e5a69b7ad85167ce23ba0e226b54 100644
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -10459,7 +10459,7 @@ void NavigationRequest::ReadyToCommitNavigation(bool is_error) {
+ 
+   // Ignis: show the experimental WebGPU names to game tier pages. This only
+   // makes them visible; the GPU process grants them by the isolation key.
+-  if (origin_to_commit && ignis::IsGameOrigin(*origin_to_commit)) {
++  if (origin_to_commit && ignis::HasGameTier(*origin_to_commit)) {
+     GetMutableRuntimeFeatureStateContext()
+         .SetWebGPUExperimentalFeaturesEnabled(true);
+     GetMutableRuntimeFeatureStateContext()
+diff --git a/content/public/browser/ignis_game_tier.h b/content/public/browser/ignis_game_tier.h
+index 62f610a8e673d40fd8c39b8b2424a545b5d26a30..1902662f28cbb58871df68f267936cdcffccb48a 100644
+--- a/content/public/browser/ignis_game_tier.h
++++ b/content/public/browser/ignis_game_tier.h
+@@ -11,10 +11,19 @@ class Origin;
+ 
+ namespace content::ignis {
+ 
+-// The single policy for the game tier: signed isolated apps, and origins listed
+-// on the command line.
++// Whether `origin` is a game: signed isolated apps, and origins listed on the
++// command line.
+ CONTENT_EXPORT bool IsGameOrigin(const url::Origin& origin);
+ 
++// The single policy for the game tier: every game has it, unless it is withheld
++// in this process.
++CONTENT_EXPORT bool HasGameTier(const url::Origin& origin);
++
++// For a stand-alone game, whose signed package says whether it is made for the
++// game tier. Counts for all origins of the process, and wins over the command
++// line. A page that already runs keeps what it has.
++CONTENT_EXPORT void SetGameTierWithheld(bool withheld);
++
+ }  // namespace content::ignis
+ 
+ #endif  // CONTENT_PUBLIC_BROWSER_IGNIS_GAME_TIER_H_

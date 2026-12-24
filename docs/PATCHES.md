@@ -28,7 +28,7 @@ interface from it. Games get more: a game that is installed or built into a prog
 | 0023 game saves | A stand-alone game ends only when its saves are on the disk |
 | 0024 fast start | A packaged game is checked without a hidden page; driver, shaders and NVIDIA's answer are prepared while the program starts; games have a shader cache of their own (256 MB) |
 | 0025 busy computer | Windows: helper threads of a game keep normal priority, so that it closes at once also when every core is busy |
-| 0026 install (Windows) | Install, update, repair and removal without administrator rights. The update server only chooses the signed package, not how it is run; an older installer is not started |
+| 0026 install (Windows) | Install, update, repair and removal without administrator rights. The update server only chooses the signed package, not how it is run; an older installer is not started. Three files of Microsoft's C++ runtime lie beside AMD's library, which does not load without them. When an administrator has installed for everybody and another person removes it, the entry of the uninstaller in that administrator's own part of the registry stays; it does nothing |
 | 0027 install (macOS) | One script signs updater, browser and disk image; updates refuse older versions; a removal script |
 | 0028 saves stay | No part of the browser deletes the saves of a game by itself: not a full disk, not a damaged file, not a file that another program holds |
 | 0029 fast math | A game may ask for faster, less exact shader arithmetic: `createShaderModule({ code, strictMath: false })`. Off by default, because some shaders then draw something wrong |
@@ -45,6 +45,9 @@ interface from it. Games get more: a game that is installed or built into a prog
 | 0040 the name of the game | The window of a stand-alone game bears the name from `ignis.game.json`, whatever its page calls itself. On Windows the taskbar shows that name and the icon of the game, one button for each game, and a pin starts the game. When the runtime inside a finished game is started by itself, it starts the game and never opens a browser; if it cannot, it says so and ends with exit code 173 |
 | 0041 ask when needed | macOS. A new program asked its player twice about notifications on the very first start, as every Chromium does. Now macOS asks when a page or game first shows a notification |
 | 0042 screen stays on | The screen stays on while somebody plays a stand-alone game, also with a gamepad and without touching mouse or keyboard. It may go dark again when nothing was pressed or moved for 15 minutes, when another program is in front, and while the computer is locked. The browser and a game installed in it behave as before |
+| 0043 shops | A finished game can ask the shop it came from, Steam or the Epic Games Store, through one built-in module, `ignis:shop`: the player's language, a ticket for your own server, achievements, a room for friends. The shop's library runs in a process of its own and never in the browser, and a website does not know the module. Built and tested with libraries that we wrote in the place of the shops' own, not yet with the real shops: [STORES.md](STORES.md) |
+| 0044 game settings | Three settings of `ignis.game.json` for a finished game: start in full screen, a window of fixed size, and graphics as a website has them. The browser reads the last one in the signed package, so no start switch gives a game more. A game finds its window as the player left it. When its page leaves full screen, the window does too |
+| 0045 leave nothing behind | A finished game writes nothing into the player's registry and nothing into the preferences of an installed Ignis, and takes the entry of its sandbox away when it ends. What stays is listed in [PACKAGING.md](PACKAGING.md#what-stays-on-the-players-computer) |
 
 ## Dawn
 
@@ -58,6 +61,7 @@ interface from it. Games get more: a game that is installed or built into a prog
 | 0015, 0018 | Repairs found by fuzzing; instances with a scale of zero |
 | 0016 | Resource tables in compute shaders on Metal |
 | 0017, 0019, 0021 | Dawn's part of 0018 and 0024 above; MetalFX compiles its first scaler beside the game instead of in front of it |
+| 0022 | When the library of the graphics card's maker cannot be loaded, the page and the console say which one and why |
 
 BoringSSL 0001 turns bits with one instruction in SHA-512, so that the efficiency cores of a Mac check a package faster.
 

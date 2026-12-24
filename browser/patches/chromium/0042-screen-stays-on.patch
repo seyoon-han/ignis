@@ -17,7 +17,7 @@ counted, so a drifting stick, a pedal resting at its end or a thing lying on a b
 game reads are looked at. GamepadService has a list of callbacks for that; it is empty in the browser.
 What a page asks for itself (navigator.wakeLock, a video) works as in every browser and is not cut short.
 The browser and a game installed in it are as before.
-Tests: awake_screen_unittest.cc, standalone_window_browsertest.cc, tests/screen-awake.
+Tests: awake_screen_unittest.cc, standalone_window_browsertest.cc.
 
 diff --git a/chrome/browser/ui/ignis/BUILD.gn b/chrome/browser/ui/ignis/BUILD.gn
 index 3b9cbf93ae855542d27260ba2b0c8c84daad0523..52a7f427957d7d30f29a3834a22b8a9f12d98ae5 100644

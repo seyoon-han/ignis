@@ -5,7 +5,8 @@
     {"name": "ignis-app-id", "value": "bundle-id", "required": true, "from": "launcher", "why": "web bundle id of the publisher key; names the profile folder before the package can be read; the browser refuses a package with another id"},
     {"name": "window-size", "value": "size", "from": "launcher", "why": "first window size"},
     {"name": "start-fullscreen", "value": "none", "from": "launcher", "why": "first window state"},
-    {"name": "do-not-de-elevate", "value": "none", "from": "runtime", "why": "added by the runtime itself when it restarts without administrator rights; without it that restart could loop"}
+    {"name": "ignis-fixed-window", "value": "none", "from": "launcher", "why": "no border to pull and no maximize; full screen stays possible (browser patch 0044)"},
+    {"name": "do-not-de-elevate", "value": "none", "from": "launcher", "why": "only for a start as administrator: the game keeps these rights; otherwise the runtime restarts itself without them, and adds this so that the restart cannot loop"}
   ],
   "forced": ["no-experiments", "disable-extensions", "disable-component-update", "disable-background-networking", "disable-default-apps", "disable-sync", "no-first-run", "no-default-browser-check", "enable-aggressive-domstorage-flushing"],
   "child_marker": "ignis-sealed",

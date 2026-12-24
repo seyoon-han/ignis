@@ -650,14 +650,15 @@ index 976abd34984c41a1c6136cc65783bddbb7bcccb9..153a7cdb4f1784e3f5e916959c670bc2
 +
  }  // namespace content::ignis
 diff --git a/content/browser/ignis/game_tier.h b/content/browser/ignis/game_tier.h
-index 9bff71528f9d0515635a710808c9c185c9fd4d26..ec14226eb89112fe2daa5f4e04dbf72fb639a89b 100644
+index ebc365235f997b6e3d0a27e518be02034ec11542..959ffa17aacc240705c9665e0ed9d0bf94e484f9 100644
 --- a/content/browser/ignis/game_tier.h
 +++ b/content/browser/ignis/game_tier.h
-@@ -4,11 +4,16 @@
- #define CONTENT_BROWSER_IGNIS_GAME_TIER_H_
+@@ -5,12 +5,17 @@
  
  #include <string>
+ 
 +#include "content/common/content_export.h"
+ #include "content/public/browser/ignis_game_tier.h"
  
  namespace url {
  class Origin;
@@ -670,7 +671,7 @@ index 9bff71528f9d0515635a710808c9c185c9fd4d26..ec14226eb89112fe2daa5f4e04dbf72f
  namespace content::ignis {
  
  // Comma separated list of origins that get the game tier (development).
-@@ -22,6 +27,10 @@ bool IsGameOrigin(const url::Origin& origin);
+@@ -20,6 +25,10 @@ inline constexpr char kGameOriginsSwitch[] = "ignis-game-origins";
  // (opaque origins, frames already gone) stay empty.
  std::string TagIsolationKey(std::string key, const url::Origin& origin);
  

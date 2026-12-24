@@ -3144,7 +3144,7 @@ index 0000000000000000000000000000000000000000..3fcc8883fe0f06c23c75e7ec52de2292
 +}  // namespace
 +}  // namespace content::ignis
 diff --git a/content/public/browser/BUILD.gn b/content/public/browser/BUILD.gn
-index 08510753e671aefae3e57b11b25ef7de999a68c5..98a350b610f48caa981d16ad03e0842226317148 100644
+index 32653a1be361ee360f33eda8cbd6f256a287bd08..6e6709c5a13b4197be8135000797cf74cd540204 100644
 --- a/content/public/browser/BUILD.gn
 +++ b/content/public/browser/BUILD.gn
 @@ -222,6 +222,7 @@ source_set("browser_sources") {

@@ -1,11 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! The program the player starts. It checks the build, starts the runtime and waits for it, so that
-//! Steam sees the game as running for as long as it runs.
+//! Steam sees the game as running for as long as it runs. For a game with a shop it runs a second time beside the first
+//! one, as the process that holds the shop's library.
 
-use ignis_launcher::{Identity, Inherited, Layout, Plan, Refused, dialog, prepare, rights, system};
+use ignis_launcher::{Identity, Inherited, Layout, Refused, dialog, hold_shop, prepare, run, shop, system};
 use ignis_record::record::Platform;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
 
 const PLATFORM: Platform = if cfg!(windows) { Platform::Windows } else { Platform::Macos };
 
@@ -20,11 +20,20 @@ const START_REFUSED: i32 = 171;
 /// (`kNoNetworkSandboxExitCode` in patch 0005). It never goes on without the sandbox.
 const NO_NETWORK_SANDBOX: i32 = 172;
 
-fn main() -> ExitCode {
-    match plan().and_then(start) {
+fn main() {
+    system::libraries_from_windows_only();
+    // SAFETY: nothing here started a thread.
+    if let Some(link) = unsafe { shop::child::take() } {
+        let ended = parts().and_then(|(me, at, env, inherited)| hold_shop(link, &me, PLATFORM, &at, &env, &inherited));
+        system::end(ended.unwrap_or(78));
+    }
+    let plan = parts().and_then(|(me, at, env, inherited)| prepare(&me, PLATFORM, &at, &env, &inherited));
+    // SAFETY: nothing here started a thread.
+    let ended = plan.and_then(|p| unsafe { run(p) });
+    let code = match ended {
         Ok(START_REFUSED) => {
             tell("Please install it again, in a folder with a plain name.", "the runtime refused its start");
-            ExitCode::from(START_REFUSED as u8)
+            START_REFUSED
         }
         Ok(NO_NETWORK_SANDBOX) => {
             tell(
@@ -32,25 +41,29 @@ fn main() -> ExitCode {
                  or start it once as an administrator.",
                 "the network process has no sandbox",
             );
-            ExitCode::from(NO_NETWORK_SANDBOX as u8)
+            NO_NETWORK_SANDBOX
         }
-        // Windows exit codes have 32 bits, `ExitCode` has 8. 0 or not 0 is what Steam looks at.
-        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Ok(code) => code,
         Err(Refused(why)) => {
-            tell("Its files are damaged or were changed. Please repair it or install it again.", &why);
-            ExitCode::from(78)
+            let how = parts().map_or(shop::REINSTALL, |(_, at, ..)| shop::repair(&at.shop, PLATFORM));
+            tell(&format!("Its files are damaged or were changed. {how}"), &why);
+            78
         }
-    }
+    };
+    system::end(code)
 }
 
-fn plan() -> Result<Plan, Refused> {
-    let me: Identity = serde_json::from_str(include_str!("../identity.json"))?;
+fn parts() -> Result<(Identity, Layout, system::Env, Inherited), Refused> {
+    let me = serde_json::from_str(include_str!("../identity.json"))?;
     let launcher = program()?;
     let at =
         Layout::of(PLATFORM, &launcher).ok_or(Refused("the launcher is in an unexpected place".into()))?;
-    let inherited =
-        Inherited { args: std::env::args_os().skip(1).collect(), env: std::env::vars_os().collect() };
-    prepare(&me, PLATFORM, &at, &system::detect()?, &inherited)
+    let inherited = Inherited {
+        args: std::env::args_os().skip(1).collect(),
+        env: std::env::vars_os().collect(),
+        elevated: system::is_elevated(),
+    };
+    Ok((me, at, system::detect()?, inherited))
 }
 
 /// macOS gives the path as it was typed, which can be a link somewhere else. Windows gives the real
@@ -58,25 +71,6 @@ fn plan() -> Result<Plan, Refused> {
 fn program() -> std::io::Result<PathBuf> {
     let p = std::env::current_exe()?;
     if cfg!(windows) { Ok(p) } else { p.canonicalize() }
-}
-
-fn start(plan: Plan) -> Result<i32, Refused> {
-    if plan.dropped_args > 0 {
-        eprintln!("ignored {} command line argument(s)", plan.dropped_args);
-    }
-    // Without them the runtime ends with NO_NETWORK_SANDBOX, so a failure here needs no message.
-    if let Some(Err(e)) = plan.program.parent().map(rights::allow_sandboxes) {
-        eprintln!("the rights of the runtime folder stay as they are: {e}");
-    }
-    let status = Command::new(&plan.program)
-        .args(&plan.args)
-        .env_clear()
-        .envs(plan.env)
-        .current_dir(&plan.cwd)
-        .stdin(Stdio::null())
-        .status()
-        .map_err(|e| Refused(format!("the runtime does not start: {e}")))?;
-    Ok(status.code().unwrap_or(1))
 }
 
 fn tell(player: &str, why: &str) {

@@ -166,26 +166,30 @@ index 8e5e654c6331e30f3283352f0996bb67fbe1e901..4fdb12531f3f629260439d4c6c52d661
        views::StyledLabel* label = AddChildView(CreateLabelWithContextAndStyle(
            views::style::CONTEXT_LABEL, views::style::STYLE_SECONDARY));
 diff --git a/chrome/installer/mini_installer/chrome.release b/chrome/installer/mini_installer/chrome.release
-index 33e8546206ba676150dd5d8c7bf57d3b5e2f36e1..9bbcbbf14898feade515855b0327af715c3ce5ad 100644
+index 33e8546206ba676150dd5d8c7bf57d3b5e2f36e1..f688eb3d1187bdc34a84cc5db357c8d232c3f1ba 100644
 --- a/chrome/installer/mini_installer/chrome.release
 +++ b/chrome/installer/mini_installer/chrome.release
-@@ -37,6 +37,14 @@ resources.pak: %(VersionDir)s\
+@@ -37,6 +37,18 @@ resources.pak: %(VersionDir)s\
  vk_swiftshader.dll: %(VersionDir)s\
  vk_swiftshader_icd.json: %(VersionDir)s\
  vulkan-1.dll: %(VersionDir)s\
 +#
 +# Ignis. A file that a build does not have is left out. The trust list of games
 +# is read from beside chrome.exe; the libraries of the upscalers from beside
-+# chrome.dll.
++# chrome.dll. The last three are Microsoft's C++ runtime for AMD's library: not
++# every PC has them, and FSR did not load without them.
 +ignis-iwa-trust: %(ChromeDir)s\
 +nvngx_dlss.dll: %(VersionDir)s\
 +nvngx_dlssd.dll: %(VersionDir)s\
 +amd_fidelityfx_upscaler_dx12.dll: %(VersionDir)s\
++msvcp140.dll: %(VersionDir)s\
++vcruntime140.dll: %(VersionDir)s\
++vcruntime140_1.dll: %(VersionDir)s\
  v8_context_snapshot.bin: %(VersionDir)s\
  #
  # Sub directories living in the version dir
 diff --git a/chrome/installer/setup/install_worker.cc b/chrome/installer/setup/install_worker.cc
-index a8e1e6e39477dc789fde5dcd16b4c405f702c56a..876b96f04a2cfd3eb90b6c0c1088966e4aa1fafb 100644
+index a8e1e6e39477dc789fde5dcd16b4c405f702c56a..7b4c4fc649878cfcbb609af66f0a9813b45265c3 100644
 --- a/chrome/installer/setup/install_worker.cc
 +++ b/chrome/installer/setup/install_worker.cc
 @@ -40,6 +40,10 @@
@@ -222,7 +226,7 @@ index a8e1e6e39477dc789fde5dcd16b4c405f702c56a..876b96f04a2cfd3eb90b6c0c1088966e
  }
  
  // A callback invoked by |work_item| that adds firewall rules for Chrome. Rules
-@@ -312,6 +332,46 @@ void AddChromeWorkItems(const InstallParams& install_params,
+@@ -312,6 +332,47 @@ void AddChromeWorkItems(const InstallParams& install_params,
    // so this cannot be done any earlier.
    AddWofCompressionWorkItems(target_version_dir, install_list);
  
@@ -246,7 +250,8 @@ index a8e1e6e39477dc789fde5dcd16b4c405f702c56a..876b96f04a2cfd3eb90b6c0c1088966e
 +          [](const base::FilePath& version_dir, const CallbackWorkItem&) {
 +            for (const wchar_t* name :
 +                 {L"nvngx_dlss.dll", L"nvngx_dlssd.dll",
-+                  L"amd_fidelityfx_upscaler_dx12.dll"}) {
++                  L"amd_fidelityfx_upscaler_dx12.dll", L"msvcp140.dll",
++                  L"vcruntime140.dll", L"vcruntime140_1.dll"}) {
 +              const base::FilePath library = version_dir.Append(name);
 +              if (base::PathExists(library) &&
 +                  !base::win::GrantAccessToPath(
@@ -297,7 +302,7 @@ index 244352ec90a309d2d4561b1c100a24bc45f431c3..2fde42aaf97dd64d757fdf7d6670d34e
    return prefs.GetBool(initial_preferences::kAllowDowngrade,
                         &allow_downgrade) &&
 diff --git a/chrome/installer/setup/uninstall.cc b/chrome/installer/setup/uninstall.cc
-index 33f0784b719be51479c925c5b8d7debf8b7b4cdd..6aa8a6f0225bb3b50dfb19ae9945b668386e15e7 100644
+index 33f0784b719be51479c925c5b8d7debf8b7b4cdd..92d3e0b6fcc0f2c7645d0ef46a4b6bc1724fc72f 100644
 --- a/chrome/installer/setup/uninstall.cc
 +++ b/chrome/installer/setup/uninstall.cc
 @@ -37,7 +37,10 @@
@@ -409,7 +414,21 @@ index 33f0784b719be51479c925c5b8d7debf8b7b4cdd..6aa8a6f0225bb3b50dfb19ae9945b668
  #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
    UninstallOsUpdateHandler(setup_exe.DirName(), installer_state);
  #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
-@@ -1135,6 +1215,12 @@ InstallStatus UninstallProduct(const ModifyParams& modify_params,
+@@ -1086,7 +1166,13 @@ InstallStatus UninstallProduct(const ModifyParams& modify_params,
+   // Delete shared registry keys as well (these require admin rights) if
+   // remove_all option is specified.
+   if (remove_all) {
++#if BUILDFLAG(IGNIS_BRANDING)
++    // Setup writes this key whenever it has the right to: also when an
++    // administrator installs for one account only.
++    if (installer_state.system_install() || ::IsUserAnAdmin()) {
++#else
+     if (installer_state.system_install()) {
++#endif
+       // Delete media player registry key that exists only in HKLM.
+       std::wstring reg_path(installer::kMediaPlayerRegPath);
+       reg_path.push_back(base::FilePath::kSeparators[0]);
+@@ -1135,6 +1221,12 @@ InstallStatus UninstallProduct(const ModifyParams& modify_params,
      base::DeleteFile(backup_state_file);
    }
  

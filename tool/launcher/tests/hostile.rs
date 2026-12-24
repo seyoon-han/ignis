@@ -22,6 +22,10 @@ struct Build {
 
 const GAME: &str = "com.studio.game";
 
+fn layout(dir: &Path) -> Layout {
+    Layout { game: dir.join("game"), runtime: dir.join("runtime"), shop: dir.join("shop") }
+}
+
 /// Not a real bundle: the launcher looks only at the size and the first bytes.
 fn package(dir: &Path, version: u8) -> Seal {
     let data = [[version; 300], [b'x'; 300]].concat();
@@ -32,7 +36,7 @@ fn package(dir: &Path, version: u8) -> Seal {
 fn build(change: impl FnOnce(&mut Record)) -> Build {
     let dir = TempDir::new().unwrap();
     let key = SigningKey::from_bytes(&[7; 32]);
-    let at = Layout { game: dir.path().join("game"), runtime: dir.path().join("runtime") };
+    let at = layout(dir.path());
     fs::create_dir(&at.game).unwrap();
     fs::create_dir(&at.runtime).unwrap();
     fs::write(at.runtime.join("browser"), b"program").unwrap();
@@ -50,6 +54,7 @@ fn build(change: impl FnOnce(&mut Record)) -> Build {
         package: package(dir.path(), 1),
         program: "browser".into(),
         runtime: FileList::scan(&at.runtime).unwrap(),
+        shop: None,
     };
     change(&mut r);
     fs::write(at.game.join("app.ignis"), r.seal(&key).unwrap()).unwrap();
@@ -68,6 +73,7 @@ impl Build {
         let inherited = Inherited {
             args: args.iter().map(OsString::from).collect(),
             env: env.iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            elevated: false,
         };
         prepare(me, Platform::Windows, &self.at, &system, &inherited).map_err(|e| e.0)
     }
@@ -87,7 +93,9 @@ fn a_good_build_starts_with_exactly_these_switches() {
     assert_eq!((p.program, p.cwd), (b.at.runtime.join("browser"), b.at.runtime.clone()));
     assert_eq!((p.dropped_args, p.dropped_env), (0, 0));
     let full = build(|r| r.game.window.mode = WindowMode::Fullscreen).start(&[], &[]).unwrap();
-    assert_eq!(full.args[2..], ["--start-fullscreen"]);
+    assert_eq!(full.args[2..], ["--window-size=1280,720", "--start-fullscreen"]);
+    let fixed = build(|r| r.game.window.resizable = false).start(&[], &[]).unwrap();
+    assert_eq!(fixed.args[2..], ["--window-size=1280,720", "--ignis-fixed-window"]);
 }
 
 /// The runtime ends with code 171 if a switch or a value is not on its list.
@@ -111,15 +119,110 @@ fn every_switch_is_on_the_list_of_the_runtime() {
                 }
         })
     };
-    for change in [|_: &mut Record| {}, |r: &mut Record| r.game.window.mode = WindowMode::Fullscreen] {
+    let everything = |r: &mut Record| {
+        r.game.window.mode = WindowMode::Fullscreen;
+        r.game.window.resizable = false;
+    };
+    for (change, count) in [((|_| {}) as fn(&mut Record), 3), (everything, 5)] {
         let args = build(change).start(&[], &[]).unwrap().args;
-        assert!(args.len() == 3 && args.iter().all(allowed), "{args:?}");
+        assert!(args.len() == count && args.iter().all(allowed), "{args:?}");
         for required in rules.iter().filter(|r| r["required"] == true) {
             let name = format!("--{}=", required["name"].as_str().unwrap());
             assert!(args.iter().any(|a| a.to_str().unwrap().starts_with(&name)), "{name} is missing");
         }
     }
+    // Without it Chromium gives up an administrator's rights by a second start of its own. That one has no launcher and no
+    // shop, and the shop sees the game end.
+    let b = build(everything);
+    let system = vec![("PATH".into(), "/bin".into())];
+    let raised = Inherited { args: vec![], env: vec![], elevated: true };
+    let args = prepare(&b.identity(), Platform::Windows, &b.at, &system, &raised).unwrap().args;
+    assert!(args.len() == 6 && args[5] == "--do-not-de-elevate" && args.iter().all(allowed), "{args:?}");
     assert!(!allowed(&"--user-data-dir=/tmp".into()) && !allowed(&"--ignis-app=game.swbn".into()));
+}
+
+/// Chromium's early log may lie beside the program: an ordinary file with exactly that name, directly in `runtime`. Nobody
+/// opens it, and every start takes it away, so it never grows.
+#[test]
+fn only_the_early_log_of_the_runtime_is_forgiven() {
+    let b = build(|_| {});
+    let at = |name: &str| b.at.runtime.join(name);
+    fs::write(at("debug.log"), vec![b'x'; 5 << 20]).unwrap();
+    // Whoever tried to open it now would fail.
+    #[cfg(unix)]
+    fs::set_permissions(at("debug.log"), std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
+    #[cfg(windows)]
+    {
+        let alone = std::os::windows::fs::OpenOptionsExt::share_mode(fs::File::options().read(true), 0).open(at("debug.log")).unwrap();
+        b.start(&[], &[]).unwrap();
+        drop(alone);
+    }
+    b.start(&[], &[]).unwrap();
+    assert!(!at("debug.log").exists());
+
+    // In a folder of the shop or of the administrator the player may not delete it. That is no reason to stop.
+    fs::write(at("debug.log"), b"x").unwrap();
+    #[cfg(unix)]
+    let may = |yes: bool| {
+        fs::set_permissions(&b.at.runtime, std::os::unix::fs::PermissionsExt::from_mode(if yes { 0o755 } else { 0o555 })).unwrap();
+    };
+    #[cfg(windows)]
+    let may = |yes: bool| {
+        for (what, right) in [(at("debug.log"), "D"), (b.at.runtime.clone(), "DC")] {
+            let mut c = std::process::Command::new("icacls");
+            let everybody = if yes { "*S-1-1-0".to_string() } else { format!("*S-1-1-0:({right})") };
+            let done = c.arg(what).args([if yes { "/remove:d" } else { "/deny" }, &everybody]).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+    };
+    may(false);
+    // An administrator who came in over ssh holds the right to restore files, and no list of rights binds that session.
+    // There the file is held open instead, so that nobody can delete it.
+    #[cfg(windows)]
+    let held = fs::remove_file(at("debug.log")).is_ok().then(|| {
+        fs::write(at("debug.log"), b"x").unwrap();
+        std::os::windows::fs::OpenOptionsExt::share_mode(fs::File::options().read(true), 1).open(at("debug.log")).unwrap()
+    });
+    assert!(fs::remove_file(at("debug.log")).is_err());
+    b.start(&[], &[]).unwrap();
+    assert!(at("debug.log").exists());
+    #[cfg(windows)]
+    drop(held);
+    may(true);
+    b.start(&[], &[]).unwrap();
+    assert!(!at("debug.log").exists());
+
+    let refused = |what: &str| {
+        let e = b.start(&[], &[]).unwrap_err();
+        assert!(e.contains("debug.log") || e.contains("Debug.log"), "{what}: {e}");
+    };
+    for name in ["Debug.log", "debug.log.dll", "xdebug.log", "locales/debug.log", "debug.log/version.dll", "debug.log/debug.log"] {
+        fs::create_dir_all(at(name).parent().unwrap()).unwrap();
+        fs::write(at(name), b"x").unwrap();
+        refused(name);
+        assert!(at(name).exists());
+        fs::remove_file(at(name)).unwrap();
+        let _ = fs::remove_dir(at("debug.log"));
+    }
+    // A link of any kind is no ordinary file, and what it leads to stays as it is.
+    let other = b.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("file"), b"mine").unwrap();
+    #[cfg(unix)]
+    for to in [other.clone(), other.join("file"), other.join("nowhere")] {
+        std::os::unix::fs::symlink(&to, at("debug.log")).unwrap();
+        refused("a link");
+        fs::remove_file(at("debug.log")).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at("debug.log")).arg(&other).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        refused("a junction");
+        fs::remove_dir(at("debug.log")).unwrap();
+    }
+    assert_eq!(fs::read(other.join("file")).unwrap(), b"mine");
+    b.start(&[], &[]).unwrap();
 }
 
 #[test]
@@ -160,7 +263,6 @@ fn no_inherited_switch_gets_through() {
         "",
         "-psn_0_12345",
         "+connect",
-        "109775241021923456",
         "evil --no-sandbox",
         "한글",
         "\u{202e}",
@@ -169,6 +271,17 @@ fn no_inherited_switch_gets_through() {
     let p = b.start(&hostile, &[]).unwrap();
     assert_eq!(p.args, clean);
     assert_eq!(p.dropped_args, hostile.len());
+}
+
+/// What a shop passes on is for the launcher (`tests/shop.rs`). The runtime gets none of it.
+#[test]
+fn no_argument_of_a_shop_reaches_the_runtime() {
+    let args = ["+connect_room", "109775241021923456", "+ignis_room", "AB", "-epiclocale=ko", "-AUTH_PASSWORD=x"];
+    for channel in [Channel::Steam, Channel::Direct] {
+        let p = build(|r| r.channel = channel).start(&args, &[]).unwrap();
+        assert_eq!((p.args.len(), p.dropped_args), (3, args.len()), "{:?}", p.args);
+        assert!(p.shop.is_none());
+    }
 }
 
 #[test]
@@ -230,8 +343,8 @@ fn values_from_the_record_stay_inside_their_switch() {
     let odd = dir.path().join(if cfg!(windows) { "a --no-sandbox b" } else { "a --no-sandbox \"b" });
     let b = build(|_| {});
     fs::rename(b.dir.path(), &odd).unwrap();
-    let at = Layout { game: odd.join("game"), runtime: odd.join("runtime") };
-    let none = Inherited { args: vec![], env: vec![] };
+    let at = layout(&odd);
+    let none = Inherited { args: vec![], env: vec![], elevated: false };
     let p = prepare(&b.identity(), Platform::Windows, &at, &vec![], &none).unwrap();
     assert_eq!(p.args.len(), 3);
     assert_eq!(p.args.iter().filter(|a| a.to_str().unwrap().contains("--no-sandbox")).count(), 1);

@@ -488,7 +488,7 @@ index 68e6a2625d0e43e6577c77eb7bbce7355255753f..2fee9cc0a4cbbb398edcbac58732f779
      FILE_PATH_LITERAL("Local State");
  inline constexpr base::FilePath::CharType kMediaCacheDirname[] =
 diff --git a/chrome/installer/setup/uninstall.cc b/chrome/installer/setup/uninstall.cc
-index 6aa8a6f0225bb3b50dfb19ae9945b668386e15e7..01095ab063cbbb8217f79f41191ec2e043dddb91 100644
+index 92d3e0b6fcc0f2c7645d0ef46a4b6bc1724fc72f..b4bbe8d6db5a4b3e8f3b5ab7b387e90c432f7e34 100644
 --- a/chrome/installer/setup/uninstall.cc
 +++ b/chrome/installer/setup/uninstall.cc
 @@ -250,25 +250,8 @@ void WakeIgnisUpdater() {
