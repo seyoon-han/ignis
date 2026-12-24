@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-**English** | [한국어](README.ko.md)
+**English** | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh.md) | [हिन्दी](README.hi.md) | [Español](README.es.md) | [Français](README.fr.md) | [Deutsch](README.de.md)
 
 Your coding agent can already write a whole game in JavaScript. Ignis turns that folder into a program for Windows and macOS, with a window, an icon and saves of its own.
 
@@ -31,6 +31,11 @@ We changed none of its files. `ignis build` made the program in the film. The au
 This project keeps growing, and we are looking for people who want to build it with us: [Join us](#join-us).
 
 ## Why the web
+
+<p><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/way-dark.svg">
+  <img src="docs/assets/way-light.svg" alt="A drawing. Your coding agent writes and plays your game folder. The command ignis build makes of it a web page, a Windows program and a macOS program: these work today. Steam and the Epic Games Store are in progress. Linux and Steam Deck are planned.">
+</picture></p>
 
 Coding agents already write whole games in three.js. The big engines were made for people who work by hand in an editor, and a small team whose agent writes the code does not need most of that. What such a team is missing is the last part: a way to turn the folder into something it can release. That is what Ignis is for. We make it for small and mid-sized studios and independent developers.
 
@@ -69,18 +74,18 @@ The server is off until you start it. Each agent has a token of its own and sees
 
 | The gap | What Ignis does | State |
 |---|---|---|
-| Anyone can change the files | Signs them into one package. Every part is checked before its first use, also while the game runs. The files can still be read. | Works today |
-| A tab in somebody's browser | Makes a program with its own window, icon and name, for Windows and macOS | Works today |
-| Saves go when the browser is cleaned | Gives each program its own data folder. Saves stay when a new version comes. In 96 cases of locked files, damaged files and full disks, the runtime deleted none. | Works today |
-| Every upload changes the game under the player | For players who have Ignis: installs the game in versions, checks the whole file first, and goes back to the version before if the new one is damaged. 53 checks on Windows and 47 on macOS, with real windows. | Works today |
-| No hardware ray tracing, no upscaler | Adds both to WebGPU: ray queries in your shaders, and DLSS or MetalFX behind one call | Works today, [tested on few cards](#graphics) |
-| A blank screen while shaders compile | The kit starts with simpler light and changes over once, when the rest is ready | Works today |
-| No way into a shop | Writes the folder and the scripts that a Steam upload needs | In progress: [never tried with a real account](#shops) |
-| No Steam login, overlay or achievements | Nothing yet | Planned |
-| Multiplayer on a WebSocket: one lost packet holds up the rest | Rooms for web games, encrypted, over UDP. Your game server decides what is true. | [Works in our builds](#multiplayer-and-the-security-module), private |
-| No anti-cheat | An optional security module: checks the game before and while it runs, and answers your game server | [Works in our builds on Windows](#multiplayer-and-the-security-module), private |
+| Anyone can change the files | Signs them into one package. Every part is checked before its first use, also while the game runs. The files can still be read. | ✅ Works today |
+| A tab in somebody's browser | Makes a program with its own window, icon and name, for Windows and macOS | ✅ Works today |
+| Saves go when the browser is cleaned | Gives each program its own data folder. Saves stay when a new version comes. In 96 cases of locked files, damaged files and full disks, the runtime deleted none. | ✅ Works today |
+| Every upload changes the game under the player | For players who have Ignis: installs the game in versions, checks the whole file first, and goes back to the version before if the new one is damaged. 53 checks on Windows and 47 on macOS, with real windows. | ✅ Works today |
+| No hardware ray tracing, no upscaler | Adds both to WebGPU: ray queries in your shaders, and DLSS or MetalFX behind one call | ✅ Works today, [tested on few cards](#graphics) |
+| A blank screen while shaders compile | The kit starts with simpler light and changes over once, when the rest is ready | ✅ Works today |
+| No way into a shop | Writes the folder and the scripts for an upload to Steam or Epic | 🚧 In progress: [never tried with a real account](#shops) |
+| No shop login, achievements or friends | One small set of calls in JavaScript for both shops: login, achievements, inviting friends into a room | 🚧 In progress: [tested with stand-ins, not in the preview](#shops) |
+| Multiplayer on a WebSocket: one lost packet holds up the rest | Rooms for web games, encrypted, over UDP. Your game server decides what is true. | 🔒 [Works in our builds](#multiplayer-and-the-security-module), private |
+| No anti-cheat | An optional security module: checks the game before and while it runs, and answers your game server | 🔒 [Works in our builds on Windows](#multiplayer-and-the-security-module), private |
 
-*Works today*: the code is here and passed our tests. Some of those tests still run only on our own machines. Programs, installed games, ray queries and upscalers need the runtime. *Works in our builds*: it runs and passed our tests there, but it is not in the preview and its code is not public; you can ask to try it. *In progress*: code exists, but it is not in the preview or not proven. *Planned*: no code yet.
+✅ *Works today*: the code is here and passed our tests. Some of those tests still run only on our own machines. Programs, installed games, ray queries and upscalers need the runtime. 🔒 *Works in our builds*: it runs and passed our tests there, but it is not in the preview and its code is not public; you can ask to try it. 🚧 *In progress*: code exists, but it is not in the preview or not proven.
 
 ## Why not Electron?
 
@@ -97,6 +102,11 @@ ignis build my-game
 This makes two things: a program that carries the runtime, and one small file for players who already have Ignis. Tested on x64 Windows (Windows Server, the graphics also on Windows 11) and on Apple silicon with macOS 27.
 
 One folder, two ways: the rally game at the top of this page is a [web page](https://rallybenchbymatthewabides.xyz) for everybody with a browser, and from the same files a Windows program with its own window, icon and place in the taskbar. [The steps](examples/rallybench/). While somebody plays such a program, the screen stays on, also when only a gamepad is used.
+
+<p><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seal-dark.svg">
+  <img src="docs/assets/seal-light.svg" alt="Four steps. You sign with a key that only you hold. At the start the launcher checks the runtime. While the game runs, each part is checked before its first use. If a part was changed, the runtime ends the game.">
+</picture></p>
 
 **What sealed means.** The game's files are signed with a key that only you hold. The launcher checks the runtime at the start. The runtime checks each part of the game before its first use and ends the game if a part was changed. There is no address bar, no developer tools and no extensions. On each system we tried 25 start options, environment values and policies that work on an ordinary app window; none has an effect on a sealed game. The game reaches only the servers you list (WebRTC is not limited by that list).
 
@@ -138,25 +148,32 @@ If your engine already gives you the native build you need, keep it. Ignis is fo
 | three.js, PlayCanvas | Vite |
 | Babylon.js | webpack |
 
-These twelve went through `ignis build` with no other step. For Unity's Gzip, Brotli, PWA and WebGPU kinds we first changed a few lines of a public export. As programs they start, draw, save, and keep the save in the next version: 142 checks on Windows, with the network shut, and 118 on macOS. As ordinary pages, 45 public demos of ten engines ran in the runtime on both systems. Not tested: Unreal Engine, Construct, and a real gamepad in these exports.
+These twelve went through `ignis build`. For Unity's Gzip, Brotli, PWA and WebGPU kinds we first changed a few lines of a public export; the others needed no other step. As programs they start, draw, save, and keep the save in the next version: 142 checks on Windows, with the network shut, and 118 on macOS. As ordinary pages, 45 public demos of ten engines ran in the runtime on both systems. Not tested: Unreal Engine, Construct, and a real gamepad in these exports.
 
 ## Shops
 
-`ignis build my-game --channel steam` writes the upload folder, `app_build.vdf` and the depot scripts, set so that a first run uploads nothing. We have not tried it with a real Steam account. If you have an app there and would try it with us, [tell us](CONTRIBUTING.md#game-developers). Steam login, the overlay and achievements come after that. For other shops you have an ordinary folder on Windows and an `.app` on macOS.
+`ignis build my-game --channel steam` writes the upload folder, `app_build.vdf` and the depot scripts, set so that a first run uploads nothing. We have not tried it with a real Steam account. If you have an app there and would try it with us, [tell us](CONTRIBUTING.md#game-developers). For other shops you have an ordinary folder on Windows and an `.app` on macOS.
+
+**Steam and Epic, in progress and not in this preview.** Your game asks one module for the shop: who is playing (a ticket that your server checks), achievements, the language, and inviting friends into a room. The same lines of code work in both shops, and on a website the module simply says that there is no shop. The shop's library runs in a small process of its own, so a crash there does not end the game. All of this passed our tests on Windows and macOS with stand-ins that we wrote for the shops' libraries. No real shop has seen it yet. The overlay is not drawn over the game.
 
 ## Multiplayer and the security module
 
 Both run today in our own builds of Ignis; neither is in the preview. Their code is not public, because details would help people who attack games. We give them to a few selected studios first. To try one, [fill in this form](../../issues/new?template=modules.yml).
 
+<p><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/play-dark.svg">
+  <img src="docs/assets/play-light.svg" alt="Players on Windows and macOS talk to your game server over encrypted UDP, a player in a browser over WebSocket. The server gets what each player pressed, decides what happens and tells everybody. The security module, an optional part, gives the server a signed answer about a player.">
+</picture></p>
+
 **Multiplayer.** Rooms for web games, on Windows and macOS. Pages send what the player pressed, and your game server decides what happens; a start project in TypeScript shows how. In Ignis the traffic is encrypted UDP; in other browsers the same game code plays over WebSocket. We tested the engine alone on an emulated network, with 200 moving objects and with 25 ms delay and 5 % lost packets on each half of the way: 99 of 100 positions were at most 119 ms old. With 200 test clients in one room, all were back about 9 s after a restart of the server. Still to come: logins in finished games, which today can only join a server that is open to everybody, and real players on real internet lines.
 
-**Security module (anti-cheat).** It checks every file of the program before the start, watches the running game for changed code and foreign programs, and gives your game server a signed answer about a player who connects. On Windows it can also prove with the PC's security chip how the PC was started. Nothing of it keeps running when the game is closed. On the one Windows 11 PC we measured, with a test server on the same PC, a game starts 0.3 to 0.4 s later, the module takes under half a percent of one processor core, and in 100 normal starts no honest player was refused. On macOS it is not joined to the browser yet. No program on a player's computer can stop every cheater, and somebody with full control of their own PC can still get past this one: what counts has to be decided on the game's server.
+**Security module (anti-cheat).** It checks every file of the program before the start, watches the running game for changed code and foreign programs, and gives your game server a signed answer about a player who connects. On Windows it can also prove with the PC's security chip how the PC was started. Nothing of it keeps running when the game is closed. On the one Windows 11 PC we measured, with a test server on the same PC, a game starts 0.3 to 0.4 s later, the module takes under half a percent of one processor core, and in 100 normal starts no honest player was refused. But on 24 December a new test found a fault: in some situations an honest game is ended after about 30 seconds; the repair is in test. On macOS it is not joined to the browser yet. No program on a player's computer can stop every cheater, and somebody with full control of their own PC can still get past this one: what counts has to be decided on the game's server.
 
 [What both parts do, how we measured, and what is still missing](docs/MODULES.md).
 
 Apart from these two parts, everything here is open, and your game runs without them. We develop the security module with selected people.
 
-We plan to use the security-focused models of OpenAI and Anthropic in the security work. That is our plan; neither company takes part in the project. We are looking for people with experience in defence. If you are good at this, we would be glad to hear from you: [how to join](CONTRIBUTING.md#the-private-security-work).
+We plan to use the security-focused models of OpenAI and Anthropic in the security work. That is our plan; neither company takes part in the project. We are looking for people with experience in defending software. If you are good at this, we would be glad to hear from you: [how to join](CONTRIBUTING.md#the-private-security-work).
 
 ## Graphics
 
@@ -183,17 +200,17 @@ Hardware ray queries and the upscalers exist only in the runtime, and only for g
 
 | Technique | Where | State |
 |---|---|---|
-| Ray queries for your own WGSL shaders | Runtime, Windows and macOS | Works today |
-| DLSS super resolution and ray reconstruction (SDK 310.9.16) | Runtime, NVIDIA RTX on Windows | Works today |
-| MetalFX upscaler (from macOS 14.4) and denoiser (from macOS 26); tested on macOS 27 | Runtime, Apple silicon | Works today |
-| FSR 3.1.6 | Runtime, other cards on Windows | In progress: runs, but never tried on an AMD or Intel card, and needs the Visual C++ runtime on the PC |
-| Path traced light, in compute shaders or with the card's ray tracing hardware | WebGPU; hardware in the runtime | Works today |
-| Distance field light, for cards that cannot trace enough rays | WebGPU | Works today |
-| Raster with sun and lamp shadows and a grid of light probes | WebGPU | Works today |
-| Our own denoiser and temporal upscaler | WebGPU | Works today |
-| Cluster level of detail for scanned meshes, tried with two billion triangles counting every copy | WebGPU | Works today |
-| Skinned characters, blend shapes, clip blending, particles, glass, cut-outs | WebGPU | Works today |
-| Skin, eyes and strand hair | WebGPU | In progress, not in the preview |
+| Ray queries for your own WGSL shaders | Runtime, Windows and macOS | ✅ Works today |
+| DLSS super resolution and ray reconstruction (SDK 310.9.16) | Runtime, NVIDIA RTX on Windows | ✅ Works today |
+| MetalFX upscaler (from macOS 14.4) and denoiser (from macOS 26); tested on macOS 27 | Runtime, Apple silicon | ✅ Works today |
+| FSR 3.1.6 | Runtime, other cards on Windows | 🚧 In progress: runs, but never tried on an AMD or Intel card, and needs the Visual C++ runtime on the PC |
+| Path traced light, in compute shaders or with the card's ray tracing hardware | WebGPU; hardware in the runtime | ✅ Works today |
+| Distance field light, for cards that cannot trace enough rays | WebGPU | ✅ Works today |
+| Raster with sun and lamp shadows and a grid of light probes | WebGPU | ✅ Works today |
+| Our own denoiser and temporal upscaler | WebGPU | ✅ Works today |
+| Cluster level of detail for scanned meshes, tried with two billion triangles counting every copy | WebGPU | ✅ Works today |
+| Skinned characters, blend shapes, clip blending, particles, glass, cut-outs | WebGPU | ✅ Works today |
+| Skin, eyes and strand hair | WebGPU | 🚧 In progress, not in the preview |
 
 Cards we have tested: RTX 5090, L40S, Apple M5 Max and M2 Max. DLSS 5: an experiment, not in the patches of this preview. 88 checks send wrong and dangerous calls to the ray queries and the upscaler: the page gets an error, and nothing crashes.
 
@@ -211,6 +228,14 @@ The kit draws characters from glTF files: skinned meshes with a skeleton, blend 
 
 On a strong PC with an RTX 5090, a game runs about as fast in Ignis as in Chrome and Edge, and Edge starts most smoothly. On a computer with 8 processor threads, a game stutters much less in Ignis while it loads. That computer was one rented server with an L40S, not a usual gaming PC. We have not measured an ordinary PC with 8 threads.
 
+<p><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speed-dark.svg">
+  <img src="docs/assets/speed-light.svg" alt="Bars for Ignis, Chrome and Edge on two computers. On the PC with an RTX 5090 the frames per second are about the same, and Edge loses the least time to stutter. On the server with 8 threads Ignis loses far less time to stutter than both, and makes fewer frames per second while it compiles shaders. The figures are in docs/SPEED.md.">
+</picture></p>
+
+<details>
+<summary>The figures as a table</summary>
+
 | Computer | What | Ignis | Chrome 159 | Edge 159 | Result for Ignis |
 |---|---|---|---|---|---|
 | RTX 5090 | Rally game, 3840×2160: frames per second | 169 (168-170) | 167 (166-167) | 167 (166-167) | 1 % higher than Chrome and Edge ² |
@@ -221,6 +246,8 @@ On a strong PC with an RTX 5090, a game runs about as fast in Ignis as in Chrome
 | L40S | Rally game, 3840×2160: frames per second | 112 (110-114) | 102 (101-102) | 102 (100-102) | 10 % higher than Chrome, 11 % higher than Edge ¹ |
 | L40S | Rally game, 2560×1440: frames per second while Ignis is still compiling | 155 (153-158) | 178 (177-183) | 173 (173-184) | 13 % lower than Chrome, 10 % lower than Edge |
 | L40S | Rally game, 3840×2160: time lost to stutter, ms | 274 (249-299) | 1687 (919-1784) | 1788 (1002-2164) | 6.2 times less than Chrome, 6.5 times less than Edge |
+
+</details>
 
 <sub>¹ The file name makes this difference, not our work: named `chrome.exe`, Ignis makes 101 frames per second here, as many as Chrome, and Chrome named `ignis.exe` makes 110. ² We have not tested whether the file name makes this difference, too.</sub>
 
@@ -235,7 +262,7 @@ On a strong PC with an RTX 5090, a game runs about as fast in Ignis as in Chrome
 Next, in an order that can change:
 
 1. A signed runtime to download, with security updates.
-2. A first real upload to Steam, then login, overlay and achievements.
+2. A first real upload to Steam and to Epic, with login, achievements and friends. The overlay comes after that.
 3. Linux and Steam Deck.
 
 Places we know of where a finished game still shows our name: on Windows its program file is called `ignis.exe`, as the Details tab of Task Manager says. On a Mac its helper processes are called "Ignis Helper" in Activity Monitor. If the files of a game are so damaged that its name cannot be read, the message about it is titled "Ignis".

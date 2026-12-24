@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 415" width="760" height="415" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', sans-serif"><rect x="1" y="1" width="172" height="86" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="15" y="28" fill="#1d2124" font-size="17" font-weight="600" data-w="154">Coding-Agent</text>
+<text x="15" y="51" fill="#565b5d" font-size="15" data-w="154">schreibt und spielt es</text>
+<text x="15" y="71" fill="#565b5d" font-size="15" data-w="154">mit ignis-mcp</text>
+<rect x="197" y="1" width="196" height="86" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="211" y="28" fill="#1d2124" font-size="17" font-weight="600" data-w="178">Dein Spielordner</text>
+<text x="211" y="51" fill="#565b5d" font-size="15" data-w="178">HTML, JS, Modelle</text>
+<text x="211" y="71" fill="#565b5d" font-size="15" data-w="178">Bibliothek frei wählbar</text>
+<rect x="417" y="1" width="142" height="86" fill="#f8f7f3" stroke="#a9401f" stroke-width="2"/>
+<text x="431" y="28" fill="#1d2124" font-size="17" font-weight="600" data-w="124">ignis</text>
+<text x="431" y="51" fill="#565b5d" font-size="15" data-w="124">run, check, build</text>
+<rect x="583" y="1" width="176" height="86" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="597" y="28" fill="#1d2124" font-size="17" font-weight="600" data-w="158">Webversion</text>
+<text x="597" y="51" fill="#565b5d" font-size="15" data-w="158">braucht WebGPU</text>
+<rect x="290" y="138" width="469" height="192" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="304" y="272" fill="#1d2124" font-size="17" font-weight="600" data-w="451">Die Runtime</text>
+<text x="304" y="295" fill="#565b5d" font-size="15" data-w="451">Chromium 159 mit unseren Patches: versiegelte Spiele,</text>
+<text x="304" y="315" fill="#565b5d" font-size="15" data-w="451">Spielstände, Updates, Ray Queries, Upscaler</text>
+<rect x="306" y="154" width="210" height="88" fill="#ffffff" stroke="#7d8283" stroke-width="1.5"/>
+<text x="320" y="181" fill="#1d2124" font-size="17" font-weight="600" data-w="192">Installiertes Spiel</text>
+<text x="320" y="204" fill="#565b5d" font-size="15" data-w="192">eine Datei, für Spieler,</text>
+<text x="320" y="224" fill="#565b5d" font-size="15" data-w="192">die die Runtime haben</text>
+<rect x="533" y="154" width="210" height="88" fill="#ffffff" stroke="#a9401f" stroke-width="2"/>
+<text x="547" y="181" fill="#1d2124" font-size="17" font-weight="600" data-w="192">Programm</text>
+<text x="547" y="204" fill="#565b5d" font-size="15" data-w="192">für Windows und macOS,</text>
+<text x="547" y="224" fill="#565b5d" font-size="15" data-w="192">bringt die Runtime mit</text>
+<rect x="290" y="352" width="224" height="62" fill="none" stroke="#7d8283" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="304" y="379" fill="#1d2124" font-size="17" font-weight="600" data-w="206">Multiplayer</text>
+<text x="304" y="402" fill="#565b5d" font-size="15" data-w="206">optional</text>
+<rect x="535" y="352" width="224" height="62" fill="none" stroke="#7d8283" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="549" y="379" fill="#1d2124" font-size="17" font-weight="600" data-w="206">Sicherheitsmodul</text>
+<text x="549" y="402" fill="#565b5d" font-size="15" data-w="206">Anti-Cheat, optional</text>
+<path d="M177 44H193" fill="none" stroke="#7d8283" stroke-width="1.5"/><path d="M-7 -5L0 0L-7 5" transform="translate(194 44) rotate(0)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(176 44) rotate(180)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M393 44H413" fill="none" stroke="#7d8283" stroke-width="1.5"/><path d="M-7 -5L0 0L-7 5" transform="translate(414 44) rotate(0)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M559 44H579" fill="none" stroke="#7d8283" stroke-width="1.5"/><path d="M-7 -5L0 0L-7 5" transform="translate(580 44) rotate(0)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M450 87V150" fill="none" stroke="#7d8283" stroke-width="1.5"/><path d="M-7 -5L0 0L-7 5" transform="translate(450 151) rotate(90)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M526 87V112H638V150" fill="none" stroke="#7d8283" stroke-width="1.5"/><path d="M-7 -5L0 0L-7 5" transform="translate(638 151) rotate(90)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M1 372h28" stroke="#7d8283" stroke-width="1.5"/><text x="40" y="377" fill="#565b5d" font-size="14">in diesem Repository</text><path d="M1 398h28" stroke="#7d8283" stroke-width="1.5" stroke-dasharray="6 5"/><text x="40" y="403" fill="#565b5d" font-size="14">nicht öffentlich entwickelt</text></svg>

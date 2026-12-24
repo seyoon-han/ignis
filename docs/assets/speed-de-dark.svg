@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" lang="de" viewBox="0 0 760 660" width="760" height="660" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', sans-serif">
+<text x="1" y="18" fill="#edeae3" font-size="18" font-weight="600" data-w="368">Starker PC, RTX 5090</text>
+<text x="1" y="40" fill="#a9aca8" font-size="14.5" data-w="368">etwa gleich schnell; Edge startet am flüssigsten</text>
+<path d="M1 62H369" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="1" y="83" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Bilder pro Sekunde, 4K</text>
+<text x="369" y="83" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">länger ist besser</text>
+<text x="1" y="107.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M61 94h220.7a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-220.7Z" fill="#e58a69"/>
+<path d="M284.3 103H287.0M284.3 99v8M287.0 99v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="295.0" y="108" fill="#edeae3" font-size="14" font-weight="600">169</text>
+<text x="1" y="131.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M61 118h218.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-218.0Z" fill="#6d7374"/>
+<path d="M281.7 127H283.0M281.7 123v8M283.0 123v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="291.0" y="132" fill="#edeae3" font-size="14">167</text>
+<text x="1" y="155.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M61 142h218.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-218.0Z" fill="#6d7374"/>
+<path d="M281.7 151H283.0M281.7 147v8M283.0 147v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="291.0" y="156" fill="#edeae3" font-size="14">167</text>
+<path d="M1 176H369" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="1" y="197" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Bilder pro Sekunde, 1440p</text>
+<text x="369" y="197" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">länger ist besser</text>
+<text x="1" y="221.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M61 208h222.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-222.0Z" fill="#e58a69"/>
+<path d="M277.4 217H287.0M277.4 213v8M287.0 213v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="295.0" y="222" fill="#edeae3" font-size="14" font-weight="600">282</text>
+<text x="1" y="245.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M61 232h212.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-212.4Z" fill="#6d7374"/>
+<path d="M274.2 241H285.4M274.2 237v8M285.4 237v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="293.4" y="246" fill="#edeae3" font-size="14">270</text>
+<text x="1" y="269.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M61 256h212.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-212.4Z" fill="#6d7374"/>
+<path d="M275.8 265H285.4M275.8 261v8M285.4 261v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="293.4" y="270" fill="#edeae3" font-size="14">270</text>
+<path d="M1 290H369" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="1" y="311" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Durch Ruckeln verlorene Zeit, 4K</text>
+<text x="369" y="311" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">kürzer ist besser</text>
+<text x="1" y="335.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M61 322h177.3a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-177.3Z" fill="#e58a69"/>
+<path d="M220.8 331H258.9M220.8 327v8M258.9 327v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="266.9" y="336" fill="#edeae3" font-size="14" font-weight="600">219 ms</text>
+<text x="1" y="359.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M61 346h209.6a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-209.6Z" fill="#6d7374"/>
+<path d="M256.4 355H287.0M256.4 351v8M287.0 351v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="295.0" y="360" fill="#edeae3" font-size="14">258 ms</text>
+<text x="1" y="383.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M61 370h145.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-145.8Z" fill="#6d7374"/>
+<path d="M200.1 379H238.2M200.1 375v8M238.2 375v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="246.2" y="384" fill="#edeae3" font-size="14">181 ms</text>
+<path d="M1 404H369" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="1" y="425" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Langsamste 1 % der Frames, 4K</text>
+<text x="369" y="425" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">kürzer ist besser</text>
+<text x="1" y="449.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M61 436h172.5a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-172.5Z" fill="#e58a69"/>
+<path d="M216.8 445H270.5M216.8 441v8M270.5 441v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="278.5" y="450" fill="#edeae3" font-size="14" font-weight="600">17.1 ms</text>
+<text x="1" y="473.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M61 460h170.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-170.4Z" fill="#6d7374"/>
+<path d="M226.1 469H287.0M226.1 465v8M287.0 465v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="295.0" y="474" fill="#edeae3" font-size="14">16.9 ms</text>
+<text x="1" y="497.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M61 484h130.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-130.2Z" fill="#6d7374"/>
+<path d="M184.8 493H209.6M184.8 489v8M209.6 489v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="217.6" y="498" fill="#edeae3" font-size="14">13.0 ms</text>
+<path d="M1 518H369" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="1" y="539" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Bis zum ersten Frame, 4K</text>
+<text x="369" y="539" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">kürzer ist besser</text>
+<text x="1" y="563.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M61 550h210.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-210.0Z" fill="#e58a69"/>
+<path d="M272.0 559H276.8M272.0 555v8M276.8 555v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="284.8" y="564" fill="#edeae3" font-size="14" font-weight="600">7.14 s</text>
+<text x="1" y="587.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M61 574h205.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-205.2Z" fill="#6d7374"/>
+<path d="M265.1 583H273.8M265.1 579v8M273.8 579v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="281.8" y="588" fill="#edeae3" font-size="14">6.98 s</text>
+<text x="1" y="611.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M61 598h218.7a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-218.7Z" fill="#6d7374"/>
+<path d="M283.4 607H287.0M283.4 603v8M287.0 603v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="295.0" y="612" fill="#edeae3" font-size="14">7.43 s</text>
+<text x="392" y="18" fill="#edeae3" font-size="18" font-weight="600" data-w="368">Server mit 8 Threads, L40S</text>
+<text x="392" y="40" fill="#a9aca8" font-size="14.5" data-w="368">viel weniger Ruckeln, während das Spiel lädt</text>
+<path d="M392 62H760" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="392" y="83" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Bilder pro Sekunde, 4K</text>
+<text x="760" y="83" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">länger ist besser</text>
+<text x="392" y="107.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M452 94h218.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-218.0Z" fill="#e58a69"/>
+<path d="M670.1 103H678.0M670.1 99v8M678.0 99v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="686.0" y="108" fill="#edeae3" font-size="14" font-weight="600">112 ¹</text>
+<text x="392" y="131.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M452 118h198.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-198.2Z" fill="#6d7374"/>
+<path d="M652.2 127H654.2M652.2 123v8M654.2 123v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="662.2" y="132" fill="#edeae3" font-size="14">102</text>
+<text x="392" y="155.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M452 142h198.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-198.2Z" fill="#6d7374"/>
+<path d="M650.2 151H654.2M650.2 147v8M654.2 147v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="662.2" y="156" fill="#edeae3" font-size="14">102</text>
+<path d="M392 176H760" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="392" y="197" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Bilder/s, 1440p, Ignis kompiliert</text>
+<text x="760" y="197" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">länger ist besser</text>
+<text x="392" y="221.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M452 208h186.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-186.4Z" fill="#e58a69"/>
+<path d="M639.9 217H646.1M639.9 213v8M646.1 213v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="654.1" y="222" fill="#edeae3" font-size="14" font-weight="600">155</text>
+<text x="392" y="245.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M452 232h214.6a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-214.6Z" fill="#6d7374"/>
+<path d="M669.4 241H676.8M669.4 237v8M676.8 237v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="684.8" y="246" fill="#edeae3" font-size="14">178</text>
+<text x="392" y="269.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M452 256h208.5a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-208.5Z" fill="#6d7374"/>
+<path d="M664.5 265H678.0M664.5 261v8M678.0 261v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="686.0" y="270" fill="#edeae3" font-size="14">173</text>
+<path d="M392 290H760" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="392" y="311" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Durch Ruckeln verlorene Zeit, 4K</text>
+<text x="760" y="311" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">kürzer ist besser</text>
+<text x="392" y="335.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M452 322h24.6a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-24.6Z" fill="#e58a69"/>
+<path d="M478.0 331H483.2M478.0 327v8M483.2 327v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="491.2" y="336" fill="#edeae3" font-size="14" font-weight="600">274 ms</text>
+<text x="392" y="359.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M452 346h172.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-172.2Z" fill="#6d7374"/>
+<path d="M548.0 355H638.3M548.0 351v8M638.3 351v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="646.3" y="360" fill="#edeae3" font-size="14">1687 ms</text>
+<text x="392" y="383.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M452 370h182.7a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-182.7Z" fill="#6d7374"/>
+<path d="M556.6 379H678.0M556.6 375v8M678.0 375v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="686.0" y="384" fill="#edeae3" font-size="14">1788 ms</text>
+<path d="M392 404H760" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="392" y="425" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Langsamste 1 % der Frames, 4K</text>
+<text x="760" y="425" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">kürzer ist besser</text>
+<text x="392" y="449.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M452 436h79.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-79.8Z" fill="#e58a69"/>
+<path d="M522.3 445H544.8M522.3 441v8M544.8 441v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="552.8" y="450" fill="#edeae3" font-size="14" font-weight="600">16.8 ms</text>
+<text x="392" y="473.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M452 460h167.6a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-167.6Z" fill="#6d7374"/>
+<path d="M603.7 469H667.0M603.7 465v8M667.0 465v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="675.0" y="474" fill="#edeae3" font-size="14">34.4 ms</text>
+<text x="392" y="497.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M452 484h221.5a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-221.5Z" fill="#6d7374"/>
+<path d="M598.2 493H678.0M598.2 489v8M678.0 489v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="686.0" y="498" fill="#edeae3" font-size="14">45.2 ms</text>
+<path d="M392 518H760" fill="none" stroke="#8b8f8c" stroke-width="1.5"/>
+<text x="392" y="539" fill="#edeae3" font-size="14.5" font-weight="600" data-w="262">Bis zum ersten Frame, 4K</text>
+<text x="760" y="539" fill="#a9aca8" font-size="12.5" text-anchor="end" data-w="104">kürzer ist besser</text>
+<text x="392" y="563.5" fill="#edeae3" font-size="14" font-weight="600" data-w="56">Ignis</text>
+<path d="M452 550h214.6a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-214.6Z" fill="#e58a69"/>
+<path d="M668.0 559H672.0M668.0 555v8M672.0 555v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="680.0" y="564" fill="#edeae3" font-size="14" font-weight="600">20.85 s</text>
+<text x="392" y="587.5" fill="#a9aca8" font-size="14" data-w="56">Chrome</text>
+<path d="M452 574h213.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-213.4Z" fill="#6d7374"/>
+<path d="M667.1 583H670.0M667.1 579v8M670.0 579v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="678.0" y="588" fill="#edeae3" font-size="14">20.74 s</text>
+<text x="392" y="611.5" fill="#a9aca8" font-size="14" data-w="56">Edge</text>
+<path d="M452 598h220.1a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-220.1Z" fill="#6d7374"/>
+<path d="M674.5 607H678.0M674.5 603v8M678.0 603v8" stroke="#edeae3" stroke-width="1.5" fill="none"/>
+<text x="686.0" y="612" fill="#edeae3" font-size="14">21.38 s</text>
+<text x="1" y="652" fill="#a9aca8" font-size="13" data-w="758">Balken: Median. Dünne Linie: niedrigster bis höchster Lauf. Alle Balken beginnen bei null, jede Gruppe hat eine eigene Skala.</text>
+</svg>

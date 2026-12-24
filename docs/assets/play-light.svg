@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" lang="en" viewBox="0 0 760 268" width="760" height="268" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', sans-serif">
+<rect x="1" y="1" width="196" height="54" rx="6" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="15" y="23.0" fill="#1d2124" font-size="16" font-weight="600" data-w="172">Player on Windows</text>
+<text x="15" y="44.0" fill="#565b5d" font-size="14" data-w="172">your game, with Ignis</text>
+<path d="M197 28H462" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(464 28) rotate(0)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(199 28) rotate(180)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<text x="330" y="21" fill="#565b5d" font-size="13.5" text-anchor="middle" data-w="240">encrypted UDP</text>
+<rect x="1" y="69" width="196" height="54" rx="6" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="15" y="91.0" fill="#1d2124" font-size="16" font-weight="600" data-w="172">Player on macOS</text>
+<text x="15" y="112.0" fill="#565b5d" font-size="14" data-w="172">your game, with Ignis</text>
+<path d="M197 96H462" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(464 96) rotate(0)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(199 96) rotate(180)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<text x="330" y="89" fill="#565b5d" font-size="13.5" text-anchor="middle" data-w="240">encrypted UDP</text>
+<rect x="1" y="137" width="196" height="54" rx="6" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="15" y="159.0" fill="#1d2124" font-size="16" font-weight="600" data-w="172">Player in a browser</text>
+<text x="15" y="180.0" fill="#565b5d" font-size="14" data-w="172">the same game code</text>
+<path d="M197 164H462" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(464 164) rotate(0)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(199 164) rotate(180)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<text x="330" y="157" fill="#565b5d" font-size="13.5" text-anchor="middle" data-w="240">WebSocket</text>
+<rect x="466" y="1" width="293" height="190" rx="6" fill="#f8f7f3" stroke="#a9401f" stroke-width="2"/>
+<text x="480" y="72.0" fill="#1d2124" font-size="18" font-weight="600" data-w="269">Your game server</text>
+<text x="480" y="93.0" fill="#565b5d" font-size="14" data-w="269">gets what each player pressed,</text>
+<text x="480" y="114.0" fill="#565b5d" font-size="14" data-w="269">decides what happens,</text>
+<text x="480" y="135.0" fill="#565b5d" font-size="14" data-w="269">tells everybody the result</text>
+<rect x="466" y="209" width="293" height="58" rx="6" fill="none" stroke="#7d8283" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="480" y="233.0" fill="#1d2124" font-size="16" font-weight="600" data-w="269">Security module</text>
+<text x="480" y="254.0" fill="#565b5d" font-size="14" data-w="269">a signed answer about a player</text>
+<text x="1" y="233" fill="#565b5d" font-size="14" data-w="440">Multiplayer and the security module are optional.</text>
+<text x="1" y="254" fill="#565b5d" font-size="14" data-w="440">We develop their code in private.</text>
+</svg>

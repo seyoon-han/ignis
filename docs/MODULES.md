@@ -74,7 +74,7 @@ module's own:
 | Longer start of the game | 0.3 to 0.4 s |
 | While playing | under half a percent of one processor core, 27 MB of memory |
 | Pictures per second, ray traced at 2560x1440 | 60 with and without it, the limit of the screen. The graphics card's time for a picture, about 9 ms, changed by less than 0.5 ms |
-| Honest players | none refused and none thrown out, in 100 starts of a small game and 30 minutes of a ray traced one. On 24 December a new test found one rare situation in which an honest game is ended after about 30 seconds; the repair is in test |
+| Honest players | none refused and none thrown out, in 100 starts of a small game and 30 minutes of a ray traced one. On 24 December a new test found a fault: in some situations an honest game is ended after about 30 seconds; the repair is in test |
 
 **What it does not do.** No program on a player's computer can stop every cheater, and this one does not either. Somebody
 with full control of their own PC can still get past it, and so can a camera that looks at the screen, a second computer or

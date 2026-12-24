@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" lang="zh-Hans" viewBox="0 0 760 112" width="760" height="112" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', sans-serif">
+<rect x="1.0" y="1" width="174" height="110" rx="6" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="15.0" y="40.8" fill="#1d2124" font-size="15.5" font-weight="600" data-w="150">你来签名</text>
+<text x="15.0" y="61.8" fill="#565b5d" font-size="14" data-w="150">密钥只在</text>
+<text x="15.0" y="82.8" fill="#565b5d" font-size="14" data-w="150">你自己手里</text>
+<rect x="195.7" y="1" width="174" height="110" rx="6" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="209.7" y="40.8" fill="#1d2124" font-size="15.5" font-weight="600" data-w="150">启动时</text>
+<text x="209.7" y="61.8" fill="#565b5d" font-size="14" data-w="150">启动器</text>
+<text x="209.7" y="82.8" fill="#565b5d" font-size="14" data-w="150">校验运行时</text>
+<path d="M175.0 56H192.7" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(193.7 56) rotate(0)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<rect x="390.4" y="1" width="174" height="110" rx="6" fill="#f8f7f3" stroke="#7d8283" stroke-width="1.5"/>
+<text x="404.4" y="40.8" fill="#1d2124" font-size="15.5" font-weight="600" data-w="150">运行中</text>
+<text x="404.4" y="61.8" fill="#565b5d" font-size="14" data-w="150">每个部分在首次</text>
+<text x="404.4" y="82.8" fill="#565b5d" font-size="14" data-w="150">使用前都要校验</text>
+<path d="M369.7 56H387.4" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(388.4 56) rotate(0)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<rect x="585.0999999999999" y="1" width="174" height="110" rx="6" fill="#f8f7f3" stroke="#a9401f" stroke-width="2"/>
+<text x="599.0999999999999" y="40.8" fill="#1d2124" font-size="15.5" font-weight="600" data-w="150">有部分被改动</text>
+<text x="599.0999999999999" y="61.8" fill="#565b5d" font-size="14" data-w="150">运行时</text>
+<text x="599.0999999999999" y="82.8" fill="#565b5d" font-size="14" data-w="150">结束游戏</text>
+<path d="M564.3999999999999 56H582.0999999999999" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+<path d="M-7 -5L0 0L-7 5" transform="translate(583.0999999999999 56) rotate(0)" fill="none" stroke="#7d8283" stroke-width="1.5"/>
+</svg>
